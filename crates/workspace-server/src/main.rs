@@ -104,7 +104,8 @@ async fn main() -> StartupResult<()> {
     let [command] = args.as_slice() else {
         return Err("usage: workspace-server migrate|serve".into());
     };
-    let path = env::var("WORKSPACE_DB_PATH")?;
+    let path = env::var("WORKSPACE_DB_PATH")
+        .map_err(|_| "Set WORKSPACE_DB_PATH to the path of the Turso database file")?;
     if path.is_empty() || path == ":memory:" {
         return Err("WORKSPACE_DB_PATH must name a database file".into());
     }
