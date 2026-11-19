@@ -1,6 +1,6 @@
 # Workspace NSH desktop — P0
 
-Rust NSH 0.6.0 的 Linux 编辑与原生 Markdown 预览验证入口。草稿仅存内存，关闭窗口后丢弃；尚未接入现有 `notes/` 或登录。NSH 是仓库唯一的桌面入口。
+NSH 0.6.0 桌面支持 GitHub 登录、编辑与原生 Markdown 预览。草稿目前保存在内存，关闭窗口后丢弃，后续接入现有 `notes/`。NSH 是仓库唯一的桌面入口。
 
 Linux 需要 GTK4、NSH 对应的 GStreamer 开发库和 WebKitGTK 6（`webkitgtk-6.0`）。使用 fcitx5 的机器还需要 `fcitx5-gtk`；该 GTK 模块的进程环境名为 `GTK_IM_MODULE=fcitx`。
 
@@ -16,6 +16,10 @@ GTK_IM_MODULE=fcitx nsh test crates/workspace-desktop --target linux
 # 需要 Linux 显示会话的真实浏览器路由测试
 GTK_IM_MODULE=fcitx cargo test --locked --test browser_proxy native_browser -- --ignored --nocapture
 ```
+
+先按 [登录服务说明](../workspace-server/README.md) 建库并启动服务，再从仓库根目录运行桌面。点击「使用 GitHub 登录」，在系统浏览器授权，然后回到桌面确认 GitHub 用户名。服务默认位于 `http://127.0.0.1:8789`。自定义地址时，桌面使用与登录服务相同的 `WORKSPACE_PUBLIC_ORIGIN`。
+
+桌面在启动时从系统凭据库恢复会话，再向服务验证。Linux 的 Secret Service 锁定或不可用时，登录界面显示「仅本次运行」。解锁后重新登录可保存会话。退出登录会撤销当前服务端会话并清除已保存的凭据。若服务不可达，桌面会提示远端会话尚未撤销。
 
 `src/browser.rs` 提供应用自有的 GTK4/WebKit native component。调用方先用实际代理地址建立临时网络 session，再注册 `workspace.browser` 并传入 `src` URL。当前编辑窗口未添加浏览器页面，也未启动代理；`tests/browser_proxy.rs` 使用 `tests/support/proxy.rs` 和受控本机 QUIC 出口，验证 HTTP/HTTPS、重定向、CSS/图片/脚本/fetch、WS/WSS、loopback 目标，以及 QUIC/代理关闭后不直连。测试证书仅在该夹具的临时 session 中信任，不改变系统或生产 TLS 验证。
 

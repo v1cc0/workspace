@@ -1,7 +1,9 @@
 //! Workspace's Rust NSH desktop entry.
 
+mod account;
 #[cfg(target_os = "linux")]
 pub mod browser;
+mod session;
 mod ui;
 
 use nsh_base::theme;
@@ -39,7 +41,8 @@ pub fn App() -> impl IntoElement {
                     text("编辑验证 · 草稿仅保存在本窗口，关闭后不保留")
                         .text_sm()
                         .text_color(move || theme().muted_foreground),
-                ),
+                )
+                .child(account::account_control().mt_2()),
         )
         .child(
             view()

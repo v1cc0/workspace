@@ -1,7 +1,41 @@
-use nsh_base::{input, text_view, theme};
+use nsh_base::{button, input, text_view, theme};
 use nsh_core::prelude::*;
 
 const INSTANT_MS: f32 = 120.0;
+
+pub fn account_button(
+    label: impl Fn() -> &'static str + Copy + 'static,
+    disabled: impl Fn() -> bool + 'static,
+    press: impl Fn() + 'static,
+) -> impl IntoElement {
+    button()
+        .accessibility_label(move || Some(label().into()))
+        .test_id("account-action")
+        .disabled(disabled)
+        .on_press(press)
+        .min_h_8()
+        .flex_shrink_0()
+        .justify_center()
+        .px_3()
+        .rounded(move || theme().radius)
+        .bg(move || theme().secondary)
+        .hover(|style| style.bg(move || theme().accent))
+        .active(|style| style.bg(move || theme().border))
+        .disabled_style(|style| style.opacity(0.6))
+        .focus_visible(|style| style.outline(px(2.0)).outline_color(move || theme().ring))
+        .transition_colors()
+        .duration(move || if reduce_motion() { 0.0 } else { INSTANT_MS })
+        .ease_out()
+        .child(text(label).text_sm().text_color(move || theme().foreground))
+}
+
+pub fn account_status(message: impl Fn() -> String + 'static) -> impl IntoElement {
+    text(message)
+        .test_id("account-status")
+        .min_w_0()
+        .text_sm()
+        .text_color(move || theme().muted_foreground)
+}
 
 pub fn editor(draft: Signal<String>) -> impl IntoElement {
     input()

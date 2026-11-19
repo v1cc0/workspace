@@ -14,7 +14,7 @@ cargo run --locked -- serve
 
 服务默认监听 `127.0.0.1:8789`。`WORKSPACE_LISTEN` 可指定本机地址和端口。HTTPS 反向代理使用固定的 `WORKSPACE_PUBLIC_ORIGIN`，例如 `https://workspace.example.org`。在网关的 `ALLOWED_REDIRECT_URIS` 中登记该来源的完整 `/v1/auth/github/callback` 地址。本机回环地址由网关允许。反向代理的访问日志应省略回调查询参数。GitHub 密钥保存在网关。
 
-另开一个终端运行以下命令。浏览器完成授权后，命令显示当前 GitHub 用户并注销测试会话。
+从仓库根目录运行 `cargo run --release --locked` 可使用 NSH 桌面验收登录、重启恢复和退出。也可以在另一个终端运行下面的 API 冒烟测试。浏览器完成授权后，命令显示当前 GitHub 用户并注销测试会话。
 
 ```sh
 python3 - <<'PY'
@@ -65,4 +65,4 @@ else:
 PY
 ```
 
-`cargo test --locked` 使用本机 HTTP 服务器、模拟网关和真实 Turso 数据库验证流程。桌面接线和 QUIC 鉴权见迁移计划。
+`cargo test --locked` 使用本机 HTTP 服务器、模拟网关和真实 Turso 数据库验证流程。桌面启动与登录见 [桌面说明](../workspace-desktop/README.md)。QUIC 鉴权见 [迁移计划](../../NSH_MIGRATION_PLAN.md)。

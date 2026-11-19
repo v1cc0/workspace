@@ -1,0 +1,295 @@
+use std::{future::Future, sync::LazyLock, time::Duration};
+
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use reqwest::{Client, RequestBuilder, StatusCode, Url};
+use serde::{Deserialize, de::DeserializeOwned};
+use serde_json::json;
+use sha2::{Digest, Sha256};
+
+pub const DEFAULT_ORIGIN: &str = "http://127.0.0.1:8789";
+const START: &str = "/v1/auth/github/start";
+const VAULT: &str = "com.example.workspace.session";
+
+static RUNTIME: LazyLock<std::io::Result<tokio::runtime::Runtime>> = LazyLock::new(|| {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+});
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    Configuration,
+    Unavailable,
+    InvalidResponse,
+    Unauthorized,
+    Expired,
+    Denied,
+    Browser,
+}
+
+impl Error {
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::Configuration => "服务地址无效。请检查 WORKSPACE_PUBLIC_ORIGIN。",
+            Self::Unavailable => "无法连接登录服务，请重试。",
+            Self::InvalidResponse => "登录服务返回了无效响应，请重试。",
+            Self::Unauthorized | Self::Expired => "登录已过期，请重新登录。",
+            Self::Denied => "GitHub 授权未完成，请重试。",
+            Self::Browser => "无法打开系统浏览器，请重试。",
+        }
+    }
+}
+
+pub async fn network<T: Send + 'static>(
+    task: impl Future<Output = Result<T, Error>> + Send + 'static,
+) -> Result<T, Error> {
+    RUNTIME
+        .as_ref()
+        .map_err(|_| Error::Unavailable)?
+        .spawn(task)
+        .await
+        .map_err(|_| Error::Unavailable)?
+}
+
+async fn vault<T: Send + 'static>(
+    origin: Url,
+    operation: impl FnOnce(keyring::Entry) -> keyring::Result<T> + Send + 'static,
+) -> Option<T> {
+    RUNTIME
+        .as_ref()
+        .ok()?
+        .spawn_blocking(move || {
+            #[cfg(target_os = "linux")]
+            if !vault_unlocked(origin.as_str()) {
+                return None;
+            }
+            let entry = keyring::Entry::new(VAULT, origin.as_str()).ok()?;
+            operation(entry).ok()
+        })
+        .await
+        .ok()?
+}
+
+#[cfg(target_os = "linux")]
+fn vault_unlocked(origin: &str) -> bool {
+    use secret_service::{EncryptionType, blocking::SecretService};
+
+    // Check metadata before keyring can prompt to unlock the collection.
+    let check = || {
+        let service = SecretService::connect(EncryptionType::Plain)?;
+        if service.get_default_collection()?.is_locked()? {
+            return Ok(false);
+        }
+        let items = service.search_items([("service", VAULT), ("username", origin)].into())?;
+        Ok::<_, secret_service::Error>(items.locked.is_empty())
+    };
+    check().unwrap_or(false)
+}
+
+#[derive(Clone)]
+pub struct Api {
+    origin: Url,
+    client: Client,
+}
+
+#[derive(Clone, Deserialize)]
+pub struct Flow {
+    flow_id: String,
+    pub login_url: String,
+    pub expires_in: u64,
+    pub interval: u64,
+}
+
+#[derive(Deserialize)]
+pub struct Session {
+    pub token: String,
+}
+
+#[derive(Deserialize)]
+struct Profile {
+    id: i64,
+    login: String,
+}
+
+impl Api {
+    pub fn new(origin: &str) -> Result<Self, Error> {
+        let origin = Url::parse(origin).map_err(|_| Error::Configuration)?;
+        let loopback = matches!(origin.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+        if origin.host().is_none()
+            || origin.path() != "/"
+            || origin.query().is_some()
+            || origin.fragment().is_some()
+            || !origin.username().is_empty()
+            || origin.password().is_some()
+            || !(origin.scheme() == "https" || (origin.scheme() == "http" && loopback))
+        {
+            return Err(Error::Configuration);
+        }
+        let client = Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(10))
+            .build()
+            .map_err(|_| Error::Unavailable)?;
+        Ok(Self { origin, client })
+    }
+
+    fn url(&self, path: &str) -> Url {
+        self.origin
+            .join(path)
+            .expect("validated origin and absolute API path")
+    }
+
+    pub async fn start(&self) -> Result<(Flow, String), Error> {
+        let mut bytes = [0_u8; 32];
+        getrandom::fill(&mut bytes).map_err(|_| Error::Unavailable)?;
+        let verifier = URL_SAFE_NO_PAD.encode(bytes);
+        let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+        let flow: Flow = decode(
+            response(
+                self.client
+                    .post(self.url("/v1/auth/flows"))
+                    .json(&json!({"code_challenge": challenge})),
+                StatusCode::CREATED,
+            )
+            .await?,
+        )
+        .await?;
+        if !valid_token(&flow.flow_id)
+            || !(1..=300).contains(&flow.expires_in)
+            || !(1..=10).contains(&flow.interval)
+        {
+            return Err(Error::InvalidResponse);
+        }
+        let mut expected = self.url(START);
+        expected
+            .query_pairs_mut()
+            .append_pair("flow_id", &flow.flow_id);
+        if flow.login_url != expected.as_str() {
+            return Err(Error::InvalidResponse);
+        }
+        Ok((flow, verifier))
+    }
+
+    pub async fn poll(&self, flow: &Flow, verifier: &str) -> Result<Option<Session>, Error> {
+        let response = self
+            .client
+            .post(self.url(&format!("/v1/auth/flows/{}/exchange", flow.flow_id)))
+            .json(&json!({"verifier": verifier}))
+            .send()
+            .await
+            .map_err(|_| Error::Unavailable)?;
+        if response.status() == StatusCode::ACCEPTED {
+            return Ok(None);
+        }
+        let session: Session = decode(expect_status(response, StatusCode::OK)?).await?;
+        if !valid_token(&session.token) {
+            return Err(Error::InvalidResponse);
+        }
+        Ok(Some(session))
+    }
+
+    pub async fn user(&self, token: &str) -> Result<String, Error> {
+        let profile: Profile = decode(
+            response(
+                self.client.get(self.url("/v1/me")).bearer_auth(token),
+                StatusCode::OK,
+            )
+            .await?,
+        )
+        .await?;
+        if profile.id < 1
+            || profile.login.is_empty()
+            || profile.login.len() > 39
+            || !profile
+                .login
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return Err(Error::InvalidResponse);
+        }
+        Ok(profile.login)
+    }
+
+    pub async fn revoke(&self, token: &str) -> Result<(), Error> {
+        response(
+            self.client
+                .post(self.url("/v1/auth/logout"))
+                .bearer_auth(token),
+            StatusCode::NO_CONTENT,
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn restore(&self) -> Option<String> {
+        vault(self.origin.clone(), |entry| entry.get_password())
+            .await
+            .filter(|token| valid_token(token))
+    }
+
+    pub async fn save(&self, token: String) -> bool {
+        vault(self.origin.clone(), move |entry| entry.set_password(&token))
+            .await
+            .is_some()
+    }
+
+    pub async fn forget(&self) -> bool {
+        vault(self.origin.clone(), |entry| {
+            match entry.delete_credential() {
+                Err(keyring::Error::NoEntry) => Ok(()),
+                result => result,
+            }
+        })
+        .await
+        .is_some()
+    }
+}
+
+async fn response(
+    request: RequestBuilder,
+    expected: StatusCode,
+) -> Result<reqwest::Response, Error> {
+    expect_status(
+        request.send().await.map_err(|_| Error::Unavailable)?,
+        expected,
+    )
+}
+
+fn expect_status(
+    response: reqwest::Response,
+    expected: StatusCode,
+) -> Result<reqwest::Response, Error> {
+    match response.status() {
+        status if status == expected => Ok(response),
+        StatusCode::UNAUTHORIZED => Err(Error::Unauthorized),
+        StatusCode::GONE | StatusCode::CONFLICT => Err(Error::Expired),
+        StatusCode::FORBIDDEN => Err(Error::Denied),
+        status if status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS => {
+            Err(Error::Unavailable)
+        }
+        _ => Err(Error::InvalidResponse),
+    }
+}
+
+async fn decode<T: DeserializeOwned>(mut response: reqwest::Response) -> Result<T, Error> {
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| Error::Unavailable)? {
+        if body.len() + chunk.len() > 8192 {
+            return Err(Error::InvalidResponse);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&body).map_err(|_| Error::InvalidResponse)
+}
+
+fn valid_token(token: &str) -> bool {
+    token.len() == 43
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+#[cfg(test)]
+mod tests;

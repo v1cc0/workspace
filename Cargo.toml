@@ -2,3 +2,11 @@
 resolver = "3"
 members = ["crates/workspace-desktop", "crates/workspace-server"]
 default-members = ["crates/workspace-desktop"]
+
+[workspace.metadata.project]
+name = "workspace"
+author = "v1cc0 <vc@v1cc0.eu.org>"
+description = "A workspace for everyday workflows"
+license = "MIT"
+edition = "2024"
+version = "0.0.1"

@@ -20,6 +20,16 @@ Use the NSH neutral semantic theme, recorded in `theme.json`, in light and dark.
 
 Keyboard: Tab moves from the named editor to the named preview scroll pane. Shift+Tab returns to the editor. Text entry, selection, scrolling and undo belong to the native platform. The labelled panes retain their headings in either appearance. Do not rewrite input during composition.
 
+### Account control motion inventory
+
+The editor header shows the current account and one account action. Editing remains available during sign-in. The sign-in action opens the system browser. The same button cancels the wait, retries a connection, or signs out as the account state changes. Tab reaches the button before the editor, and Enter or Space activates it. Focus stays on the same button across states where it remains enabled.
+
+| State change | Tool and token | Reduced motion |
+| --- | --- | --- |
+| Hover, press or keyboard focus | Semantic background transition at `instant` (120 ms, ease-out), with immediate focus ring | Duration zero |
+| Restore, wait for browser, accept, fail, expire or sign out | Update status text in place. Swap the button label in place. Send an accessibility announcement | Same |
+| Selection, local overlays, drag and continuously animated progress | None | None |
+
 ## Verification
 
 - `nsh check` and the two headless flows pass: Chinese edit → preview → clear → edit again, and 80 paragraphs at 800×600 in dark appearance with reduced motion and a scroll followed by further editing. These tests also locate the editor by its accessible name.
