@@ -1,7 +1,6 @@
 [workspace]
 resolver = "3"
 members = ["crates/workspace-desktop", "crates/workspace-server"]
-default-members = ["crates/workspace-desktop"]
 
 [workspace.metadata.project]
 name = "workspace"

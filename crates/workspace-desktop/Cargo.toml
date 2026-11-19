@@ -4,6 +4,10 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
+[[bin]]
+name = "workspace"
+path = "src/main.rs"
+
 [dependencies]
 nsh-core = "0.6.0"
 nsh-base = "0.6.0"

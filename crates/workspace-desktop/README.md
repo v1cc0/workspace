@@ -9,7 +9,7 @@ Linux 需要 GTK4、NSH 对应的 GStreamer 开发库和 WebKitGTK 6（`webkitgt
 ```sh
 cargo build --release --locked
 cargo test --locked
-GTK_IM_MODULE=fcitx cargo run --release --locked
+GTK_IM_MODULE=fcitx cargo run --release --locked --bin workspace
 nsh check crates/workspace-desktop
 nsh test crates/workspace-desktop
 GTK_IM_MODULE=fcitx nsh test crates/workspace-desktop --target linux
@@ -23,6 +23,8 @@ GTK_IM_MODULE=fcitx cargo test --locked --test browser_proxy native_browser -- -
 
 `src/browser.rs` 提供应用自有的 GTK4/WebKit native component。调用方先用实际代理地址建立临时网络 session，再注册 `workspace.browser` 并传入 `src` URL。当前编辑窗口未添加浏览器页面，也未启动代理；`tests/browser_proxy.rs` 使用 `tests/support/proxy.rs` 和受控本机 QUIC 出口，验证 HTTP/HTTPS、重定向、CSS/图片/脚本/fetch、WS/WSS、loopback 目标，以及 QUIC/代理关闭后不直连。测试证书仅在该夹具的临时 session 中信任，不改变系统或生产 TLS 验证。
 
-桌面 crate 是根 Cargo workspace 的默认成员。`cargo test --workspace --locked` 同时测试登录服务。使用 NSH CLI 0.6.0 运行 `nsh` 命令。
+根目录的 `cargo build --release` 生成 `workspace`（NSH 桌面）和 `workspace-server`（登录服务）。二进制位于 Cargo 构建目录的 `release/` 下，本项目默认路径为 `target/release/`。如果 Cargo 配置了自定义构建目录，运行 `cargo metadata --no-deps --format-version 1` 查看 `target_directory`。要直接输入 `workspace` 启动，请将对应的 `release/` 目录加入 `PATH`。
+
+根目录的 `cargo test --locked` 同时测试桌面和登录服务。使用 NSH CLI 0.6.0 运行 `nsh` 命令。
 
 本机已通过真实 fcitx 中文组合输入、撤销/重做、选择和 GTK 键盘预览滚动检查。Tab 到预览，End 滚动，Shift+Tab 返回编辑器。已核实 GTK 运行时减弱动画设置传到 NSH；完整屏幕阅读器体验仍待验收。官方 0.6.0 的 headless 批量输入仍会报 `a kept row is gone`，现有内容断言通过并不代表缺陷已修复。设计约束与验证范围见 `DESIGN.md`；完整迁移关卡见根目录 `NSH_MIGRATION_PLAN.md`。
