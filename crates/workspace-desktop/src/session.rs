@@ -6,7 +6,6 @@ use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
-pub const DEFAULT_ORIGIN: &str = "http://127.0.0.1:8789";
 const START: &str = "/v1/auth/github/start";
 const VAULT: &str = "com.example.workspace.session";
 
@@ -31,7 +30,7 @@ pub enum Error {
 impl Error {
     pub fn message(self) -> &'static str {
         match self {
-            Self::Configuration => "服务地址无效。请检查 WORKSPACE_PUBLIC_ORIGIN。",
+            Self::Configuration => "登录配置无效。请检查 config.toml 或 WORKSPACE_PUBLIC_ORIGIN。",
             Self::Unavailable => "无法连接登录服务，请重试。",
             Self::InvalidResponse => "登录服务返回了无效响应，请重试。",
             Self::Unauthorized | Self::Expired => "登录已过期，请重新登录。",

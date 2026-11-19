@@ -1,12 +1,10 @@
-use std::{
-    env,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
 use nsh_core::prelude::*;
 
 use crate::{
-    session::{Api, DEFAULT_ORIGIN, Error, network},
+    config,
+    session::{Api, Error, network},
     ui,
 };
 
@@ -58,11 +56,7 @@ struct Account {
 
 #[component]
 pub fn AccountControl() -> impl IntoElement {
-    let api = match env::var("WORKSPACE_PUBLIC_ORIGIN") {
-        Ok(origin) => Api::new(&origin),
-        Err(env::VarError::NotPresent) => Api::new(DEFAULT_ORIGIN),
-        Err(_) => Err(Error::Configuration),
-    };
+    let api = config::public_origin().and_then(|origin| Api::new(&origin));
     let status = signal(match &api {
         Ok(_) => Status::Busy("正在恢复登录…"),
         Err(error) => Status::SignedOut(error.message()),

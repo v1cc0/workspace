@@ -12,6 +12,9 @@ use nsh_platform_windows as platform;
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 fn main() -> impl std::process::Termination {
     env_logger::init();
+    if let Err(err) = nsh_app_workspace::write_config_example() {
+        eprintln!("Workspace: could not create config.toml.example: {err}");
+    }
     platform::run_app(
         platform::AppSource::Rust(platform::Root::of::<nsh_app_workspace::App>()),
         platform::AppOptions {

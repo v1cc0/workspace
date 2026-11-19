@@ -3238,8 +3238,10 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.1",
+ "tempfile",
  "tokio",
  "tokio-rustls",
+ "toml 1.2.1+spec-1.1.0",
  "url",
  "webkit6",
 ]

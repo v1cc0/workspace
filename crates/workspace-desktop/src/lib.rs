@@ -3,11 +3,14 @@
 mod account;
 #[cfg(target_os = "linux")]
 pub mod browser;
+mod config;
 mod session;
 mod ui;
 
 use nsh_base::theme;
 use nsh_core::prelude::*;
+
+pub use config::write_example as write_config_example;
 
 #[native_module("workspace/native")]
 fn native(registry: &mut Registry) {

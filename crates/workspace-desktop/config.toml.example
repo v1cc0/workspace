@@ -1,0 +1,6 @@
+# Workspace desktop configuration
+# To use these settings, copy this file to config.toml in the same directory.
+
+# Workspace login service origin. Use HTTPS or HTTP on a loopback address.
+# WORKSPACE_PUBLIC_ORIGIN overrides this value.
+public_origin = "http://127.0.0.1:8789"
