@@ -33,6 +33,7 @@ fn BrowserFixture() -> impl IntoElement {
         native("workspace.browser")
             .flex_1()
             .prop("src", JsonValue::from(src))
+            .prop("zoom", JsonValue::from(1.25))
             .on_native_event(|event: &NativeEvent| {
                 EVENTS
                     .lock()
@@ -359,6 +360,19 @@ fn native_browser_uses_quic_for_http_https_and_fails_closed() -> anyhow::Result<
             .any(|(name, _)| name == "error")
     });
     assert_eq!(network.accepts.load(Ordering::SeqCst), 0);
+    let mut widgets = vec![window.child().unwrap()];
+    let zoom = loop {
+        let widget = widgets.pop().expect("embedded WebKit view");
+        if let Some(web_view) = widget.downcast_ref::<webkit6::WebView>() {
+            break web_view.zoom_level();
+        }
+        let mut child = widget.first_child();
+        while let Some(widget) = child {
+            child = widget.next_sibling();
+            widgets.push(widget);
+        }
+    };
+    assert_eq!(zoom, 1.25);
     for (scheme, address) in [("http", network.http), ("https", network.https)] {
         network.requests.lock().unwrap().clear();
         load(

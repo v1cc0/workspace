@@ -186,6 +186,12 @@ impl NativeComponent for Browser {
 
     fn set_prop(&mut self, name: &str, value: Option<&JsonValue>) {
         let Some(value) = value else { return };
+        if name == "zoom" {
+            if let Some(factor) = value.as_f64() {
+                self.web.set_zoom_level(factor.clamp(0.8, 1.6));
+            }
+            return;
+        }
         let command = match name {
             "back" => 0,
             "forward" => 1,

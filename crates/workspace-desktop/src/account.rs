@@ -111,17 +111,19 @@ pub fn AccountControl() -> impl IntoElement {
 
     view()
         .flex_row()
+        .flex_wrap()
         .items_center()
-        .gap_3()
-        .child(ui::action_button(
-            "account-action",
-            move || status.get().action(),
-            move || matches!(status.get(), Status::Busy(_)) || account.api.with(|api| api.is_err()),
-            move || account.press(),
-        ))
+        .gap(ui::Zoom::current().size(12.0))
         .child(ui::status_text("account-status", move || {
             status.get().text()
         }))
+        .child(ui::action_button(
+            "account-action",
+            move || status.get().action(),
+            false,
+            move || matches!(status.get(), Status::Busy(_)) || account.api.with(|api| api.is_err()),
+            move || account.press(),
+        ))
 }
 
 impl Account {

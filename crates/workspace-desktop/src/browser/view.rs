@@ -2,9 +2,23 @@ use std::time::Duration;
 
 use nsh_core::{JsonValue, prelude::*};
 
-use crate::ui::{action_button, browser_address, status_text};
+use crate::ui::{Zoom, action_button, browser_address, status_text};
 
-pub(crate) fn browser_view() -> impl IntoElement {
+pub(crate) fn browser_view(selected: Signal<bool>) -> impl IntoElement {
+    let zoom = Zoom::current();
+    let field = element_ref();
+    effect(move || {
+        if selected.get() {
+            on_key_with(
+                "ctrl+l",
+                KeyOptions {
+                    when: nsh_core::keymap::When::Always,
+                    ..Default::default()
+                },
+                move |_| field.focus(),
+            );
+        }
+    });
     let address = signal(String::new());
     let navigation = signal((String::new(), 0_u64));
     let message = signal("");
@@ -48,33 +62,35 @@ pub(crate) fn browser_view() -> impl IntoElement {
     view()
         .flex_1()
         .min_h_0()
-        .gap_2()
-        .px_5()
-        .pb_5()
+        .gap(zoom.size(12.0))
         .child(
             view()
                 .flex_row()
                 .items_center()
-                .gap_2()
+                .gap(zoom.size(6.0))
                 .child(action_button(
                     "browser-back",
                     || "后退",
+                    false,
                     move || !ready() || !history.get().0,
                     move || back.update(|value| *value += 1),
                 ))
                 .child(action_button(
                     "browser-forward",
                     || "前进",
+                    false,
                     move || !ready() || !history.get().1,
                     move || forward.update(|value| *value += 1),
                 ))
                 .child(action_button(
                     "browser-reload",
                     || "刷新",
+                    false,
                     move || !ready() || navigation.get().0.is_empty(),
                     move || reload.update(|value| *value += 1),
                 ))
                 .child(browser_address(
+                    field,
                     move || address.get(),
                     move |value| address.set(value.to_owned()),
                     navigate,
@@ -82,12 +98,13 @@ pub(crate) fn browser_view() -> impl IntoElement {
                 .child(action_button(
                     "browser-open",
                     || "打开",
+                    true,
                     move || !ready(),
                     move || navigate(&address.get_untracked()),
                 )),
         )
         .child(
-            view().flex_row().gap_2().children(
+            view().flex_row().flex_wrap().gap(zoom.size(6.0)).children(
                 [
                     ("Google", "https://www.google.com/"),
                     ("Twitter", "https://twitter.com/"),
@@ -97,7 +114,13 @@ pub(crate) fn browser_view() -> impl IntoElement {
                 ]
                 .into_iter()
                 .map(move |(site, url)| {
-                    action_button(site, move || site, move || !ready(), move || navigate(url))
+                    action_button(
+                        site,
+                        move || site,
+                        false,
+                        move || !ready(),
+                        move || navigate(url),
+                    )
                 }),
             ),
         )
@@ -125,6 +148,7 @@ pub(crate) fn browser_view() -> impl IntoElement {
                             serde_json::json!([url, revision, id])
                         }
                     })
+                    .prop("zoom", move || JsonValue::from(f64::from(zoom.factor())))
                     .prop("back", move || JsonValue::from(back.get()))
                     .prop("forward", move || JsonValue::from(forward.get()))
                     .prop("reload", move || JsonValue::from(reload.get()))

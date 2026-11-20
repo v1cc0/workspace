@@ -1,5 +1,19 @@
 # Workspace desktop design
 
+## Scandinavian desktop
+
+The top bar groups identity and account. One rule separates it from the navigation row. Notes use a quiet editing surface beside a plain reading surface. The browser groups the address and history controls, with bookmarks and connection status on a secondary row. The embedded page owns its colors. The palette follows system light and dark appearance. The app uses system UI text and monospace in the editing buffer.
+
+One window percentage scales the chrome, editor, preview and web page. Notes panes stack when the scaled columns become narrow. The native input handles text entry in Vim Insert mode, and the mode and its keys appear next to the draft status.
+
+| State change | Motion | Reduced motion |
+| --- | --- | --- |
+| Button and tab hover or press | 120 ms color transition, ease-out | Immediate |
+| Keyboard focus, zoom and Vim mode | Immediate ring, reflow or label update | Immediate |
+| Tab change, draft rendering and tunnel status | Immediate content update with retained view state | Immediate |
+
+Linux captures in `.nsh/nordic-*.png` show the light and dark palettes, shared radius, aligned controls, keyboard focus and disabled browser actions. The 160% capture checks the editor and preview typography at the upper limit. The native and headless tests exercise focus-dependent Vim modes, zoom reset and draft retention. Hover timing and complete screen-reader navigation still need manual checks.
+
 ## Scope and foundations
 
 P0 verifies a Linux desktop Markdown editing surface in Rust NSH 0.6.0. The primary task is editing Chinese Markdown and reading its native preview. The draft belongs to `App` and lives only until the window closes; this probe does not open or save notes. The repository launches this editor by default.
