@@ -49,6 +49,17 @@ fn write_example_in(dir: &Path) -> io::Result<()> {
 #[derive(Default, Deserialize)]
 struct Config {
     public_origin: Option<String>,
+    #[cfg(target_os = "linux")]
+    tunnel_certificate: Option<PathBuf>,
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn tunnel_certificate() -> Result<Option<PathBuf>, Error> {
+    let Some(dir) = config_dir() else {
+        return Ok(None);
+    };
+    let desktop: Config = read_config(&dir.join("config.toml"))?;
+    Ok(desktop.tunnel_certificate.map(|path| dir.join(path)))
 }
 
 pub(crate) fn public_origin() -> Result<String, Error> {

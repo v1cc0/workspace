@@ -21,7 +21,29 @@ certificate = "fullchain.pem"
 private_key = "privkey.pem"
 ```
 
-`listen` 是服务监听的 UDP 地址。`endpoint` 必须能从桌面访问，`server_name` 必须与证书匹配。桌面用系统信任库验证证书。证书和私钥可使用绝对路径，也可相对于服务端配置目录。部署时开放相应 UDP 端口，证书续期后重启服务。
+`listen` 是服务监听的 UDP 地址。`endpoint` 必须能从桌面访问，`server_name` 必须与证书匹配。桌面默认用系统信任库验证证书。证书和私钥可使用绝对路径，也可相对于服务端配置目录。部署时开放相应 UDP 端口，证书续期后重启服务。
+
+桌面和服务在同一台 Linux 机器上时，可使用本机证书。进入 `server/config.toml` 所在目录，生成一张有效期为 365 天的证书。
+
+```sh
+(umask 077 && openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 \
+  -noenc -days 365 -subj /CN=localhost \
+  -addext subjectAltName=DNS:localhost -addext basicConstraints=critical,CA:FALSE \
+  -keyout localhost-key.pem -out localhost-cert.pem)
+```
+
+在服务端 `config.toml` 添加以下配置。
+
+```toml
+[tunnel]
+listen = "127.0.0.1:4433"
+endpoint = "127.0.0.1:4433"
+server_name = "localhost"
+certificate = "localhost-cert.pem"
+private_key = "localhost-key.pem"
+```
+
+在上一级目录的桌面 `config.toml` 添加 `tunnel_certificate = "server/localhost-cert.pem"`，然后重启服务和桌面。桌面只在 QUIC 握手中使用这张证书，仍会验证 `server_name`。服务启动时会打印 `Workspace QUIC tunnel listening on 127.0.0.1:4433`。
 
 QUIC 只接受有效的 Workspace 会话。服务限制出口为公网 IP 的 TCP 80 和 443 端口，并拒绝包含私网结果的域名解析。部署时用出口防火墙阻止访问本机和部署环境中的内部网段。注销会关闭当前会话的活动隧道。
 

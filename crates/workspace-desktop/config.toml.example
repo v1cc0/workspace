@@ -4,3 +4,6 @@
 # Workspace login service origin. Use HTTPS or HTTP on a loopback address.
 # WORKSPACE_PUBLIC_ORIGIN overrides this value.
 public_origin = "http://127.0.0.1:8789"
+
+# Optional PEM trust anchor for Linux remote browsing. The default uses system trust.
+# tunnel_certificate = "server/localhost-cert.pem"

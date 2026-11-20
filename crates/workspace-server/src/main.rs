@@ -166,6 +166,11 @@ async fn main() -> StartupResult<()> {
             endpoint.local_addr()?
         );
         tokio::spawn(tunnel::serve(endpoint, app.clone()));
+    } else {
+        eprintln!(
+            "Workspace remote browsing is disabled. Configure [tunnel] in {}.",
+            dir.join("config.toml").display()
+        );
     }
     eprintln!("Workspace authentication API listening on {listen}");
     axum::serve(listener, app.routes()).await?;

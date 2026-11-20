@@ -1,5 +1,6 @@
 use std::{
     net::SocketAddr,
+    path::Path,
     sync::{Arc, OnceLock},
     time::Duration,
 };
@@ -7,6 +8,10 @@ use std::{
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use nsh_platform_linux::Components;
 use quinn::{Connection, Endpoint};
+use rustls::{
+    RootCertStore,
+    pki_types::{CertificateDer, pem::PemObject},
+};
 use tokio::{net::TcpListener, time::timeout};
 use url::{Host, Url};
 use workspace_protocol::{self as wire, TunnelConfig};
@@ -74,8 +79,21 @@ pub(crate) fn install(connection: Option<Connection>) {
 
 pub(crate) async fn connect(api: Api, token: String) -> Result<Connection, Error> {
     let config = api.tunnel(&token).await?;
-    let tls = quinn::ClientConfig::try_with_platform_verifier().map_err(|_| Error::Unavailable)?;
+    let certificate = crate::config::tunnel_certificate()?;
+    let tls = client_tls(certificate.as_deref())?;
     dial(config, &token, tls).await
+}
+
+fn client_tls(certificate: Option<&Path>) -> Result<quinn::ClientConfig, Error> {
+    if let Some(path) = certificate {
+        let cert = CertificateDer::from_pem_file(path).map_err(|_| Error::Configuration)?;
+        let mut roots = RootCertStore::empty();
+        roots.add(cert).map_err(|_| Error::Configuration)?;
+        quinn::ClientConfig::with_root_certificates(Arc::new(roots))
+            .map_err(|_| Error::Configuration)
+    } else {
+        quinn::ClientConfig::try_with_platform_verifier().map_err(|_| Error::Unavailable)
+    }
 }
 
 async fn dial(
@@ -153,6 +171,42 @@ pub(super) fn normalize_url(value: &str) -> Option<String> {
         && url.username().is_empty()
         && url.password().is_none())
     .then_some(url.into())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn quic_trusts_configured_certificate_and_checks_server_name() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("localhost.pem");
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()])?;
+    std::fs::write(&path, cert.cert.pem())?;
+    let key = rustls::pki_types::PrivateKeyDer::Pkcs8(cert.signing_key.serialize_der().into());
+    let server = Endpoint::server(
+        quinn::ServerConfig::with_single_cert(vec![cert.cert.der().clone()], key)?,
+        "127.0.0.1:0".parse()?,
+    )?;
+    let address = server.local_addr()?;
+    tokio::spawn(async move {
+        while let Some(incoming) = server.accept().await {
+            if let Ok(connection) = incoming.await {
+                connection.closed().await;
+            }
+        }
+    });
+    let mut client = Endpoint::client("127.0.0.1:0".parse()?)?;
+    client.set_default_client_config(client_tls(Some(&path)).unwrap());
+    assert!(
+        timeout(wire::TIMEOUT, client.connect(address, "wrong.invalid")?)
+            .await?
+            .is_err()
+    );
+    let connection = timeout(wire::TIMEOUT, client.connect(address, "localhost")?).await??;
+    assert_eq!(connection.remote_address(), address);
+    assert_eq!(
+        client_tls(Some(&temp.path().join("missing.pem"))).err(),
+        Some(Error::Configuration)
+    );
+    Ok(())
 }
 
 #[cfg(test)]
