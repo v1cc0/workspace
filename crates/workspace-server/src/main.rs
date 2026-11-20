@@ -1,6 +1,5 @@
 use std::{
     env,
-    net::SocketAddr,
     path::Path,
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -21,6 +20,8 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use tokio::{net::TcpListener, sync::Mutex};
 use turso::{Builder, Connection, IntoParams, Row, params, transaction::TransactionBehavior};
+
+mod config;
 
 const GATEWAY: &str = "https://dev-oauth.pages.dev/";
 const START: &str = "/v1/auth/github/start";
@@ -104,47 +105,49 @@ async fn main() -> StartupResult<()> {
     let [command] = args.as_slice() else {
         return Err("usage: workspace-server migrate|serve".into());
     };
-    let path = env::var("WORKSPACE_DB_PATH")
-        .map_err(|_| "Set WORKSPACE_DB_PATH to the path of the Turso database file")?;
-    if path.is_empty() || path == ":memory:" {
-        return Err("WORKSPACE_DB_PATH must name a database file".into());
+    if !matches!(command.as_str(), "migrate" | "serve") {
+        return Err("usage: workspace-server migrate|serve".into());
     }
-    match command.as_str() {
-        "migrate" => migrate(&mut open(&path).await?).await?,
-        "serve" => {
-            if !Path::new(&path).is_file() {
-                return Err("run workspace-server migrate before serve".into());
-            }
-            let db = open(&path).await?;
-            if schema_version(&db).await? != SCHEMA_VERSION {
-                return Err("unsupported database schema; run workspace-server migrate".into());
-            }
-            let listen: SocketAddr = setting("WORKSPACE_LISTEN", "127.0.0.1:8789")?.parse()?;
-            if !listen.ip().is_loopback() {
-                return Err("WORKSPACE_LISTEN must use a loopback address".into());
-            }
-            let origin = public_origin(&setting(
-                "WORKSPACE_PUBLIC_ORIGIN",
-                &format!("http://{listen}"),
-            )?)?;
-            let app = Arc::new(App::new(db, origin, Url::parse(GATEWAY)?)?);
-            let listener = TcpListener::bind(listen).await?;
-            eprintln!(
-                "Workspace authentication API listening on {}",
-                listener.local_addr()?
-            );
-            axum::serve(listener, app.routes()).await?;
-        }
-        _ => return Err("usage: workspace-server migrate|serve".into()),
-    }
-    Ok(())
-}
+    let dir = config::server_dir()?;
+    let settings = config::Config::load(&dir)?;
+    let default_path = dir.join("auth.db");
+    let override_path = config::setting("WORKSPACE_DB_PATH")?;
+    let path = match override_path.as_deref() {
+        Some("" | ":memory:") => return Err("WORKSPACE_DB_PATH must name a database file".into()),
+        Some(path) => Path::new(path),
+        None => &default_path,
+    };
+    let use_default_db = override_path.is_none();
+    let path_str = path
+        .to_str()
+        .ok_or("The database path must be valid UTF-8")?;
 
-fn setting(name: &str, default: &str) -> Result<String, env::VarError> {
-    match env::var(name) {
-        Err(env::VarError::NotPresent) => Ok(default.into()),
-        result => result,
+    if command == "migrate" {
+        if use_default_db {
+            config::create_default_db(path)?;
+        }
+        return migrate(&mut open(path_str).await?).await;
     }
+
+    let listener = TcpListener::bind(settings.listen()?).await?;
+    let listen = listener.local_addr()?;
+    let origin = public_origin(&settings.public_origin(listen)?)?;
+    if use_default_db {
+        config::create_default_db(path)?;
+    } else if !path.is_file() {
+        return Err("run workspace-server migrate before serve for a custom database".into());
+    }
+    let mut db = open(path_str).await?;
+    if use_default_db && schema_version(&db).await? == 0 {
+        migrate(&mut db).await?;
+    }
+    if schema_version(&db).await? != SCHEMA_VERSION {
+        return Err("unsupported database schema; run workspace-server migrate".into());
+    }
+    let app = Arc::new(App::new(db, origin, Url::parse(GATEWAY)?)?);
+    eprintln!("Workspace authentication API listening on {listen}");
+    axum::serve(listener, app.routes()).await?;
+    Ok(())
 }
 
 fn public_origin(value: &str) -> StartupResult<Url> {
@@ -158,9 +161,7 @@ fn public_origin(value: &str) -> StartupResult<Url> {
         || url.fragment().is_some()
         || !(url.scheme() == "https" || (url.scheme() == "http" && loopback))
     {
-        return Err(
-            "WORKSPACE_PUBLIC_ORIGIN must be an HTTPS origin or a loopback HTTP origin".into(),
-        );
+        return Err("public_origin must be an HTTPS origin or a loopback HTTP origin".into());
     }
     Ok(url)
 }
@@ -187,7 +188,17 @@ async fn migrate(db: &mut Connection) -> StartupResult<()> {
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .await?;
     match schema_version(&tx).await? {
-        0 => tx.execute_batch(include_str!("schema.sql")).await?,
+        0 => {
+            if first(&tx, "SELECT 1 FROM sqlite_schema LIMIT 1", ())
+                .await?
+                .is_some()
+            {
+                return Err(
+                    "Cannot initialize a nonempty database with no Workspace schema version".into(),
+                );
+            }
+            tx.execute_batch(include_str!("schema.sql")).await?;
+        }
         SCHEMA_VERSION => {}
         _ => return Err("unsupported database schema version".into()),
     }

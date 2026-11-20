@@ -296,6 +296,30 @@ async fn rejects_missing_identity_other_provider_expiration_and_denial() {
     gateway_task.abort();
 }
 
+#[tokio::test]
+async fn initializes_default_files_and_preserves_existing_settings() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("workspace/server");
+    config::Config::load(&dir).unwrap();
+    let config_path = dir.join("config.toml");
+    assert!(
+        std::fs::read_to_string(&config_path)
+            .unwrap()
+            .contains("listen = \"127.0.0.1:8789\"")
+    );
+    let new_config = "listen = \"127.0.0.1:8790\"\n";
+    std::fs::write(&config_path, new_config).unwrap();
+    config::Config::load(&dir).unwrap();
+    assert_eq!(std::fs::read_to_string(config_path).unwrap(), new_config);
+
+    let path = dir.join("auth.db");
+    config::create_default_db(&path).unwrap();
+    let mut db = open(path.to_str().unwrap()).await.unwrap();
+    migrate(&mut db).await.unwrap();
+    config::create_default_db(&path).unwrap();
+    assert_eq!(schema_version(&db).await.unwrap(), SCHEMA_VERSION);
+}
+
 #[test]
 fn public_origin_requires_https_except_on_loopback() {
     assert!(public_origin("http://127.0.0.1:8080").is_ok());

@@ -1,6 +1,7 @@
 use std::{
     env, fs,
     io::{self, ErrorKind, Write},
+    net::SocketAddr,
     path::{Path, PathBuf},
 };
 
@@ -45,7 +46,7 @@ fn write_example_in(dir: &Path) -> io::Result<()> {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 struct Config {
     public_origin: Option<String>,
 }
@@ -61,15 +62,30 @@ pub(crate) fn public_origin() -> Result<String, Error> {
     }
 }
 
+#[derive(Default, Deserialize)]
+struct ServerConfig {
+    public_origin: Option<String>,
+    listen: Option<SocketAddr>,
+}
+
 fn read_origin(dir: &Path) -> Result<String, Error> {
-    match fs::read_to_string(dir.join("config.toml")) {
-        Ok(text) => {
-            let config: Config = toml::from_str(&text).map_err(|_| Error::Configuration)?;
-            Ok(config
-                .public_origin
-                .unwrap_or_else(|| DEFAULT_ORIGIN.into()))
-        }
-        Err(err) if err.kind() == ErrorKind::NotFound => Ok(DEFAULT_ORIGIN.into()),
+    let desktop: Config = read_config(&dir.join("config.toml"))?;
+    if let Some(origin) = desktop.public_origin {
+        return Ok(origin);
+    }
+    let server: ServerConfig = read_config(&dir.join("server/config.toml"))?;
+    Ok(server.public_origin.unwrap_or_else(|| {
+        server.listen.map_or_else(
+            || DEFAULT_ORIGIN.into(),
+            |listen| format!("http://{listen}"),
+        )
+    }))
+}
+
+fn read_config<T: Default + serde::de::DeserializeOwned>(path: &Path) -> Result<T, Error> {
+    match fs::read_to_string(path) {
+        Ok(text) => toml::from_str(&text).map_err(|_| Error::Configuration),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(T::default()),
         Err(_) => Err(Error::Configuration),
     }
 }
@@ -110,7 +126,19 @@ mod tests {
         let config = temp.path().join("config.toml");
         assert_eq!(read_origin(temp.path()).unwrap(), DEFAULT_ORIGIN);
         fs::write(&config, "legacy = true\n")?;
-        assert_eq!(read_origin(temp.path()).unwrap(), DEFAULT_ORIGIN);
+        let server_dir = temp.path().join("server");
+        fs::create_dir(&server_dir)?;
+        let server_config = server_dir.join("config.toml");
+        fs::write(&server_config, "listen = \"127.0.0.1:8790\"\n")?;
+        assert_eq!(read_origin(temp.path()).unwrap(), "http://127.0.0.1:8790");
+        fs::write(
+            &server_config,
+            "public_origin = \"https://server.example.org\"\n",
+        )?;
+        assert_eq!(
+            read_origin(temp.path()).unwrap(),
+            "https://server.example.org"
+        );
         fs::write(
             &config,
             "public_origin = \"https://workspace.example.org\"\n",

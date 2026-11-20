@@ -21,7 +21,7 @@ GTK_IM_MODULE=fcitx cargo test --locked --test browser_proxy native_browser -- -
 
 首次运行 `workspace` 时，应用在 `~/.config/workspace/` 创建 [config.toml.example](config.toml.example)。若设置了绝对路径 `XDG_CONFIG_HOME`，应用使用 `$XDG_CONFIG_HOME/workspace/`。应用保留目录中已有的示例和配置文件。
 
-自定义登录地址时，把示例复制为同目录下的 `config.toml`，或在已有文件中加入 `public_origin`。地址应与登录服务的 `WORKSPACE_PUBLIC_ORIGIN` 一致。桌面进程的 `WORKSPACE_PUBLIC_ORIGIN` 环境变量优先于配置文件。修改后重启桌面。
+桌面依次查找 `WORKSPACE_PUBLIC_ORIGIN` 环境变量、桌面 `config.toml` 的 `public_origin`、`server/config.toml` 的 `public_origin` 或 `listen`，最后使用默认地址。连接本机服务时，两端可使用同一份服务端配置。连接远程服务时，可把示例复制为桌面 `config.toml`，并填入远程登录地址。修改后重启桌面。
 
 桌面在启动时从系统凭据库恢复会话，再向服务验证。Linux 的 Secret Service 锁定或不可用时，登录界面显示「仅本次运行」。解锁后重新登录可保存会话。退出登录会撤销当前服务端会话并清除已保存的凭据。若服务不可达，桌面会提示远端会话尚未撤销。
 
