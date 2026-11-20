@@ -5,11 +5,43 @@ use axum::{
     http::HeaderMap,
     routing::{get, post},
 };
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 use tokio::net::TcpListener;
 
 const ID: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const TOKEN: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+#[tokio::test]
+async fn network_cancels_its_child_when_the_caller_is_dropped() {
+    struct DropFlag(Arc<AtomicBool>);
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    let dropped = Arc::new(AtomicBool::new(false));
+    let (started, ready) = tokio::sync::oneshot::channel();
+    let flag = dropped.clone();
+    let caller = tokio::spawn(network(async move {
+        let _flag = DropFlag(flag);
+        let _ = started.send(());
+        std::future::pending::<Result<(), Error>>().await
+    }));
+    ready.await.unwrap();
+    caller.abort();
+    let _ = caller.await;
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while !dropped.load(Ordering::SeqCst) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("dropping the caller aborts the network request");
+}
 
 #[tokio::test]
 async fn github_flow_is_bound_to_workspace_and_verifier() {

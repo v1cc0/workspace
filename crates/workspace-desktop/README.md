@@ -25,7 +25,9 @@ GTK_IM_MODULE=fcitx cargo test --locked --test browser_proxy native_browser -- -
 
 桌面在启动时从系统凭据库恢复会话，再向服务验证。Linux 的 Secret Service 锁定或不可用时，登录界面显示「仅本次运行」。解锁后重新登录可保存会话。退出登录会撤销当前服务端会话并清除已保存的凭据。若服务不可达，桌面会提示远端会话尚未撤销。
 
-`src/browser.rs` 提供应用自有的 GTK4/WebKit native component。调用方先用实际代理地址建立临时网络 session，再注册 `workspace.browser` 并传入 `src` URL。当前编辑窗口未添加浏览器页面，也未启动代理；`tests/browser_proxy.rs` 使用 `tests/support/proxy.rs` 和受控本机 QUIC 出口，验证 HTTP/HTTPS、重定向、CSS/图片/脚本/fetch、WS/WSS、loopback 目标，以及 QUIC/代理关闭后不直连。测试证书仅在该夹具的临时 session 中信任，不改变系统或生产 TLS 验证。
+Linux 桌面可在「笔记」和「远程浏览」之间切换。服务启用 QUIC 后，登录用户可在「远程浏览」输入地址或打开快捷链接。WebKit 通过本机代理和已认证的 QUIC 连接访问网页。注销或隧道中断会关闭网页并清空地址和历史。连接恢复后可重新打开网页。
+
+`tests/browser_proxy.rs` 使用正式的本机代理和受控 QUIC 测试出口，验证 HTTP、HTTPS、重定向、子资源、WebSocket 及断连后无直连。测试证书只在临时测试会话中受信任。
 
 根目录的 `cargo build --release` 生成 `workspace`（NSH 桌面）和 `workspace-server`（登录服务）。二进制位于 Cargo 构建目录的 `release/` 下，本项目默认路径为 `target/release/`。如果 Cargo 配置了自定义构建目录，运行 `cargo metadata --no-deps --format-version 1` 查看 `target_directory`。要直接输入 `workspace` 启动，请将对应的 `release/` 目录加入 `PATH`。
 

@@ -1,0 +1,61 @@
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use url::{Host, Url};
+
+pub const VERSION: u8 = 1;
+pub const TOKEN_LEN: usize = 43;
+pub const TARGET_LIMIT: usize = 1024;
+pub const TIMEOUT: Duration = Duration::from_secs(10);
+pub const OK: u8 = 0;
+pub const REJECTED: u8 = 1;
+pub const UNAVAILABLE: u8 = 2;
+
+#[derive(Deserialize, Serialize)]
+pub struct TunnelConfig {
+    pub version: u8,
+    pub endpoint: String,
+    pub server_name: String,
+}
+
+pub fn authority(value: &str) -> Option<(Host<String>, u16)> {
+    let (host, port) = value.rsplit_once(':')?;
+    if host.is_empty()
+        || host.bytes().any(|b| {
+            matches!(b, b'/' | b'\\' | b'@' | b'%' | b'?' | b'#')
+                || b.is_ascii_whitespace()
+                || b.is_ascii_control()
+        })
+        || (host.contains(':') && !(host.starts_with('[') && host.ends_with(']')))
+    {
+        return None;
+    }
+    let port = port.parse::<u16>().ok().filter(|port| *port > 0)?;
+    let url = Url::parse(&format!("http://{host}")).ok()?;
+    Some((url.host()?.to_owned(), port))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn authority_requires_a_host_and_port_without_url_parts() {
+        assert_eq!(
+            authority("example.com:443"),
+            Some((Host::Domain("example.com".into()), 443))
+        );
+        assert!(matches!(authority("[::1]:80"), Some((Host::Ipv6(_), 80))));
+        for invalid in [
+            "example.com",
+            "example.com:0",
+            "a@b:80",
+            "a/b:80",
+            "a%2fb:80",
+            "::1:80",
+            "a?#b:80",
+        ] {
+            assert!(authority(invalid).is_none(), "{invalid}");
+        }
+    }
+}

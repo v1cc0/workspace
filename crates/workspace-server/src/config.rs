@@ -11,18 +11,27 @@ use serde::Deserialize;
 use crate::StartupResult;
 
 const DEFAULT_LISTEN: &str = "127.0.0.1:8789";
-const DEFAULT_CONFIG: &str = r#"# Workspace login server. Restart the server after editing this file.
+const DEFAULT_CONFIG: &str = r#"# Workspace server. Restart the server after editing this file.
 # WORKSPACE_LISTEN and WORKSPACE_PUBLIC_ORIGIN override these settings.
 listen = "127.0.0.1:8789"
 
 # Set this for an HTTPS reverse proxy. The default uses the listen address.
 # public_origin = "https://workspace.example.org"
+
+# Enable remote browsing by configuring the QUIC listener and its TLS certificate.
+# [tunnel]
+# listen = "0.0.0.0:4433"
+# endpoint = "workspace.example.org:4433"
+# server_name = "workspace.example.org"
+# certificate = "fullchain.pem"
+# private_key = "privkey.pem"
 "#;
 
 #[derive(Deserialize)]
 pub(crate) struct Config {
     listen: Option<String>,
     public_origin: Option<String>,
+    pub(crate) tunnel: Option<crate::tunnel::Settings>,
 }
 
 pub(crate) fn server_dir() -> StartupResult<PathBuf> {

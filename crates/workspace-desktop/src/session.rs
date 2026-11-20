@@ -25,6 +25,8 @@ pub enum Error {
     Expired,
     Denied,
     Browser,
+    #[cfg(target_os = "linux")]
+    TunnelUnavailable,
 }
 
 impl Error {
@@ -36,19 +38,46 @@ impl Error {
             Self::Unauthorized | Self::Expired => "登录已过期，请重新登录。",
             Self::Denied => "GitHub 授权未完成，请重试。",
             Self::Browser => "无法打开系统浏览器，请重试。",
+            #[cfg(target_os = "linux")]
+            Self::TunnelUnavailable => "登录服务尚未启用远程浏览，请先配置 QUIC 隧道。",
         }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn start_proxy(
+    task: impl Future<Output = std::io::Result<()>> + Send + 'static,
+) -> std::io::Result<()> {
+    let runtime = RUNTIME
+        .as_ref()
+        .map_err(|error| std::io::Error::other(error.to_string()))?;
+    runtime.spawn(async move {
+        if let Err(error) = task.await {
+            log::error!("Local browser proxy stopped: {error}");
+        }
+    });
+    Ok(())
+}
+
+struct AbortOnDrop(tokio::task::AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
     }
 }
 
 pub async fn network<T: Send + 'static>(
     task: impl Future<Output = Result<T, Error>> + Send + 'static,
 ) -> Result<T, Error> {
-    RUNTIME
+    let handle = RUNTIME
         .as_ref()
         .map_err(|_| Error::Unavailable)?
-        .spawn(task)
-        .await
-        .map_err(|_| Error::Unavailable)?
+        .spawn(task);
+    let abort = AbortOnDrop(handle.abort_handle());
+    let result = handle.await.map_err(|_| Error::Unavailable)?;
+    drop(abort);
+    result
 }
 
 async fn vault<T: Send + 'static>(
@@ -220,6 +249,29 @@ impl Api {
         )
         .await?;
         Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub async fn tunnel(&self, token: &str) -> Result<workspace_protocol::TunnelConfig, Error> {
+        let response = self
+            .client
+            .get(self.url("/v1/tunnel/config"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(|_| Error::Unavailable)?;
+        if response.status() == StatusCode::NOT_FOUND {
+            return Err(Error::TunnelUnavailable);
+        }
+        let config: workspace_protocol::TunnelConfig =
+            decode(expect_status(response, StatusCode::OK)?).await?;
+        if config.version != workspace_protocol::VERSION
+            || workspace_protocol::authority(&config.endpoint).is_none()
+            || rustls::pki_types::ServerName::try_from(config.server_name.as_str()).is_err()
+        {
+            return Err(Error::InvalidResponse);
+        }
+        Ok(config)
     }
 
     pub async fn restore(&self) -> Option<String> {

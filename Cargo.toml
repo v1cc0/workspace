@@ -1,6 +1,10 @@
 [workspace]
 resolver = "3"
-members = ["crates/workspace-desktop", "crates/workspace-server"]
+members = ["crates/workspace-desktop", "crates/workspace-protocol", "crates/workspace-server"]
+
+[workspace.dependencies]
+workspace-protocol = { path = "crates/workspace-protocol" }
+quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 
 [workspace.metadata.project]
 name = "workspace"

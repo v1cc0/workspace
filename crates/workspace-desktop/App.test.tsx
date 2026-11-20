@@ -25,3 +25,13 @@ test("long drafts remain editable with reduced motion in a small dark window", a
   await app.type("id:markdown-editor", "长文后继续编辑");
   await app.waitFor("id:markdown-preview >> text:长文后继续编辑");
 });
+
+test("switching to remote browsing keeps the notes draft", async () => {
+  const app = await open(".", { width: 1100, height: 760, platform: "linux" });
+  await app.clear("id:markdown-editor");
+  await app.type("id:markdown-editor", "尚未保存的笔记");
+  await app.press("id:tab-browser");
+  await app.waitFor("id:browser-status");
+  await app.press("id:tab-notes");
+  expect(app.value("id:markdown-editor")).toBe("尚未保存的笔记");
+});

@@ -15,15 +15,20 @@ fn main() -> impl std::process::Termination {
     if let Err(err) = nsh_app_workspace::write_config_example() {
         eprintln!("Workspace: could not create config.toml.example: {err}");
     }
+    let options = platform::AppOptions {
+        title: "Workspace · NSH".to_owned(),
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        app_id: "com.example.workspace".to_owned(),
+        size: (1100, 760),
+        ..Default::default()
+    };
+    #[cfg(target_os = "linux")]
+    if let Err(error) = nsh_app_workspace::browser::initialize(&options.components) {
+        log::error!("Remote browser could not start: {error}");
+    }
     platform::run_app(
         platform::AppSource::Rust(platform::Root::of::<nsh_app_workspace::App>()),
-        platform::AppOptions {
-            title: "Workspace · NSH 编辑验证".to_owned(),
-            #[cfg(any(target_os = "linux", target_os = "windows"))]
-            app_id: "com.example.workspace".to_owned(),
-            size: (1100, 760),
-            ..Default::default()
-        },
+        options,
     )
 }
 

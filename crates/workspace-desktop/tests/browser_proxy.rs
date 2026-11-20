@@ -1,8 +1,5 @@
 #![cfg(target_os = "linux")]
 
-#[path = "support/proxy.rs"]
-mod proxy;
-
 use std::{
     net::SocketAddr,
     sync::{
@@ -13,7 +10,7 @@ use std::{
 };
 
 use anyhow::Context;
-use nsh_app_workspace::browser;
+use nsh_app_workspace::{browser, proxy};
 use nsh_core::{JsonValue, prelude::*};
 use nsh_platform_linux::{App, AppOptions, AppView, Components, Root, gtk4 as gtk};
 use quinn::Endpoint;
@@ -23,6 +20,8 @@ use tokio::{
     net::{TcpListener, TcpStream},
 };
 use webkit6::prelude::*;
+
+const PASSWORD: &str = "fixture-only";
 
 static SOURCE: Mutex<String> = Mutex::new(String::new());
 static EVENTS: Mutex<Vec<(String, JsonValue)>> = Mutex::new(Vec::new());
@@ -177,7 +176,7 @@ struct Network {
     tunnel: proxy::TunnelState,
     client: Endpoint,
     server: Endpoint,
-    proxy_task: tokio::task::JoinHandle<anyhow::Result<()>>,
+    proxy_task: tokio::task::JoinHandle<std::io::Result<()>>,
     requests: Requests,
     accepts: Arc<AtomicUsize>,
     targets: Requests,
@@ -301,11 +300,11 @@ impl Network {
         ))?);
         let connection = client.connect(server.local_addr()?, "localhost")?.await?;
         let tunnel = proxy::TunnelState::default();
-        tunnel.set(Some(connection)).await;
+        tunnel.set(Some(connection));
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let proxy = listener.local_addr()?;
         let proxy_task =
-            tokio::spawn(proxy::LocalProxy::new(tunnel.clone(), false).serve(listener));
+            tokio::spawn(proxy::LocalProxy::new(tunnel.clone(), PASSWORD).serve(listener));
         Ok(Self {
             http,
             https,
@@ -338,7 +337,8 @@ fn native_browser_uses_quic_for_http_https_and_fails_closed() -> anyhow::Result<
         "workspace.invalid",
     );
     let components = Components::default();
-    browser::register(&components, &session);
+    let password = proxy::session_password(PASSWORD, network.tunnel.snapshot().0);
+    browser::register(&components, &session, network.proxy, password);
     let app = AppView::new(AppOptions {
         components,
         ..Default::default()
@@ -421,7 +421,7 @@ fn native_browser_uses_quic_for_http_https_and_fails_closed() -> anyhow::Result<
     let accepts = network.accepts.load(Ordering::SeqCst);
     network.server.close(0_u32.into(), b"P0 disconnect");
     runtime.block_on(async {
-        let connection = network.tunnel.get().await.unwrap();
+        let connection = network.tunnel.snapshot().1.unwrap();
         tokio::time::timeout(Duration::from_secs(3), connection.closed())
             .await
             .unwrap();
@@ -447,7 +447,7 @@ fn native_browser_uses_quic_for_http_https_and_fails_closed() -> anyhow::Result<
             "strict mode opened an origin TCP connection"
         );
     }
-    runtime.block_on(network.tunnel.set(None));
+    network.tunnel.set(None);
 
     network.proxy_task.abort();
     let _ = runtime.block_on(&mut network.proxy_task);

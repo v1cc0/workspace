@@ -22,6 +22,7 @@ use tokio::{net::TcpListener, sync::Mutex};
 use turso::{Builder, Connection, IntoParams, Row, params, transaction::TransactionBehavior};
 
 mod config;
+mod tunnel;
 
 const GATEWAY: &str = "https://dev-oauth.pages.dev/";
 const START: &str = "/v1/auth/github/start";
@@ -59,6 +60,8 @@ struct App {
     origin: Url,
     gateway: Url,
     http: reqwest::Client,
+    tunnel_config: Option<workspace_protocol::TunnelConfig>,
+    active: tunnel::Active,
 }
 
 impl App {
@@ -67,6 +70,8 @@ impl App {
             db: Mutex::new(db),
             origin,
             gateway,
+            tunnel_config: None,
+            active: tunnel::Active::default(),
             http: reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .timeout(Duration::from_secs(16))
@@ -82,6 +87,7 @@ impl App {
             .route("/v1/auth/flows/{id}/exchange", post(exchange))
             .route("/v1/me", get(me))
             .route("/v1/auth/logout", post(logout))
+            .route("/v1/tunnel/config", get(tunnel_config))
             .route("/health/live", get(|| async { StatusCode::NO_CONTENT }))
             .route("/health/ready", get(ready))
             .layer(DefaultBodyLimit::max(4096))
@@ -101,6 +107,7 @@ impl App {
 
 #[tokio::main]
 async fn main() -> StartupResult<()> {
+    env_logger::init();
     let args = env::args().skip(1).collect::<Vec<_>>();
     let [command] = args.as_slice() else {
         return Err("usage: workspace-server migrate|serve".into());
@@ -144,7 +151,22 @@ async fn main() -> StartupResult<()> {
     if schema_version(&db).await? != SCHEMA_VERSION {
         return Err("unsupported database schema; run workspace-server migrate".into());
     }
-    let app = Arc::new(App::new(db, origin, Url::parse(GATEWAY)?)?);
+    let mut app = App::new(db, origin, Url::parse(GATEWAY)?)?;
+    let endpoint = if let Some(settings) = settings.tunnel {
+        let (endpoint, info) = settings.bind(&dir)?;
+        app.tunnel_config = Some(info);
+        Some(endpoint)
+    } else {
+        None
+    };
+    let app = Arc::new(app);
+    if let Some(endpoint) = endpoint {
+        eprintln!(
+            "Workspace QUIC tunnel listening on {}",
+            endpoint.local_addr()?
+        );
+        tokio::spawn(tunnel::serve(endpoint, app.clone()));
+    }
     eprintln!("Workspace authentication API listening on {listen}");
     axum::serve(listener, app.routes()).await?;
     Ok(())
@@ -236,7 +258,7 @@ fn digest(value: &str) -> String {
 }
 
 fn valid_token(value: &str) -> bool {
-    value.len() == 43
+    value.len() == workspace_protocol::TOKEN_LEN
         && value
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
@@ -592,13 +614,43 @@ async fn me(State(app): State<Arc<App>>, headers: HeaderMap) -> ApiResult<Json<G
     }))
 }
 
+pub(crate) async fn session_identity(
+    db: &Connection,
+    hash: &str,
+) -> turso::Result<Option<(i64, i64)>> {
+    let row = first(
+        db,
+        "SELECT github_user_id, expires_at FROM sessions JOIN users USING (github_user_id)
+        WHERE token_hash = ?1 AND expires_at > ?2",
+        params![hash, now()],
+    )
+    .await?;
+    row.map(|row| Ok((row.get(0)?, row.get(1)?))).transpose()
+}
+
+async fn tunnel_config(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+) -> ApiResult<Json<serde_json::Value>> {
+    let hash = bearer_hash(&headers)?;
+    let db = app.db.lock().await;
+    session_identity(&db, &hash).await?.ok_or(UNAUTHORIZED)?;
+    let config = app
+        .tunnel_config
+        .as_ref()
+        .ok_or(ApiError(StatusCode::NOT_FOUND, "tunnel_disabled"))?;
+    Ok(Json(json!(config)))
+}
+
 async fn logout(State(app): State<Arc<App>>, headers: HeaderMap) -> ApiResult<StatusCode> {
     let hash = bearer_hash(&headers)?;
-    app.db
-        .lock()
-        .await
-        .execute("DELETE FROM sessions WHERE token_hash = ?1", [hash])
-        .await?;
+    let db = app.db.lock().await;
+    db.execute(
+        "DELETE FROM sessions WHERE token_hash = ?1",
+        [hash.as_str()],
+    )
+    .await?;
+    app.active.revoke(&hash);
     Ok(StatusCode::NO_CONTENT)
 }
 

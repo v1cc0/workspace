@@ -10,6 +10,21 @@ cargo run --release --locked -p workspace-server -- serve
 
 服务默认监听 `127.0.0.1:8789`。可在服务端配置文件中更改 `listen` 和 `public_origin`。环境变量 `WORKSPACE_LISTEN` 和 `WORKSPACE_PUBLIC_ORIGIN` 优先。使用 HTTPS 反向代理时，将 `public_origin` 设为外部访问地址，例如 `https://workspace.example.org`。在网关的 `ALLOWED_REDIRECT_URIS` 中登记该来源的完整 `/v1/auth/github/callback` 地址。本机回环地址由网关允许。反向代理的访问日志应省略回调查询参数。GitHub 密钥保存在网关。
 
+远程浏览默认关闭。要启用它，在服务端 `config.toml` 添加以下配置并重启服务。
+
+```toml
+[tunnel]
+listen = "0.0.0.0:4433"
+endpoint = "workspace.example.org:4433"
+server_name = "workspace.example.org"
+certificate = "fullchain.pem"
+private_key = "privkey.pem"
+```
+
+`listen` 是服务监听的 UDP 地址。`endpoint` 必须能从桌面访问，`server_name` 必须与证书匹配。桌面用系统信任库验证证书。证书和私钥可使用绝对路径，也可相对于服务端配置目录。部署时开放相应 UDP 端口，证书续期后重启服务。
+
+QUIC 只接受有效的 Workspace 会话。服务限制出口为公网 IP 的 TCP 80 和 443 端口，并拒绝包含私网结果的域名解析。部署时用出口防火墙阻止访问本机和部署环境中的内部网段。注销会关闭当前会话的活动隧道。
+
 从仓库根目录运行 `cargo run --release --locked --bin workspace` 可使用 NSH 桌面验收登录、重启恢复和退出。也可以在另一个终端运行下面的 API 冒烟测试。浏览器完成授权后，命令显示当前 GitHub 用户并注销测试会话。
 
 ```sh

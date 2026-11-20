@@ -4,6 +4,7 @@ use std::{
     cell::{Cell, RefCell},
     net::SocketAddr,
     rc::Rc,
+    sync::Mutex,
 };
 
 use nsh_core::JsonValue;
@@ -13,21 +14,47 @@ use webkit6::{
     PolicyDecisionType, WebView, prelude::*,
 };
 
+mod remote;
+mod view;
+pub use remote::initialize;
+pub(crate) use remote::initialized;
+pub(crate) use remote::{connect, connected, install};
+pub(crate) use view::browser_view;
+
+static STATUS: Mutex<&str> = Mutex::new("请先使用 GitHub 登录。");
+
+pub(crate) fn set_status(status: &'static str) {
+    *STATUS.lock().unwrap() = status;
+}
+
+pub(crate) fn status() -> &'static str {
+    let status = *STATUS.lock().unwrap();
+    if status == "QUIC 已连接" && !connected() {
+        "QUIC 已断开。正在等待会话复核。"
+    } else {
+        status
+    }
+}
+
 /// Creates an ephemeral session whose requests use the local HTTP/CONNECT proxy.
-/// The caller owns the proxy's lifetime and strict/fallback policy.
 pub fn session(proxy: SocketAddr) -> NetworkSession {
     let session = NetworkSession::new_ephemeral();
     let settings = NetworkProxySettings::new(Some(&format!("http://{proxy}")), &[]);
     session.set_proxy_settings(NetworkProxyMode::Custom, Some(&settings));
+    session.set_persistent_credential_storage_enabled(false);
     session
 }
 
-/// Registers the browser using a session configured before any page is loaded.
-pub fn register(components: &Components, session: &NetworkSession) {
+pub fn register(
+    components: &Components,
+    session: &NetworkSession,
+    proxy: SocketAddr,
+    password: String,
+) {
     let session = session.clone();
     components.register(
         "workspace.browser",
-        Rc::new(move |context| Box::new(Browser::new(&session, context))),
+        Rc::new(move |context| Box::new(Browser::new(&session, context, proxy, &password, None))),
     );
 }
 
@@ -35,10 +62,18 @@ struct Browser {
     web: WebView,
     context: ComponentContext,
     pending: Rc<RefCell<Option<String>>>,
+    commands: [i64; 3],
+    generation: Option<u64>,
 }
 
 impl Browser {
-    fn new(session: &NetworkSession, context: ComponentContext) -> Self {
+    fn new(
+        session: &NetworkSession,
+        context: ComponentContext,
+        proxy: SocketAddr,
+        password: &str,
+        generation: Option<u64>,
+    ) -> Self {
         let settings = webkit6::Settings::new();
         settings.set_enable_webrtc(false);
         settings.set_enable_dns_prefetching(false);
@@ -46,6 +81,26 @@ impl Browser {
             .network_session(session)
             .settings(&settings)
             .build();
+        let credential = webkit6::Credential::new(
+            crate::proxy::USER,
+            password,
+            webkit6::CredentialPersistence::ForSession,
+        );
+        web.connect_authenticate(move |_, request| {
+            if !request.is_for_proxy() {
+                return false;
+            }
+            if !request.is_retry()
+                && request.realm().as_deref() == Some(crate::proxy::REALM)
+                && request.host().as_deref() == Some("127.0.0.1")
+                && request.port() == u32::from(proxy.port())
+            {
+                request.authenticate(Some(&credential));
+            } else {
+                request.cancel();
+            }
+            true
+        });
         web.connect_decide_policy({
             let context = context.clone();
             move |_, decision, kind| {
@@ -61,10 +116,7 @@ impl Browser {
                         .is_some_and(|uri| valid_url(&uri));
                     if !allowed {
                         decision.ignore();
-                        context.emit(
-                            "error",
-                            JsonValue::from("Only HTTP and HTTPS pages are supported"),
-                        );
+                        context.emit("error", JsonValue::from("只支持 HTTP 和 HTTPS 页面"));
                         return true;
                     }
                 }
@@ -85,18 +137,16 @@ impl Browser {
             let context = context.clone();
             let failed = failed.clone();
             move |web, event| {
-                if event == LoadEvent::Started {
-                    failed.set(false);
-                } else if event == LoadEvent::Finished && !failed.get() {
-                    context.emit(
-                        "loaded",
-                        JsonValue::from(web.uri().map(|uri| uri.to_string())),
-                    );
+                if event == LoadEvent::Started { failed.set(false); context.emit("loading", JsonValue::Null); }
+                else if event == LoadEvent::Finished && !failed.get() {
+                    context.emit("historyChanged", serde_json::json!({"back": web.can_go_back(), "forward": web.can_go_forward()}));
+                    context.emit("loaded", JsonValue::from(web.uri().map(|uri| uri.to_string())));
                 }
             }
         });
         web.connect_load_failed({
             let context = context.clone();
+            let failed = failed.clone();
             move |_, _, _, error| {
                 failed.set(true);
                 context.emit("error", JsonValue::from(error.message()));
@@ -116,6 +166,8 @@ impl Browser {
             web,
             context,
             pending,
+            commands: [0; 3],
+            generation,
         }
     }
 }
@@ -133,21 +185,46 @@ impl NativeComponent for Browser {
     }
 
     fn set_prop(&mut self, name: &str, value: Option<&JsonValue>) {
-        if name == "src" {
-            match value.and_then(JsonValue::as_str) {
-                Some(src) if valid_url(src) => {
-                    if self.web.is_mapped() {
-                        self.web.load_uri(src);
-                    } else {
-                        *self.pending.borrow_mut() = Some(src.to_owned());
-                    }
+        let Some(value) = value else { return };
+        let command = match name {
+            "back" => 0,
+            "forward" => 1,
+            "reload" => 2,
+            _ => 3,
+        };
+        if command < 3 {
+            let Some(next) = value.as_i64() else { return };
+            if next <= self.commands[command] {
+                return;
+            }
+            self.commands[command] = next;
+            match command {
+                0 if self.web.can_go_back() => self.web.go_back(),
+                1 if self.web.can_go_forward() => self.web.go_forward(),
+                2 => self.web.reload(),
+                _ => {}
+            }
+            return;
+        }
+        if name != "src" || value.get(2).and_then(JsonValue::as_u64) != self.generation {
+            return;
+        }
+        match value
+            .as_str()
+            .or_else(|| value.get(0).and_then(JsonValue::as_str))
+        {
+            Some(src) if valid_url(src) => {
+                if self.web.is_mapped() {
+                    self.web.load_uri(src);
+                } else {
+                    *self.pending.borrow_mut() = Some(src.to_owned());
                 }
-                _ => {
-                    self.pending.borrow_mut().take();
-                    self.web.stop_loading();
-                    self.context
-                        .emit("error", JsonValue::from("Invalid browser URL"));
-                }
+            }
+            None => {}
+            _ => {
+                self.pending.borrow_mut().take();
+                self.web.stop_loading();
+                self.context.emit("error", JsonValue::from("无效的网址"));
             }
         }
     }

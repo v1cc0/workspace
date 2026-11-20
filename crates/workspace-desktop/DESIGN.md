@@ -54,14 +54,25 @@ The editor header shows the current account and one account action. Editing rema
 
 Official NSH 0.6.0 still logs `a kept row is gone` five times in both the existing headless bulk-typing test and an independent input + TextView reproducer. In an isolated copy, carrying the row owner on `RegionElement::Kept` allows both the kept prefix and general matching code to reject disposed rows. The reproducer reported zero errors and all 1,772 enabled NSH core tests passed (15 ignored). The candidate is not applied to app dependencies, and its fast-path performance has not been measured. Do not treat paced typing or final content assertions as a fix.
 
-## Browser feasibility component (inventory before implementation)
+## Remote browser
+
+Linux NSH keeps the account controls visible above the browser or notes. The URL field and its open button share one row. A single line reports login, tunnel and page state. The page fills the remaining area. Notes retain their draft when switching views. The browser replaces the page with its empty state when the account or tunnel becomes unavailable.
+
+| Change | Motion and reduced motion |
+| --- | --- |
+| Navigation, shortcut and open buttons | Existing hover and press color transition, `instant` (120 ms), ease-out. Zero with reduced motion |
+| URL field focus | Same `instant` border transition and keyboard focus ring as the editor. Zero with reduced motion |
+| Notes/browser selection, connection, loading and errors | Immediate label and content changes so access loss is visible at once. No animated page transition or spinner |
+| Overlay, gesture and live visualization | None |
 
 The browser is a Linux native component registered as `workspace.browser`. NSH owns its frame and lifecycle, while WebKit owns page layout, keyboard focus and page interaction. The embedding app configures a dedicated ephemeral network session with an explicit HTTP proxy before constructing any WebView. The URL is a reactive input, never replaced with a fixed homepage. Only HTTP/HTTPS navigation is allowed. Loading/error events cross to the engine as values; no page bridge or account credential is exposed.
 
-This round verifies the component through a native integration fixture, without adding a Browser feature screen or navigation chrome. State changes in the fixture: page loads/errors update test results without animation; page content follows its own browser behavior. There are no application controls, overlays, navigation selection or layout animations. Reduced motion does not change the network contract. WebRTC and DNS prefetch are disabled so the component does not intentionally add those bypass paths; this is not proof of whole-device routing.
+The desktop creates a fresh WebKit session for each tunnel. A tunnel change clears the address and history, and the local proxy rejects credentials issued to earlier WebViews. WebRTC and DNS prefetch are disabled. Page content follows its own browser behavior.
 
 Acceptance: real WebKit HTTP/HTTPS, redirect/subresource/WebSocket traffic must traverse the local proxy and QUIC fixture; closing QUIC must fail closed in strict mode, and closing the proxy must not cause WebKit to connect directly. Test-only TLS trust is scoped to the fixture's certificate and hostname. Production TLS verification stays enabled.
 
 `tests/browser_proxy.rs` passes these checks with real WebKit: HTTP/HTTPS, redirects, CSS, SVG image, script, fetch and WS/WSS all reach a restricted local QUIC egress fixture. A loopback URL also traverses QUIC. A server-initiated QUIC close leaves the stale connection in tunnel state; subsequent HTTP and HTTPS produce no origin TCP connections. Stopping the local proxy also fails without direct origin connections. Invalid file URLs are rejected. These checks establish this session's tested request paths, not whole-device routing or public-server readiness.
 
-The browser test exposed a shared proxy defect: absolute-form HTTP/WS targets were forwarded unchanged to origins. The original backend now translates them to origin-form, preserves request bodies and Upgrade, removes proxy-only headers (including Proxy-Authorization), and explicitly closes ordinary HTTP connections after one request. Direct-fallback POST and strict GET/CONNECT regressions are included alongside browser routing coverage.
+The browser test exposed a shared proxy defect: absolute-form HTTP/WS targets were forwarded unchanged to origins. The original backend now translates them to origin-form, preserves request bodies and Upgrade, removes proxy-only headers (including Proxy-Authorization), and explicitly closes ordinary HTTP connections after one request. The regression tests check HTTP request rewriting, strict GET and CONNECT handling, and rejection of stale local proxy credentials.
+
+The Linux release window restored a test account, showed the connected browser, accepted typed navigation, displayed the denied destination, and cleared the page and address on logout. The dark capture showed the control radii, type hierarchy, aligned toolbar, disabled states, and the address focus ring. The native and headless navigation tests confirmed that switching tabs preserves the draft. Light capture, full keyboard traversal, screen-reader operation, hover and press timing, and reduced-motion behavior on this screen still need verification.
