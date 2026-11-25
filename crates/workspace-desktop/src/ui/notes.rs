@@ -3,11 +3,81 @@ use std::ops::Range;
 use nsh_base::{button, text_view, theme};
 use nsh_core::{element::Selection, keymap::When, prelude::*, text_edit::utf16_to_byte};
 
-use super::{Zoom, action_button, duration, field, status_text, vim};
+use super::{
+    Feedback, Zoom, action_button, duration, field, note_files::NoteFiles, status_text, vim,
+};
 
 type Blocks = Vec<(usize, String)>;
 
-pub(crate) fn notes(draft: Signal<String>, browser: Signal<bool>) -> impl IntoElement {
+pub(crate) fn notes(
+    draft: Signal<String>,
+    browser: Signal<bool>,
+) -> (impl IntoElement, impl Fn() -> Feedback + Copy) {
+    let zoom = Zoom::current();
+    let files = NoteFiles::new(draft);
+    let window = nsh_core::element::desktop::current_window();
+    window.clone().on_close_press(move |_| {
+        let window = window.clone();
+        files.run(async move {
+            if files.confirm_discard().await {
+                window.close();
+            }
+        });
+    });
+    let save = move || files.run(files.save(false));
+    effect(move || {
+        if !browser.get() {
+            on_key_with(
+                "mod+s",
+                KeyOptions {
+                    when: When::Always,
+                    ..Default::default()
+                },
+                move |_| save(),
+            );
+        }
+    });
+    let toolbar = view()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(zoom.size(8.0))
+        .child(action_button(
+            "note-open",
+            || "打开笔记",
+            false,
+            move || files.busy.get(),
+            move || files.run(files.open()),
+        ))
+        .child(action_button(
+            "note-save",
+            || "保存",
+            false,
+            move || files.busy.get(),
+            save,
+        ))
+        .child(action_button(
+            "note-save-as",
+            || "另存为",
+            false,
+            move || files.busy.get() || !files.has_path(),
+            move || files.run(files.save(true)),
+        ))
+        .child(status_text("note-filename", move || files.filename()));
+    let page = view()
+        .flex_1()
+        .min_h_0()
+        .gap(zoom.size(8.0))
+        .child(toolbar)
+        .child(each(
+            move || vec![files.revision.get()],
+            |revision| *revision,
+            move |_, _| notes_editor(draft, browser),
+        ));
+    (page, move || files.feedback())
+}
+
+fn notes_editor(draft: Signal<String>, browser: Signal<bool>) -> impl IntoElement {
     let zoom = Zoom::current();
     let mode = signal(vim::Mode::Off);
     let source = signal(false);
@@ -153,7 +223,7 @@ pub(crate) fn notes(draft: Signal<String>, browser: Signal<bool>) -> impl IntoEl
         .test_id("markdown-editor")
         .h(move || {
             if source.get() {
-                return px((window().height.0 - 162.0 * zoom.factor()).max(100.0));
+                return px((window().height.0 - 202.0 * zoom.factor()).max(100.0));
             }
             let lines = active.with(|text| text.split('\n').count()).clamp(1, 12);
             px((20.0 + 24.0 * lines as f32) * zoom.factor())

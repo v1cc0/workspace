@@ -10,9 +10,8 @@ test("the active Markdown block shows source and other blocks render in the same
   await app.press("id:source-mode");
   await app.clear(editor);
   await app.type(editor, content);
-  await app.keyboard.press("ctrl+home");
   await app.press("id:source-mode");
-  expect(app.value(editor)).toBe("# 新笔记");
+  expect(app.value(editor)).toBe("```rust\nlet value = 1;\n```");
   await app.waitFor("id:markdown-document >> text:列名");
   await app.press("label:编辑段落 · 中文实时预览");
   expect(app.value(editor)).toBe("中文实时预览");
@@ -54,13 +53,17 @@ test("the account menu switches themes and dismisses on Escape", async () => {
 
 test("switching to remote browsing keeps the notes draft", async () => {
   const app = await open(".", { width: 1100, height: 760, platform: "linux" });
-  await app.clear("id:markdown-editor");
-  await app.type("id:markdown-editor", "尚未保存的笔记");
+  await app.waitFor("text:草稿仅保留在此窗口");
+  expect(app.enabled("id:note-save-as")).toBe(false);
+  await app.clear(editor);
+  await app.type(editor, "尚未保存的笔记");
+  await app.waitFor("text:有未保存的修改");
   await app.keyboard.press("alt+2");
   await app.waitFor("id:workspace-context");
-  expect(app.texts()).not.toContain("草稿仅保留在此窗口");
+  expect(app.texts()).not.toContain("有未保存的修改");
   await app.keyboard.press("alt+1");
-  expect(app.value("id:markdown-editor")).toBe("尚未保存的笔记");
+  await app.waitFor("text:有未保存的修改");
+  expect(app.value(editor)).toBe("尚未保存的笔记");
 });
 
 test("Ctrl zoom is bounded and resets while the editor has focus", async () => {

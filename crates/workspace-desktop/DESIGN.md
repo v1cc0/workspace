@@ -6,14 +6,20 @@ A single top bar holds navigation on the left and account actions on the right. 
 
 Notes use a single scrollable document. The active block shows its exact source in a native input. Inactive blocks render as Markdown and activate by click or keyboard. Whole-document source supports bulk editing. UI text uses the system font and raw Markdown uses monospace. Window zoom scales the chrome, document and web page.
 
+Open, Save and Save As sit in the existing notes toolbar. Open and Save As use system file dialogs rooted at `notes/`. The filename appears next to the controls, and the bottom bar reports unsaved changes or errors. Native confirmation protects the draft before replacing it or closing the window.
+
 | State change | Motion | Reduced motion |
 | --- | --- | --- |
 | Button and tab hover or press | 120 ms color transition, ease-out | Immediate |
 | Keyboard focus, zoom and Vim mode | Immediate ring, reflow or label update | Immediate |
 | Tab change, active Markdown block and tunnel status | Immediate content update with retained draft and focus | Immediate |
 | Account menu opens or closes | 120 ms opacity transition, ease-out. Native menu owns dismissal and focus return | Immediate |
+| Open, Save and Save As | Existing button transition and focus ring. System file and discard dialogs use platform motion and focus | App button transition is immediate. System dialogs follow the platform |
+| New file, saved or failed save | Immediate filename, status and document update. No animation during edits. No spinner, drag or new layout transition | Same |
 
 Linux captures in `.nsh/workspace-07-*.png` check light and dark appearance, compact navigation, menu focus and the three status positions. The 800×600 capture at 150% shows the error wrapping on the right without shifting the zoom value. Keyboard testing checked `Alt+↓`, menu navigation, appearance switching and focus return. Complete screen-reader navigation and transition timing remain open.
+
+The notes toolbar matches the button radii, type, spacing, alignment and colors in the 800×600 light and dark captures (`.nsh/notes-storage-*.png`). The captures show the disabled Save As button on an untitled document and the filename after saving a copy. Native Linux testing reached the editor with Tab, saved with `Ctrl+S`, recovered a draft after an external edit and cancelled a close with Escape. AT-SPI exposed the file actions and confirmation buttons. Orca 51.2 read the editor, saved status and close confirmation during the native flow. Speech Dispatcher synthesized audio into a test sink. The app reuses the existing button hover and pressed styles. Their timing still needs verification.
 
 ## Earlier NSH 0.6 baseline
 

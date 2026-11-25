@@ -4,6 +4,7 @@ mod account;
 #[cfg(target_os = "linux")]
 pub mod browser;
 mod config;
+mod note_file;
 #[cfg(target_os = "linux")]
 #[doc(hidden)]
 pub mod proxy;
@@ -25,10 +26,13 @@ const SAMPLE: &str = "# 中文笔记\n\n点击任意段落编辑 Markdown，其�
 /// The Workspace window hosts local notes and the Linux remote browser.
 #[component]
 pub fn App() -> impl IntoElement {
+    let mut attributes = nsh_core::desktop::WindowAttributes::default();
+    attributes.close_on_press = Some(false);
     nsh_core::element::desktop::window()
         .id("main")
         .title("Workspace")
         .default_size(size(px(1100.0), px(760.0)))
+        .attributes(attributes)
         .content(workspace)
 }
 
@@ -37,7 +41,6 @@ fn workspace() -> impl IntoElement {
         nsh_base::tokens_of(Some(include_str!("../theme.json"))).expect("valid Workspace theme"),
     );
     let zoom = ui::Zoom::install();
-    // shortcut: drafts stay in memory until notes storage is connected.
     let draft = signal(SAMPLE.to_owned());
     let browser_mode = signal(false);
     let (account, account_status) = account::account_control();
@@ -83,11 +86,8 @@ fn workspace() -> impl IntoElement {
                 })
                 .child(account),
         );
-    let notes = view()
-        .flex_1()
-        .min_h_0()
-        .p(zoom.size(16.0))
-        .child(ui::notes(draft, browser_mode));
+    let (editor, notes_status) = ui::notes(draft, browser_mode);
+    let notes = view().flex_1().min_h_0().p(zoom.size(16.0)).child(editor);
     #[cfg(target_os = "linux")]
     let shell = shell
         .child(notes.style_when(move || browser_mode.get(), |style| style.hidden()))
@@ -101,5 +101,10 @@ fn workspace() -> impl IntoElement {
         );
     #[cfg(not(target_os = "linux"))]
     let shell = shell.child(notes);
-    shell.child(ui::status_bar(browser_mode, account_status, browser_status))
+    shell.child(ui::status_bar(
+        browser_mode,
+        account_status,
+        browser_status,
+        notes_status,
+    ))
 }

@@ -19,7 +19,7 @@ English scope: Replace the current desktop GUI with a Rust Native Shell (NSH) ap
 
 ## 2. 当前构建入口
 
-根目录 `cargo build --release` 默认生成 `workspace` 和 `workspace-server`。使用 `cargo run --release --bin workspace` 启动桌面。桌面端使用 Rust NSH 0.7 系列，Linux 用 GTK4 和 WebKitGTK 6。旧桌面与匿名 QUIC 入口已从工作树移除。旧功能和配置格式可在 Git 基线 `03c13ab` 中查阅。现有 `notes/` 和本地配置文件可供后续接入。
+根目录 `cargo build --release` 默认生成 `workspace` 和 `workspace-server`。使用 `cargo run --release --bin workspace` 启动桌面。桌面端使用 Rust NSH 0.7 系列，Linux 用 GTK4 和 WebKitGTK 6。旧桌面与匿名 QUIC 入口已从工作树移除。旧功能和配置格式可在 Git 基线 `03c13ab` 中查阅。桌面可打开和保存启动目录下的现有 `notes/*.md`。
 
 `crates/workspace-server` 提供独立的登录 API 与数据库迁移。`cargo build --release -p workspace-server` 单独构建服务。运行方法见 [服务端 README](crates/workspace-server/README.md)。
 
@@ -278,4 +278,4 @@ P0 尚待解决 NSH 批量 Markdown 更新的行生命周期缺陷，实测完�
 3. NSH 桌面已接入登录、会话恢复、过期提示与注销。Linux release 原生窗口通过本机模拟登录验证了键盘登录、取消、跨进程恢复、注销和锁定凭据库时的内存回退。测试使用独立的 Secret Service 与本机 URI 处理器。
 4. 已用真实本机 HTTP、模拟网关和原生 Turso 文件验证 GitHub 兑换、会话跨重开、并发一次性签发和注销。实际部署的网关接受 Workspace 回环回调并重定向到 GitHub 授权页。完整在线回调待使用真实账号授权验证。
 
-Cargo workspace、独立登录服务与 Linux 远程浏览已接通。QUIC 服务默认关闭，可按服务端说明配置 TLS 与 UDP 监听。桌面借现有每 60 秒的会话复核重试连接。P0 上游缺陷与读屏验证、真实 GitHub 授权、公网部署验收和笔记持久化仍待完成。
+Cargo workspace、独立登录服务与 Linux 远程浏览已接通。QUIC 服务默认关闭，可按服务端说明配置 TLS 与 UDP 监听。桌面借现有每 60 秒的会话复核重试连接。笔记通过系统文件选择器打开，用「保存」或快捷键显式写入。P0 上游缺陷与读屏验证、真实 GitHub 授权和公网部署验收仍待完成。

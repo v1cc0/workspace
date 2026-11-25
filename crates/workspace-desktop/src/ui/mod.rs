@@ -1,3 +1,4 @@
+mod note_files;
 mod notes;
 mod vim;
 
@@ -222,6 +223,7 @@ pub(crate) fn status_bar(
     browser: Signal<bool>,
     account: impl Fn() -> Feedback + Copy + 'static,
     remote: impl Fn() -> Feedback + Copy + 'static,
+    notes: impl Fn() -> Feedback + Copy + 'static,
 ) -> impl IntoElement {
     let zoom = Zoom::current();
     let side = || view().flex_1().min_w_0();
@@ -238,7 +240,7 @@ pub(crate) fn status_bar(
             let context = if browser.get() {
                 remote().message
             } else {
-                "草稿仅保留在此窗口"
+                notes().message
             };
             joined(context, account().message)
         })))
@@ -248,7 +250,11 @@ pub(crate) fn status_bar(
                 status_text("workspace-error", move || {
                     joined(
                         account().error,
-                        if browser.get() { remote().error } else { "" },
+                        if browser.get() {
+                            remote().error
+                        } else {
+                            notes().error
+                        },
                     )
                 })
                 .text_right()

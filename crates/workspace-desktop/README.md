@@ -1,6 +1,6 @@
 # Workspace NSH desktop — P0
 
-Workspace 使用 NSH 0.7 系列，应用 ID 是 `com.v1cc0.workspace`，命令仍为 `workspace`。笔记在单栏里同时编辑和渲染 Markdown。草稿保存在当前窗口的内存中，关闭窗口后丢弃。
+Workspace 使用 NSH 0.7 系列，应用 ID 是 `com.v1cc0.workspace`，命令仍为 `workspace`。笔记在单栏里同时编辑和渲染 Markdown。
 
 Linux 需要 GTK4、NSH 对应的 GStreamer 开发库和 WebKitGTK 6（`webkitgtk-6.0`）。使用 fcitx5 的机器还需要 `fcitx5-gtk`；该 GTK 模块的进程环境名为 `GTK_IM_MODULE=fcitx`。
 
@@ -26,6 +26,8 @@ GTK_IM_MODULE=fcitx cargo test --locked --test browser_proxy native_browser -- -
 桌面在启动时从系统凭据库恢复会话，再向服务验证。Linux 的 Secret Service 锁定或不可用时，登录界面显示「仅本次运行」。解锁后重新登录可保存会话。退出登录会撤销当前服务端会话并清除已保存的凭据。若服务不可达，桌面会提示远端会话尚未撤销。
 
 在右上角的 GitHub 账户菜单中切换浅色、深色或跟随系统，也可在菜单底部退出登录。底部状态栏左侧显示当前页面状态，中间显示缩放比例，右侧显示错误。`Ctrl+-` 缩小，`Ctrl+=` 放大，每次调整 10 个百分点，范围为 80%–160%。`Ctrl+0` 恢复 100%。缩放应用于窗口界面、Markdown 内容和浏览器页面。
+
+点击「打开笔记」，从启动目录下的 `notes/` 选择一个 UTF-8 编码的 `.md` 文件。点击「保存」或按 `Ctrl+S`（macOS 上为 `Command+S`）写入；首次保存会创建 `notes/`，并请你填写文件名。应用检测到文件在磁盘上已被修改时，会保留草稿，可用「另存为」保存副本。打开其他文件或关闭窗口前，应用会确认是否放弃未保存的修改。
 
 点击渲染后的 Markdown 块即可编辑它，其余块继续渲染。编辑时按 `Alt+↑` 或 `Alt+↓` 切换块。用「全文源码」或 `Ctrl+Shift+M` 编辑整篇笔记，例如跨块选择或一次粘贴多段内容。
 
