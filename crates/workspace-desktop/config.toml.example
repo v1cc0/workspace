@@ -5,5 +5,8 @@
 # WORKSPACE_PUBLIC_ORIGIN overrides this value.
 public_origin = "http://127.0.0.1:8789"
 
+# Last desktop zoom in percent (80 to 160). Zoom shortcuts update this value.
+window_scale = 100
+
 # Optional PEM trust anchor for Linux remote browsing. The default uses system trust.
 # tunnel_certificate = "server/localhost-cert.pem"

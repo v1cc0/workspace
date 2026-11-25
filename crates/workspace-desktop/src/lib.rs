@@ -1,6 +1,7 @@
 //! Workspace's Rust NSH desktop entry.
 
 mod account;
+mod atomic_file;
 #[cfg(target_os = "linux")]
 pub mod browser;
 mod config;
@@ -23,9 +24,17 @@ fn workspace_module(registry: &mut Registry) {
 
 const SAMPLE: &str = "# 中文笔记\n\n点击任意段落编辑 Markdown，其余内容保持渲染。\n\n**加粗**、~~删除线~~与 [链接](https://example.com)。\n\n| 功能 | 状态 |\n| --- | --- |\n| 中文编辑 | 验证中 |\n| 原生预览 | 验证中 |\n\n```rust\nfn main() {\n    println!(\"你好，Workspace\");\n}\n```\n";
 
+#[derive(Clone, PartialEq, Props)]
+pub struct AppProps {
+    /// Read and save the window scale in the desktop configuration.
+    #[prop(default)]
+    pub persist_scale: bool,
+}
+
 /// The Workspace window hosts local notes and the Linux remote browser.
 #[component]
-pub fn App() -> impl IntoElement {
+pub fn App(props: AppProps) -> impl IntoElement {
+    let persist_scale = props.persist_scale;
     let mut attributes = nsh_core::desktop::WindowAttributes::default();
     attributes.close_on_press = Some(false);
     nsh_core::element::desktop::window()
@@ -33,14 +42,14 @@ pub fn App() -> impl IntoElement {
         .title("Workspace")
         .default_size(size(px(1100.0), px(760.0)))
         .attributes(attributes)
-        .content(workspace)
+        .content(move || workspace(persist_scale))
 }
 
-fn workspace() -> impl IntoElement {
+fn workspace(persist_scale: bool) -> impl IntoElement {
     nsh_core::element::set_tokens(
         nsh_base::tokens_of(Some(include_str!("../theme.json"))).expect("valid Workspace theme"),
     );
-    let zoom = ui::Zoom::install();
+    let zoom = ui::Zoom::install(persist_scale);
     let draft = signal(SAMPLE.to_owned());
     let browser_mode = signal(false);
     let (account, account_status) = account::account_control();

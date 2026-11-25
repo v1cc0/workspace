@@ -2,16 +2,20 @@ use std::{
     env, fs,
     io::{self, ErrorKind, Write},
     net::SocketAddr,
+    ops::RangeInclusive,
     path::{Path, PathBuf},
 };
 
 use serde::Deserialize;
 
-use crate::session::Error;
+use crate::{atomic_file, session::Error};
 
 const EXAMPLE_NAME: &str = "config.toml.example";
+const CONFIG_NAME: &str = "config.toml";
 const EXAMPLE: &str = include_str!("../config.toml.example");
 const DEFAULT_ORIGIN: &str = "http://127.0.0.1:8789";
+pub(crate) const DEFAULT_WINDOW_SCALE: i32 = 100;
+pub(crate) const WINDOW_SCALE_RANGE: RangeInclusive<i32> = 80..=160;
 
 fn config_dir() -> Option<PathBuf> {
     env::var_os("XDG_CONFIG_HOME")
@@ -46,6 +50,58 @@ fn write_example_in(dir: &Path) -> io::Result<()> {
     }
 }
 
+pub(crate) fn window_scale() -> i32 {
+    config_dir().map_or(DEFAULT_WINDOW_SCALE, |dir| read_window_scale(&dir))
+}
+
+fn read_window_scale(dir: &Path) -> i32 {
+    read_config::<toml::Table>(&dir.join(CONFIG_NAME))
+        .ok()
+        .and_then(|config| config.get("window_scale")?.as_integer()?.try_into().ok())
+        .filter(|scale| WINDOW_SCALE_RANGE.contains(scale))
+        .unwrap_or(DEFAULT_WINDOW_SCALE)
+}
+
+pub(crate) fn save_window_scale(scale: i32) -> io::Result<()> {
+    let dir = config_dir()
+        .ok_or_else(|| io::Error::new(ErrorKind::NotFound, "no user configuration directory"))?;
+    save_window_scale_in(&dir, scale)
+}
+
+fn save_window_scale_in(dir: &Path, scale: i32) -> io::Result<()> {
+    let path = dir.join(CONFIG_NAME);
+    let (path, previous) = match path.symlink_metadata() {
+        Ok(_) => {
+            let path = path.canonicalize()?;
+            let text = atomic_file::read(&path)?;
+            (path, Some(text))
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            fs::create_dir_all(dir)?;
+            (path, None)
+        }
+        Err(error) => return Err(error),
+    };
+    let mut document = previous
+        .as_deref()
+        .unwrap_or_default()
+        .parse::<toml_edit::DocumentMut>()
+        .map_err(|_| io::Error::new(ErrorKind::InvalidData, "invalid config.toml"))?;
+    let mut value = toml_edit::Value::from(i64::from(scale));
+    if let Some(item) = document.get("window_scale") {
+        let existing = item.as_value().filter(|value| !value.is_inline_table());
+        let Some(existing) = existing else {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "window_scale is a table",
+            ));
+        };
+        *value.decor_mut() = existing.decor().clone();
+    }
+    document["window_scale"] = toml_edit::Item::Value(value);
+    atomic_file::save(&path, &document.to_string(), previous.as_deref())
+}
+
 #[derive(Default, Deserialize)]
 struct Config {
     public_origin: Option<String>,
@@ -58,7 +114,7 @@ pub(crate) fn tunnel_certificate() -> Result<Option<PathBuf>, Error> {
     let Some(dir) = config_dir() else {
         return Ok(None);
     };
-    let desktop: Config = read_config(&dir.join("config.toml"))?;
+    let desktop: Config = read_config(&dir.join(CONFIG_NAME))?;
     Ok(desktop.tunnel_certificate.map(|path| dir.join(path)))
 }
 
@@ -80,7 +136,7 @@ struct ServerConfig {
 }
 
 fn read_origin(dir: &Path) -> Result<String, Error> {
-    let desktop: Config = read_config(&dir.join("config.toml"))?;
+    let desktop: Config = read_config(&dir.join(CONFIG_NAME))?;
     if let Some(origin) = desktop.public_origin {
         return Ok(origin);
     }
@@ -128,6 +184,55 @@ mod tests {
         write_example_in(&dir)?;
         assert_eq!(fs::read_to_string(&example)?, "# edited example\n");
         assert_eq!(fs::read_to_string(&config)?, "# personal settings\n");
+        Ok(())
+    }
+
+    #[test]
+    fn window_scale_creates_config_and_preserves_existing_toml() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path().join("workspace");
+        let path = dir.join(CONFIG_NAME);
+        assert_eq!(read_window_scale(&dir), 100);
+        save_window_scale_in(&dir, 130)?;
+        assert_eq!(read_window_scale(&dir), 130);
+
+        let config = "# My settings\npublic_origin = \"http://127.0.0.1:8790\" # login\nwindow_scale  = 130 # zoom\n\n[other]\nlegacy = true\n";
+        let without_scale = config.replace("window_scale  = 130 # zoom\n", "");
+        fs::write(&path, &without_scale)?;
+        save_window_scale_in(&dir, 160)?;
+        assert_eq!(read_window_scale(&dir), 160);
+        assert_eq!(
+            fs::read_to_string(&path)?.replace("window_scale = 160\n", ""),
+            without_scale
+        );
+
+        fs::write(&path, config)?;
+        save_window_scale_in(&dir, 100)?;
+        assert_eq!(read_window_scale(&dir), 100);
+        assert_eq!(fs::read_to_string(&path)?, config.replace("130", "100"));
+        assert_eq!(read_origin(&dir).unwrap(), "http://127.0.0.1:8790");
+        Ok(())
+    }
+
+    #[test]
+    fn window_scale_falls_back_and_keeps_malformed_config() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path();
+        let path = dir.join(CONFIG_NAME);
+        for value in ["\"130\"", "130.0", "79", "161", "9223372036854775807"] {
+            fs::write(&path, format!("window_scale = {value}\n"))?;
+            assert_eq!(read_window_scale(dir), 100);
+            assert_eq!(read_origin(dir).unwrap(), DEFAULT_ORIGIN);
+        }
+        for config in ["[incomplete\n", "[window_scale]\ncustom = 1\n"] {
+            fs::write(&path, config)?;
+            assert_eq!(read_window_scale(dir), 100);
+            assert_eq!(
+                save_window_scale_in(dir, 140).unwrap_err().kind(),
+                ErrorKind::InvalidData
+            );
+            assert_eq!(fs::read_to_string(&path)?, config);
+        }
         Ok(())
     }
 

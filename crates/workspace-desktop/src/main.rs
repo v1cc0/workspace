@@ -28,10 +28,11 @@ fn main() -> impl std::process::Termination {
     if let Err(error) = nsh_app_workspace::browser::initialize(&options.components) {
         log::error!("Remote browser could not start: {error}");
     }
-    platform::run_app(
-        platform::AppSource::Rust(platform::Root::of::<nsh_app_workspace::App>()),
-        options,
-    )
+    // The standalone app owns the user's zoom setting. NSH test roots use temporary UI state.
+    let root = platform::Root::new::<nsh_app_workspace::App>(|| nsh_app_workspace::AppProps {
+        persist_scale: true,
+    });
+    platform::run_app(platform::AppSource::Rust(root), options)
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]

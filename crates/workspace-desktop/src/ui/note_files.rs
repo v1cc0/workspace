@@ -7,7 +7,7 @@ use nsh_core::{
 };
 
 use super::Feedback;
-use crate::note_file;
+use crate::{atomic_file, note_file};
 
 #[derive(Clone, Copy)]
 pub(super) struct NoteFiles {
@@ -108,7 +108,7 @@ impl NoteFiles {
         if note_file::validate_path(&path, &directory).is_err() {
             return self.report("请选择 notes/ 目录中的 .md 文件。");
         }
-        let Ok(text) = note_file::read(&path) else {
+        let Ok(text) = atomic_file::read(&path) else {
             return self.report("无法读取笔记。请确认文件可访问且使用 UTF-8 编码。");
         };
         if self.confirm_discard().await {
@@ -149,7 +149,7 @@ impl NoteFiles {
         };
         let text = self.draft.get_untracked();
         let result = self.saved.with_untracked(|saved| {
-            note_file::save(&path, &text, replacing.then_some(saved.as_str()))
+            atomic_file::save(&path, &text, replacing.then_some(saved.as_str()))
         });
         match result {
             Ok(()) => {

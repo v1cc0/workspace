@@ -5,31 +5,56 @@ mod vim;
 use nsh_base::{button, input, menu, menu_item, menu_separator, tab, tabs, theme};
 use nsh_core::{element::ElementRef, keymap::When, platform::Appearance, prelude::*};
 
+use crate::config::{self, DEFAULT_WINDOW_SCALE, WINDOW_SCALE_RANGE};
+
 pub(crate) use notes::notes;
 
 const INSTANT_MS: f32 = 120.0;
-const DEFAULT_ZOOM: i32 = 100;
-const MIN_ZOOM: i32 = 80;
-const MAX_ZOOM: i32 = 160;
 
 #[derive(Clone, Copy)]
-pub(crate) struct Zoom(Signal<i32>);
+pub(crate) struct Zoom {
+    percent: Signal<i32>,
+    save_failed: Signal<bool>,
+}
 
 impl Zoom {
-    pub(crate) fn install() -> Self {
-        let percent = signal(DEFAULT_ZOOM);
+    pub(crate) fn install(persist: bool) -> Self {
+        let percent = signal(if persist {
+            config::window_scale()
+        } else {
+            DEFAULT_WINDOW_SCALE
+        });
+        let save_failed = signal(false);
+        let set_percent = move |next| {
+            if next == percent.get_untracked() && !save_failed.get_untracked() {
+                return;
+            }
+            percent.set(next);
+            if persist {
+                let result = config::save_window_scale(next);
+                save_failed.set(result.is_err());
+                if let Err(error) = result {
+                    eprintln!("Workspace: could not save window_scale: {error}");
+                }
+            }
+        };
         let options = KeyOptions {
             when: When::Always,
             ..Default::default()
         };
         on_key_with("ctrl+-", options, move |_| {
-            percent.update(|v| *v = (*v - 10).max(MIN_ZOOM))
+            set_percent((percent.get_untracked() - 10).max(*WINDOW_SCALE_RANGE.start()));
         });
         on_key_with("ctrl+=", options, move |_| {
-            percent.update(|v| *v = (*v + 10).min(MAX_ZOOM))
+            set_percent((percent.get_untracked() + 10).min(*WINDOW_SCALE_RANGE.end()));
         });
-        on_key_with("ctrl+0", options, move |_| percent.set(DEFAULT_ZOOM));
-        let zoom = Self(percent);
+        on_key_with("ctrl+0", options, move |_| {
+            set_percent(DEFAULT_WINDOW_SCALE)
+        });
+        let zoom = Self {
+            percent,
+            save_failed,
+        };
         provide_context(zoom);
         zoom
     }
@@ -39,7 +64,7 @@ impl Zoom {
     }
 
     pub(crate) fn factor(self) -> f32 {
-        self.0.get() as f32 / 100.0
+        self.percent.get() as f32 / 100.0
     }
 
     pub(crate) fn size(self, points: f32) -> impl Fn() -> Length + Copy {
@@ -47,7 +72,9 @@ impl Zoom {
     }
 
     pub(crate) fn status(self) -> nsh_core::element::Text {
-        status_text("workspace-zoom", move || format!("缩放 {}%", self.0.get()))
+        status_text("workspace-zoom", move || {
+            format!("缩放 {}%", self.percent.get())
+        })
     }
 }
 
@@ -248,14 +275,19 @@ pub(crate) fn status_bar(
         .child(
             side().child(
                 status_text("workspace-error", move || {
-                    joined(
+                    let error = joined(
                         account().error,
                         if browser.get() {
                             remote().error
                         } else {
                             notes().error
                         },
-                    )
+                    );
+                    if zoom.save_failed.get() {
+                        joined("缩放比例未保存", &error)
+                    } else {
+                        error
+                    }
                 })
                 .text_right()
                 .text_color(move || theme().destructive),

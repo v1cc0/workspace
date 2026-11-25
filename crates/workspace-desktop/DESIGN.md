@@ -11,7 +11,7 @@ Open, Save and Save As sit in the existing notes toolbar. Open and Save As use s
 | State change | Motion | Reduced motion |
 | --- | --- | --- |
 | Button and tab hover or press | 120 ms color transition, ease-out | Immediate |
-| Keyboard focus, zoom and Vim mode | Immediate ring, reflow or label update | Immediate |
+| Keyboard focus, zoom and Vim mode | Immediate ring, reflow or label update. Apply saved zoom before first layout | Immediate |
 | Tab change, active Markdown block and tunnel status | Immediate content update with retained draft and focus | Immediate |
 | Account menu opens or closes | 120 ms opacity transition, ease-out. Native menu owns dismissal and focus return | Immediate |
 | Open, Save and Save As | Existing button transition and focus ring. System file and discard dialogs use platform motion and focus | App button transition is immediate. System dialogs follow the platform |
@@ -20,6 +20,8 @@ Open, Save and Save As sit in the existing notes toolbar. Open and Save As use s
 Linux captures in `.nsh/workspace-07-*.png` check light and dark appearance, compact navigation, menu focus and the three status positions. The 800×600 capture at 150% shows the error wrapping on the right without shifting the zoom value. Keyboard testing checked `Alt+↓`, menu navigation, appearance switching and focus return. Complete screen-reader navigation and transition timing remain open.
 
 The notes toolbar matches the button radii, type, spacing, alignment and colors in the 800×600 light and dark captures (`.nsh/notes-storage-*.png`). The captures show the disabled Save As button on an untitled document and the filename after saving a copy. Native Linux testing reached the editor with Tab, saved with `Ctrl+S`, recovered a draft after an external edit and cancelled a close with Escape. AT-SPI exposed the file actions and confirmation buttons. Orca 51.2 read the editor, saved status and close confirmation during the native flow. Speech Dispatcher synthesized audio into a test sink. The app reuses the existing button hover and pressed styles. Their timing still needs verification.
+
+The standalone Linux app restores the scale before the first layout. The native status label measures 65×16 points at 100% and 84×21 points at the restored 130%. The status bar reports a failed configuration write and the zoom shortcut still updates the window.
 
 ## Earlier NSH 0.6 baseline
 

@@ -1,6 +1,5 @@
 use std::{
-    fs,
-    io::{self, Write},
+    io,
     path::{Path, PathBuf},
 };
 
@@ -24,51 +23,12 @@ pub(crate) fn validate_path(path: &Path, directory: &Path) -> io::Result<()> {
     Ok(())
 }
 
-pub(crate) fn read(path: &Path) -> io::Result<String> {
-    regular_file(path)?;
-    fs::read_to_string(path)
-}
-
-fn regular_file(path: &Path) -> io::Result<fs::Metadata> {
-    let metadata = path.symlink_metadata()?;
-    if !metadata.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "Not a regular file",
-        ));
-    }
-    Ok(metadata)
-}
-
-pub(crate) fn save(path: &Path, text: &str, previous: Option<&str>) -> io::Result<()> {
-    let directory = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
-    let mut temp = tempfile::NamedTempFile::new_in(directory)?;
-    temp.write_all(text.as_bytes())?;
-    if let Some(previous) = previous {
-        let permissions = regular_file(path)?.permissions();
-        if permissions.readonly() {
-            return Err(io::ErrorKind::PermissionDenied.into());
-        }
-        temp.as_file().set_permissions(permissions)?;
-        temp.as_file().sync_all()?;
-        // shortcut: detect external edits before replacement, use file locking if concurrent editors are supported.
-        if read(path)? != previous {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "Note changed on disk",
-            ));
-        }
-        temp.persist(path).map_err(|err| err.error)?;
-    } else {
-        temp.as_file().sync_all()?;
-        temp.persist_noclobber(path).map_err(|err| err.error)?;
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
+    use crate::atomic_file::{read, save};
 
     #[test]
     fn saves_empty_and_unicode_notes_without_clobbering_other_edits() -> io::Result<()> {
