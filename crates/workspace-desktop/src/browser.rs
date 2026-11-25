@@ -21,16 +21,24 @@ pub(crate) use remote::initialized;
 pub(crate) use remote::{connect, connected, install};
 pub(crate) use view::browser_view;
 
-static STATUS: Mutex<&str> = Mutex::new("请先使用 GitHub 登录。");
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum TunnelStatus {
+    SignedOut,
+    Connecting,
+    Connected,
+    Failed(&'static str),
+}
 
-pub(crate) fn set_status(status: &'static str) {
+static STATUS: Mutex<TunnelStatus> = Mutex::new(TunnelStatus::SignedOut);
+
+pub(crate) fn set_status(status: TunnelStatus) {
     *STATUS.lock().unwrap() = status;
 }
 
-pub(crate) fn status() -> &'static str {
+fn status() -> TunnelStatus {
     let status = *STATUS.lock().unwrap();
-    if status == "QUIC 已连接" && !connected() {
-        "QUIC 已断开。正在等待会话复核。"
+    if status == TunnelStatus::Connected && !connected() {
+        TunnelStatus::Failed("QUIC 已断开。正在等待会话复核。")
     } else {
         status
     }

@@ -19,7 +19,7 @@ English scope: Replace the current desktop GUI with a Rust Native Shell (NSH) ap
 
 ## 2. 当前构建入口
 
-根目录 `cargo build --release` 默认生成 `workspace` 和 `workspace-server`。使用 `cargo run --release --bin workspace` 启动桌面。桌面端使用 Rust NSH 0.6.0，Linux 用 GTK4 和 WebKitGTK 6。旧桌面与匿名 QUIC 入口已从工作树移除。旧功能和配置格式可在 Git 基线 `03c13ab` 中查阅。现有 `notes/` 和本地配置文件可供后续接入。
+根目录 `cargo build --release` 默认生成 `workspace` 和 `workspace-server`。使用 `cargo run --release --bin workspace` 启动桌面。桌面端使用 Rust NSH 0.7 系列，Linux 用 GTK4 和 WebKitGTK 6。旧桌面与匿名 QUIC 入口已从工作树移除。旧功能和配置格式可在 Git 基线 `03c13ab` 中查阅。现有 `notes/` 和本地配置文件可供后续接入。
 
 `crates/workspace-server` 提供独立的登录 API 与数据库迁移。`cargo build --release -p workspace-server` 单独构建服务。运行方法见 [服务端 README](crates/workspace-server/README.md)。
 

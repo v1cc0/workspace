@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 use nsh_core::prelude::*;
 
 #[cfg(target_os = "linux")]
-use crate::browser;
+use crate::browser::{self, TunnelStatus};
 use crate::{
     config,
     session::{Api, Error, network},
@@ -15,6 +15,7 @@ enum Status {
     Busy(&'static str),
     Waiting,
     SignedOut(&'static str),
+    Failed(&'static str),
     SignedIn(String, bool),
     Unverified,
     RetryLogout,
@@ -23,7 +24,9 @@ enum Status {
 impl Status {
     fn text(&self) -> String {
         match self {
-            Self::Busy(message) | Self::SignedOut(message) => (*message).into(),
+            Self::Busy(message) | Self::SignedOut(message) | Self::Failed(message) => {
+                (*message).into()
+            }
             Self::Waiting => "请在系统浏览器完成 GitHub 授权。".into(),
             Self::SignedIn(login, true) => format!("GitHub · @{login}"),
             Self::SignedIn(login, false) => format!("GitHub · @{login} · 仅本次运行"),
@@ -32,9 +35,29 @@ impl Status {
         }
     }
 
+    fn has_session(&self) -> bool {
+        matches!(
+            self,
+            Self::SignedIn(..) | Self::Unverified | Self::RetryLogout
+        )
+    }
+
+    fn feedback(&self) -> ui::Feedback {
+        let (message, error) = match self {
+            Self::Busy(message) | Self::SignedOut(message) => (*message, ""),
+            Self::Waiting => ("请在系统浏览器完成 GitHub 授权。", ""),
+            Self::SignedIn(_, true) => ("", ""),
+            Self::SignedIn(_, false) => ("仅本次运行", "系统凭据未能保存。"),
+            Self::Failed(error) => ("", *error),
+            Self::Unverified => ("", "暂时无法验证会话。服务恢复后会自动重试。"),
+            Self::RetryLogout => ("", "服务器未撤销会话，系统凭据也未删除。请重试。"),
+        };
+        ui::Feedback { message, error }
+    }
+
     fn action(&self) -> &'static str {
         match self {
-            Self::Busy(_) | Self::SignedOut(_) => "使用 GitHub 登录",
+            Self::Busy(_) | Self::SignedOut(_) | Self::Failed(_) => "使用 GitHub 登录",
             Self::Waiting => "取消登录",
             Self::SignedIn(..) | Self::Unverified => "退出登录",
             Self::RetryLogout => "重试退出",
@@ -58,12 +81,11 @@ struct Account {
     tunnel_task: Stored<Option<Spawned<()>>>,
 }
 
-#[component]
-pub fn AccountControl() -> impl IntoElement {
+pub(crate) fn account_control() -> (impl IntoElement, impl Fn() -> ui::Feedback + Copy) {
     let api = config::public_origin().and_then(|origin| Api::new(&origin));
     let status = signal(match &api {
         Ok(_) => Status::Busy("正在恢复登录…"),
-        Err(error) => Status::SignedOut(error.message()),
+        Err(error) => Status::Failed(error.message()),
     });
     let account = Account {
         api: stored(api),
@@ -109,21 +131,33 @@ pub fn AccountControl() -> impl IntoElement {
     cleanup(|| browser::install(None));
     effect(move || announce_for_accessibility(status.get().text()));
 
-    view()
+    let control = view()
         .flex_row()
-        .flex_wrap()
         .items_center()
-        .gap(ui::Zoom::current().size(12.0))
-        .child(ui::status_text("account-status", move || {
-            status.get().text()
-        }))
-        .child(ui::action_button(
-            "account-action",
+        .gap(ui::Zoom::current().size(8.0))
+        .child(
+            ui::action_button(
+                "account-action",
+                move || status.get().action(),
+                false,
+                move || {
+                    matches!(status.get(), Status::Busy(_)) || account.api.with(|api| api.is_err())
+                },
+                move || account.press(),
+            )
+            .style_when(move || status.with(Status::has_session), |s| s.hidden()),
+        )
+        .child(ui::account_menu(
+            move || match status.get() {
+                Status::SignedIn(login, _) => format!("GitHub · @{login}"),
+                other if other.has_session() => "GitHub 账户".into(),
+                _ => "主题".into(),
+            },
+            move || status.with(Status::has_session),
             move || status.get().action(),
-            false,
-            move || matches!(status.get(), Status::Busy(_)) || account.api.with(|api| api.is_err()),
             move || account.press(),
-        ))
+        ));
+    (control, move || status.with(Status::feedback))
 }
 
 impl Account {
@@ -136,11 +170,11 @@ impl Account {
                 }
                 self.status.set(Status::SignedOut("已取消登录。"));
             }
-            Status::SignedOut(_) => {
+            Status::SignedOut(_) | Status::Failed(_) => {
                 self.status.set(Status::Waiting);
                 let task = spawn(async move {
                     if let Err(error) = self.login(api).await {
-                        self.status.set(Status::SignedOut(error.message()));
+                        self.status.set(Status::Failed(error.message()));
                     }
                 });
                 self.login_task.replace(Some(task));
@@ -213,7 +247,7 @@ impl Account {
                 self.close_tunnel();
                 self.status.set(Status::Busy("正在清理过期会话…"));
                 let cleared = !credential.saved || api.forget().await;
-                self.status.set(Status::SignedOut(if cleared {
+                self.status.set(Status::Failed(if cleared {
                     Error::Expired.message()
                 } else {
                     "登录已过期。系统凭据未能删除。"
@@ -235,16 +269,18 @@ impl Account {
         {
             return;
         }
-        browser::set_status("正在连接 QUIC…");
+        browser::set_status(TunnelStatus::Connecting);
         let task = spawn(async move {
             match network(async move { browser::connect(api, token).await }).await {
                 Ok(connection) => {
                     browser::install(Some(connection));
-                    browser::set_status("QUIC 已连接");
+                    browser::set_status(TunnelStatus::Connected);
                 }
-                Err(Error::TunnelUnavailable) => browser::set_status("服务器尚未启用远程浏览。"),
-                Err(Error::Unauthorized) => browser::set_status("服务器拒绝了会话，请重新登录。"),
-                Err(_) => browser::set_status("无法连接 QUIC。请检查服务器和证书。"),
+                Err(error) => browser::set_status(TunnelStatus::Failed(match error {
+                    Error::TunnelUnavailable => "服务器尚未启用远程浏览。",
+                    Error::Unauthorized => "服务器拒绝了会话，请重新登录。",
+                    _ => "无法连接 QUIC。请检查服务器和证书。",
+                })),
             }
             self.tunnel_task.replace(None);
         });
@@ -257,7 +293,7 @@ impl Account {
             task.cancel();
         }
         browser::install(None);
-        browser::set_status("请先确认 GitHub 登录。");
+        browser::set_status(TunnelStatus::SignedOut);
     }
 
     async fn logout(self, api: Api, credential: Credential) {
@@ -272,10 +308,10 @@ impl Account {
             self.status.set(Status::RetryLogout);
             return;
         }
-        self.status.set(Status::SignedOut(match (revoked, cleared) {
-            (true, true) => "已退出登录。",
-            (true, false) => "已撤销会话。系统凭据未能删除。",
-            (false, _) => "已在本机退出。服务器尚未撤销会话。",
-        }));
+        self.status.set(match (revoked, cleared) {
+            (true, true) => Status::SignedOut("已退出登录。"),
+            (true, false) => Status::Failed("已撤销会话。系统凭据未能删除。"),
+            (false, _) => Status::Failed("已在本机退出。服务器尚未撤销会话。"),
+        });
     }
 }

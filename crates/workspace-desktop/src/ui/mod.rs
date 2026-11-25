@@ -1,11 +1,10 @@
+mod notes;
 mod vim;
 
-use nsh_base::{button, input, tab, tabs, text_view, theme};
-use nsh_core::{
-    element::{ElementRef, Selection},
-    keymap::When,
-    prelude::*,
-};
+use nsh_base::{button, input, menu, menu_item, menu_separator, tab, tabs, theme};
+use nsh_core::{element::ElementRef, keymap::When, platform::Appearance, prelude::*};
+
+pub(crate) use notes::notes;
 
 const INSTANT_MS: f32 = 120.0;
 const DEFAULT_ZOOM: i32 = 100;
@@ -46,19 +45,13 @@ impl Zoom {
         move || px(points * self.factor()).into()
     }
 
-    pub(crate) fn status(self) -> impl IntoElement {
+    pub(crate) fn status(self) -> nsh_core::element::Text {
         status_text("workspace-zoom", move || format!("缩放 {}%", self.0.get()))
     }
 }
 
 fn duration() -> f32 {
     if reduce_motion() { 0.0 } else { INSTANT_MS }
-}
-
-pub(crate) fn title(label: &'static str, size: f32) -> impl IntoElement {
-    text(label)
-        .text_size(Zoom::current().size(size))
-        .font_weight(FontWeight::SEMIBOLD)
 }
 
 pub(crate) fn navigation_tabs(selected: Signal<bool>) -> impl IntoElement {
@@ -123,7 +116,7 @@ pub(crate) fn action_button(
     primary: bool,
     disabled: impl Fn() -> bool + 'static,
     press: impl Fn() + 'static,
-) -> impl IntoElement {
+) -> nsh_base::ButtonElement {
     let zoom = Zoom::current();
     button()
         .accessibility_label(move || Some(label().into()))
@@ -219,7 +212,59 @@ fn field() -> nsh_core::element::Input {
         .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
 }
 
-pub(crate) fn status_text(
+#[derive(Clone, Copy, Default, PartialEq)]
+pub(crate) struct Feedback {
+    pub message: &'static str,
+    pub error: &'static str,
+}
+
+pub(crate) fn status_bar(
+    browser: Signal<bool>,
+    account: impl Fn() -> Feedback + Copy + 'static,
+    remote: impl Fn() -> Feedback + Copy + 'static,
+) -> impl IntoElement {
+    let zoom = Zoom::current();
+    let side = || view().flex_1().min_w_0();
+    view()
+        .test_id("workspace-status")
+        .flex_row()
+        .items_center()
+        .gap(zoom.size(8.0))
+        .px(zoom.size(16.0))
+        .py(zoom.size(6.0))
+        .border_t_1()
+        .border_color(move || theme().border)
+        .child(side().child(status_text("workspace-context", move || {
+            let context = if browser.get() {
+                remote().message
+            } else {
+                "草稿仅保留在此窗口"
+            };
+            joined(context, account().message)
+        })))
+        .child(zoom.status().flex_shrink_0())
+        .child(
+            side().child(
+                status_text("workspace-error", move || {
+                    joined(
+                        account().error,
+                        if browser.get() { remote().error } else { "" },
+                    )
+                })
+                .text_right()
+                .text_color(move || theme().destructive),
+            ),
+        )
+}
+
+fn joined(left: &str, right: &str) -> String {
+    match (left, right) {
+        ("", value) | (value, "") => value.into(),
+        _ => format!("{left} · {right}"),
+    }
+}
+
+fn status_text(
     id: &'static str,
     message: impl Fn() -> String + 'static,
 ) -> nsh_core::element::Text {
@@ -230,140 +275,147 @@ pub(crate) fn status_text(
         .text_color(move || theme().muted_foreground)
 }
 
-pub(crate) fn notes(draft: Signal<String>) -> impl IntoElement {
+pub(crate) fn account_menu(
+    label: impl Fn() -> String + 'static,
+    signed_in: impl Fn() -> bool + Copy + 'static,
+    logout_label: impl Fn() -> &'static str + Copy + 'static,
+    logout: impl Fn() + Copy + 'static,
+) -> impl IntoElement {
     let zoom = Zoom::current();
-    let mode = signal(vim::Mode::Off);
-    let editor = element_ref();
-    let selection = stored(Selection::default());
-    let focused = signal(false);
-    vim::bind(mode, focused, selection, draft, editor);
-    let narrow = move || window().width.0 / zoom.factor() < 640.0;
-    let edit = field()
-        .element_ref(&editor)
-        .value(move || draft.get())
-        .on_change(move |value: &str| draft.set(value.to_owned()))
-        .readonly(move || mode.get() == vim::Mode::Normal)
-        .on_focus(move || focused.set(true))
-        .on_blur(move || focused.set(false))
-        .on_selection_change(move |value: &Selection| {
-            selection.replace(*value);
-        })
-        .multiline(true)
-        .placeholder("写下第一行 Markdown…")
-        .label("Markdown 编辑器")
-        .test_id("markdown-editor")
-        .flex_1()
-        .min_h_0()
-        .p(zoom.size(16.0))
-        .text_size(zoom.size(15.0))
-        .font_family(nsh_core::element::FONT_MONO);
-    let header = || {
-        view()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .min_h(zoom.size(32.0))
-            .gap(zoom.size(8.0))
-    };
-    let vim_toggle = action_button(
-        "vim-mode",
-        move || mode.get().label(),
-        false,
-        || false,
-        move || {
-            if mode.get_untracked() == vim::Mode::Off {
-                mode.set(vim::Mode::Normal);
-                editor.focus();
-            } else {
-                mode.set(vim::Mode::Off);
+    let appearance = signal(Appearance::System);
+    let radius = move || Length::from(px(theme().radius.0 * zoom.factor()));
+    let open = signal(false);
+    menu()
+        .align(Align::End)
+        .offset(px(4.0))
+        .margin(px(8.0))
+        .on_open_change(move |event: &nsh_base::MenuEvent| {
+            if let nsh_base::MenuEvent::OpenChange(is_open, _) = event {
+                open.set(*is_open);
             }
-        },
-    );
-    view()
-        .flex_1()
-        .min_h_0()
-        .gap(zoom.size(12.0))
-        .child(
+        })
+        .popup_style(move |s| {
+            s.min_w(zoom.size(164.0))
+                .p_1()
+                .rounded(radius)
+                .bg(move || theme().popover)
+                .border_1()
+                .border_color(move || theme().border)
+                .shadow_md()
+                .transition_opacity()
+                .duration(duration)
+                .ease_out()
+        })
+        .popup_starting_style(|s| s.opacity(0.0))
+        .popup_ending_style(|s| s.opacity(0.0))
+        .trigger(
             view()
-                .flex_1()
-                .min_h_0()
+                .test_id("account-menu")
                 .flex_row()
-                .style_when(narrow, |s| s.flex_col())
-                .gap(zoom.size(20.0))
-                .child(pane(
-                    header().child(title("Markdown", 14.0)).child(vim_toggle),
-                    edit,
-                ))
-                .child(pane(header().child(title("预览", 14.0)), preview(draft))),
-        )
-        .child(
-            view()
-                .flex_row()
-                .flex_wrap()
                 .items_center()
-                .gap(zoom.size(12.0))
-                .child(status_text("draft-status", || "草稿仅保留在此窗口".into()))
+                .gap(zoom.size(8.0))
+                .min_h(zoom.size(32.0))
+                .px(zoom.size(12.0))
+                .rounded(radius)
+                .bg(move || {
+                    if open.get() {
+                        theme().accent
+                    } else {
+                        theme().secondary
+                    }
+                })
+                .hover(|s| s.bg(move || theme().accent))
+                .active(|s| s.bg(move || theme().input))
+                .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
+                .transition_colors()
+                .duration(duration)
+                .ease_out()
+                .child(text(label).text_size(zoom.size(13.0)))
                 .child(
-                    status_text("vim-keys", move || match mode.get() {
-                        vim::Mode::Off => String::new(),
-                        vim::Mode::Normal => "h j k l 移动 · i / a 插入 · 0 / $ 行首尾".into(),
-                        vim::Mode::Insert => "Esc 返回普通模式".into(),
-                    })
-                    .style_when(move || mode.get() == vim::Mode::Off, |s| s.hidden()),
+                    view()
+                        .w(zoom.size(5.0))
+                        .h(zoom.size(5.0))
+                        .border_b_1()
+                        .border_r_1()
+                        .border_color(move || theme().foreground)
+                        .rotate(Radians(std::f32::consts::FRAC_PI_4)),
                 ),
         )
-}
-
-fn pane(header: impl IntoElement, content: impl IntoElement) -> impl IntoElement {
-    let zoom = Zoom::current();
-    view()
-        .flex_1()
-        .min_w_0()
-        .min_h_0()
-        .gap(zoom.size(8.0))
-        .child(header)
-        .child(content)
-}
-
-fn preview(draft: Signal<String>) -> impl IntoElement {
-    let zoom = Zoom::current();
-    use nsh_base::text_view::{TextViewPart as Part, TextViewParts};
-    let mut parts = TextViewParts::new();
-    for (part, size, leading) in [
-        (Part::Root, 15.0, 1.7),
-        (Part::Heading1, 27.0, 1.25),
-        (Part::Heading2, 20.0, 1.35),
-        (Part::Heading3, 17.0, 1.35),
-        (Part::Heading4, 15.0, 1.35),
-        (Part::Heading5, 15.0, 1.35),
-        (Part::Heading6, 15.0, 1.35),
-        (Part::CodeBlockCode, 13.0, 1.6),
-        (Part::Table, 14.0, 1.55),
-    ] {
-        parts = parts.part(part, move |s| {
-            s.text_size(zoom.size(size))
-                .line_height(move || nsh_core::LineHeight::from(px(size * leading * zoom.factor())))
-        });
-    }
-    provide_context(parts);
-    scroll()
-        .test_id("markdown-preview")
-        .focusable(true)
-        .label("Markdown 预览")
-        .flex_1()
-        .min_h_0()
-        .border_1()
-        .border_color(move || theme().border)
-        .rounded(move || Length::from(px(theme().radius.0 * zoom.factor())))
-        .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
         .child(
-            text_view()
-                .markdown(move || Some(SharedString::from(draft.get())))
-                .selectable(true)
-                .render_image(|_: &nsh_base::text_view::Image| {
-                    text("[图片预览已关闭]").text_color(move || theme().muted_foreground)
-                })
-                .p(zoom.size(16.0))
-                .text_color(move || theme().foreground),
+            text("主题")
+                .px(zoom.size(8.0))
+                .py_1()
+                .text_size(zoom.size(13.0))
+                .text_color(move || theme().muted_foreground),
         )
+        .children(
+            [
+                (Appearance::System, "跟随系统", "theme-system"),
+                (Appearance::Light, "浅色", "theme-light"),
+                (Appearance::Dark, "深色", "theme-dark"),
+            ]
+            .map(move |(choice, name, id)| {
+                menu_row()
+                    .test_id(id)
+                    .accessibility_label(name)
+                    .role(AccessibilityRole::MenuItemRadio)
+                    .checked(move || Some(appearance.get() == choice))
+                    .indicator(
+                        view()
+                            .w(zoom.size(6.0))
+                            .h(zoom.size(6.0))
+                            .rounded_full()
+                            .bg(move || theme().primary)
+                            .opacity(move || {
+                                if appearance.get() == choice {
+                                    1.0_f32
+                                } else {
+                                    0.0
+                                }
+                            }),
+                    )
+                    .indicator_style(|s| s.mr_2())
+                    .on_select(move || {
+                        appearance.set(choice);
+                        nsh_core::element::set_color_scheme(choice);
+                    })
+                    .child(text(name).text_size(zoom.size(13.0)))
+            }),
+        )
+        .child(when(signed_in, move || {
+            view()
+                .child(
+                    menu_separator()
+                        .h(px(1.0))
+                        .my_1()
+                        .bg(move || theme().border),
+                )
+                .child(
+                    menu_row()
+                        .test_id("account-logout")
+                        .on_select(logout)
+                        .child(
+                            text(logout_label)
+                                .text_size(zoom.size(13.0))
+                                .text_color(move || theme().destructive),
+                        ),
+                )
+        }))
+}
+
+fn menu_row() -> nsh_base::MenuItemElement {
+    let zoom = Zoom::current();
+    menu_item()
+        .flex_row()
+        .items_center()
+        .min_h(zoom.size(32.0))
+        .px(zoom.size(8.0))
+        .rounded(move || Length::from(px(theme().radius.0 * zoom.factor())))
+        .hover(|s| s.bg(move || theme().accent))
+        .active(|s| s.bg(move || theme().input))
+        .focus(|s| s.bg(move || theme().accent))
+        .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
+        .transition_colors()
+        .duration(duration)
+        .ease_out()
 }

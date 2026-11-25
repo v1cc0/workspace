@@ -7,6 +7,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 
 const START: &str = "/v1/auth/github/start";
+// Keep the credential service name so an app ID change preserves existing sign-ins.
 const VAULT: &str = "com.example.workspace.session";
 
 static RUNTIME: LazyLock<std::io::Result<tokio::runtime::Runtime>> = LazyLock::new(|| {

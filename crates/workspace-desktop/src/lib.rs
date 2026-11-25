@@ -20,19 +20,31 @@ fn workspace_module(registry: &mut Registry) {
     registry.register::<App>();
 }
 
-const SAMPLE: &str = "# 中文笔记\n\n在左侧编辑，右侧实时预览。\n\n**加粗**、~~删除线~~与 [链接](https://example.com)。\n\n| 功能 | 状态 |\n| --- | --- |\n| 中文编辑 | 验证中 |\n| 原生预览 | 验证中 |\n\n```rust\nfn main() {\n    println!(\"你好，Workspace\");\n}\n```\n";
+const SAMPLE: &str = "# 中文笔记\n\n点击任意段落编辑 Markdown，其余内容保持渲染。\n\n**加粗**、~~删除线~~与 [链接](https://example.com)。\n\n| 功能 | 状态 |\n| --- | --- |\n| 中文编辑 | 验证中 |\n| 原生预览 | 验证中 |\n\n```rust\nfn main() {\n    println!(\"你好，Workspace\");\n}\n```\n";
 
 /// The Workspace window hosts local notes and the Linux remote browser.
 #[component]
 pub fn App() -> impl IntoElement {
+    nsh_core::element::desktop::window()
+        .id("main")
+        .title("Workspace")
+        .default_size(size(px(1100.0), px(760.0)))
+        .content(workspace)
+}
+
+fn workspace() -> impl IntoElement {
     nsh_core::element::set_tokens(
         nsh_base::tokens_of(Some(include_str!("../theme.json"))).expect("valid Workspace theme"),
     );
     let zoom = ui::Zoom::install();
     // shortcut: drafts stay in memory until notes storage is connected.
     let draft = signal(SAMPLE.to_owned());
-    #[cfg(target_os = "linux")]
     let browser_mode = signal(false);
+    let (account, account_status) = account::account_control();
+    #[cfg(target_os = "linux")]
+    let (browser, browser_status) = browser::browser_view(browser_mode);
+    #[cfg(not(target_os = "linux"))]
+    let browser_status = ui::Feedback::default;
     #[cfg(target_os = "linux")]
     {
         let options = KeyOptions {
@@ -54,22 +66,11 @@ pub fn App() -> impl IntoElement {
                 .flex_wrap()
                 .justify_between()
                 .items_center()
-                .gap(zoom.size(12.0))
-                .px(zoom.size(24.0))
-                .py(zoom.size(16.0))
+                .gap(zoom.size(8.0))
+                .px(zoom.size(16.0))
+                .py(zoom.size(6.0))
                 .border_b_1()
                 .border_color(move || theme().border)
-                .child(ui::title("Workspace", 20.0))
-                .child(account::account_control()),
-        )
-        .child(
-            view()
-                .flex_row()
-                .justify_between()
-                .items_center()
-                .gap(zoom.size(12.0))
-                .px(zoom.size(24.0))
-                .py(zoom.size(8.0))
                 .child({
                     #[cfg(target_os = "linux")]
                     {
@@ -80,15 +81,13 @@ pub fn App() -> impl IntoElement {
                         view()
                     }
                 })
-                .child(zoom.status()),
+                .child(account),
         );
     let notes = view()
         .flex_1()
         .min_h_0()
-        .px(zoom.size(24.0))
-        .pt(zoom.size(8.0))
-        .pb(zoom.size(16.0))
-        .child(ui::notes(draft));
+        .p(zoom.size(16.0))
+        .child(ui::notes(draft, browser_mode));
     #[cfg(target_os = "linux")]
     let shell = shell
         .child(notes.style_when(move || browser_mode.get(), |style| style.hidden()))
@@ -96,13 +95,11 @@ pub fn App() -> impl IntoElement {
             view()
                 .flex_1()
                 .min_h_0()
-                .px(zoom.size(24.0))
-                .pt(zoom.size(8.0))
-                .pb(zoom.size(16.0))
-                .child(browser::browser_view(browser_mode))
+                .p(zoom.size(16.0))
+                .child(browser)
                 .style_when(move || !browser_mode.get(), |style| style.hidden()),
         );
     #[cfg(not(target_os = "linux"))]
     let shell = shell.child(notes);
-    shell
+    shell.child(ui::status_bar(browser_mode, account_status, browser_status))
 }

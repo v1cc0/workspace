@@ -1,10 +1,15 @@
 [workspace]
 resolver = "3"
 members = ["crates/workspace-desktop", "crates/workspace-protocol", "crates/workspace-server"]
+exclude = ["vendor/nsh-platform-linux"]
 
 [workspace.dependencies]
 workspace-protocol = { path = "crates/workspace-protocol" }
 quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+
+[patch.crates-io]
+# GTK 4.20+ uses gtk-interface-color-scheme. Remove when NSH uses it exclusively.
+nsh-platform-linux = { path = "vendor/nsh-platform-linux" }
 
 [workspace.metadata.project]
 name = "workspace"

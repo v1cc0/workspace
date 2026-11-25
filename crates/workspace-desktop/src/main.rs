@@ -11,15 +11,17 @@ use nsh_platform_windows as platform;
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 fn main() -> impl std::process::Termination {
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("GSK_RENDERER").is_none() {
+        // Set the renderer before GTK or any worker thread starts.
+        unsafe { std::env::set_var("GSK_RENDERER", "gl") };
+    }
     env_logger::init();
     if let Err(err) = nsh_app_workspace::write_config_example() {
         eprintln!("Workspace: could not create config.toml.example: {err}");
     }
     let options = platform::AppOptions {
-        title: "Workspace · NSH".to_owned(),
-        #[cfg(any(target_os = "linux", target_os = "windows"))]
-        app_id: "com.example.workspace".to_owned(),
-        size: (1100, 760),
+        app_id: "com.v1cc0.workspace".to_owned(),
         ..Default::default()
     };
     #[cfg(target_os = "linux")]

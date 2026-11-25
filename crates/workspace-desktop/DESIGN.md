@@ -2,19 +2,22 @@
 
 ## Scandinavian desktop
 
-The top bar groups identity and account. One rule separates it from the navigation row. Notes use a quiet editing surface beside a plain reading surface. The browser groups the address and history controls, with bookmarks and connection status on a secondary row. The embedded page owns its colors. The palette follows system light and dark appearance. The app uses system UI text and monospace in the editing buffer.
+A single top bar holds navigation on the left and account actions on the right. The account menu controls light, dark and system appearance and keeps sign-out last. The bottom bar holds context on the left, scale in the center and errors on the right. The browser groups address, history and bookmarks above its page. The embedded page owns its colors.
 
-One window percentage scales the chrome, editor, preview and web page. Notes panes stack when the scaled columns become narrow. The native input handles text entry in Vim Insert mode, and the mode and its keys appear next to the draft status.
+Notes use a single scrollable document. The active block shows its exact source in a native input. Inactive blocks render as Markdown and activate by click or keyboard. Whole-document source supports bulk editing. UI text uses the system font and raw Markdown uses monospace. Window zoom scales the chrome, document and web page.
 
 | State change | Motion | Reduced motion |
 | --- | --- | --- |
 | Button and tab hover or press | 120 ms color transition, ease-out | Immediate |
 | Keyboard focus, zoom and Vim mode | Immediate ring, reflow or label update | Immediate |
-| Tab change, draft rendering and tunnel status | Immediate content update with retained view state | Immediate |
+| Tab change, active Markdown block and tunnel status | Immediate content update with retained draft and focus | Immediate |
+| Account menu opens or closes | 120 ms opacity transition, ease-out. Native menu owns dismissal and focus return | Immediate |
 
-Linux captures in `.nsh/nordic-*.png` show the light and dark palettes, shared radius, aligned controls, keyboard focus and disabled browser actions. The 160% capture checks the editor and preview typography at the upper limit. The native and headless tests exercise focus-dependent Vim modes, zoom reset and draft retention. Hover timing and complete screen-reader navigation still need manual checks.
+Linux captures in `.nsh/workspace-07-*.png` check light and dark appearance, compact navigation, menu focus and the three status positions. The 800×600 capture at 150% shows the error wrapping on the right without shifting the zoom value. Keyboard testing checked `Alt+↓`, menu navigation, appearance switching and focus return. Complete screen-reader navigation and transition timing remain open.
 
-## Scope and foundations
+## Earlier NSH 0.6 baseline
+
+### Scope and foundations
 
 P0 verifies a Linux desktop Markdown editing surface in Rust NSH 0.6.0. The primary task is editing Chinese Markdown and reading its native preview. The draft belongs to `App` and lives only until the window closes; this probe does not open or save notes. The repository launches this editor by default.
 

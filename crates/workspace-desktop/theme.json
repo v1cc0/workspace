@@ -16,6 +16,7 @@
       "accent": "#e8e8e8",
       "primary": "#1c1c1c",
       "primary-foreground": "#ffffff",
+      "destructive": "#a82020",
       "selection": "#c9c9c9"
     },
     "dark": {
@@ -30,6 +31,7 @@
       "accent": "#363636",
       "primary": "#ededed",
       "primary-foreground": "#111111",
+      "destructive": "#ff9a9a",
       "selection": "#555555"
     }
   }

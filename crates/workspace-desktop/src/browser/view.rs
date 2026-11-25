@@ -2,9 +2,20 @@ use std::time::Duration;
 
 use nsh_core::{JsonValue, prelude::*};
 
-use crate::ui::{Zoom, action_button, browser_address, status_text};
+use crate::ui::{Feedback, Zoom, action_button, browser_address};
 
-pub(crate) fn browser_view(selected: Signal<bool>) -> impl IntoElement {
+use super::TunnelStatus;
+
+#[derive(Clone, Copy, PartialEq)]
+enum PageStatus {
+    Idle,
+    Loading,
+    Failed(&'static str),
+}
+
+pub(crate) fn browser_view(
+    selected: Signal<bool>,
+) -> (impl IntoElement, impl Fn() -> Feedback + Copy) {
     let zoom = Zoom::current();
     let field = element_ref();
     effect(move || {
@@ -21,7 +32,7 @@ pub(crate) fn browser_view(selected: Signal<bool>) -> impl IntoElement {
     });
     let address = signal(String::new());
     let navigation = signal((String::new(), 0_u64));
-    let message = signal("");
+    let page = signal(PageStatus::Idle);
     let generation = signal(super::remote::generation());
     let ready = move || generation.get().is_some();
     let status = signal(super::status());
@@ -36,12 +47,33 @@ pub(crate) fn browser_view(selected: Signal<bool>) -> impl IntoElement {
             address.set(String::new());
             navigation.set((String::new(), 0));
             history.set((false, false));
-            message.set("");
+            page.set(PageStatus::Idle);
             generation.set(current);
         }
         status.set(super::status());
     });
-    effect(move || announce_for_accessibility(format!("{} {}", status.get(), message.get())));
+    let feedback = move || {
+        let tunnel = status.get();
+        let page = page.get();
+        let message = match tunnel {
+            TunnelStatus::SignedOut => "请先使用 GitHub 登录。",
+            TunnelStatus::Connecting => "正在连接 QUIC…",
+            TunnelStatus::Connected if page == PageStatus::Loading => "QUIC 已连接 · 正在加载网页…",
+            TunnelStatus::Connected => "QUIC 已连接",
+            TunnelStatus::Failed(_) => "",
+        };
+        let error = match (tunnel, page) {
+            (TunnelStatus::Failed(error), _) | (_, PageStatus::Failed(error)) => error,
+            _ => "",
+        };
+        Feedback { message, error }
+    };
+    effect(move || {
+        if selected.get() {
+            let Feedback { message, error } = feedback();
+            announce_for_accessibility(format!("{message} {error}"));
+        }
+    });
 
     let navigate = move |value: &str| {
         let Some(current) = generation.get_untracked() else {
@@ -53,13 +85,13 @@ pub(crate) fn browser_view(selected: Signal<bool>) -> impl IntoElement {
         if let Some(url) = super::remote::normalize_url(value) {
             address.set(url.clone());
             navigation.update(|entry| *entry = (url, entry.1.wrapping_add(1)));
-            message.set("正在加载网页…");
+            page.set(PageStatus::Loading);
         } else {
-            message.set("请输入有效的 HTTP 或 HTTPS 地址。");
+            page.set(PageStatus::Failed("请输入有效的 HTTP 或 HTTPS 地址。"));
         }
     };
 
-    view()
+    let content = view()
         .flex_1()
         .min_h_0()
         .gap(zoom.size(12.0))
@@ -124,16 +156,14 @@ pub(crate) fn browser_view(selected: Signal<bool>) -> impl IntoElement {
                 }),
             ),
         )
-        .child(status_text("browser-status", move || {
-            let message = message.get();
-            if message.is_empty() {
-                status.get().into()
-            } else {
-                format!("{} · {message}", status.get())
-            }
-        }))
         .child(each(
-            move || generation.get().into_iter().collect::<Vec<_>>(),
+            move || {
+                generation
+                    .get()
+                    .filter(|_| !navigation.get().0.is_empty())
+                    .into_iter()
+                    .collect::<Vec<_>>()
+            },
             |generation| *generation,
             move |id, _| {
                 let id = id.get_untracked();
@@ -164,16 +194,19 @@ pub(crate) fn browser_view(selected: Signal<bool>) -> impl IntoElement {
                                 ));
                             }
                             "loaded" => {
-                                message.set("");
+                                page.set(PageStatus::Idle);
                                 if let Some(uri) = event.data.as_str() {
                                     address.set(uri.to_owned());
                                 }
                             }
-                            "loading" => message.set("正在加载网页…"),
-                            "error" => message.set("网页加载失败。请检查网址或重试。"),
+                            "loading" => page.set(PageStatus::Loading),
+                            "error" => {
+                                page.set(PageStatus::Failed("网页加载失败。请检查网址或重试。"))
+                            }
                             _ => {}
                         }
                     })
             },
-        ))
+        ));
+    (content, feedback)
 }

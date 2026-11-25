@@ -1,6 +1,6 @@
 {
   "name": "Workspace",
-  "id": "com.example.workspace",
+  "id": "com.v1cc0.workspace",
   "version": "1.0.0",
   "build": 1,
   "rust": ".",
