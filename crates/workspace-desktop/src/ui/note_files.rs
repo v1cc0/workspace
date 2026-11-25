@@ -38,7 +38,8 @@ impl NoteFiles {
         self.busy.set(true);
         spawn(async move {
             operation.await;
-            self.busy.set(false);
+            // Closing the window disposes this signal before the operation returns.
+            self.busy.try_set(false);
         });
     }
 

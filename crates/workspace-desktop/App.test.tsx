@@ -66,6 +66,16 @@ test("switching to remote browsing keeps the notes draft", async () => {
   expect(app.value(editor)).toBe("尚未保存的笔记");
 });
 
+test("cancelling a notes window close keeps the draft editable", async () => {
+  const app = await open(".", { platform: "linux" });
+  await app.clear(editor);
+  await app.type(editor, "尚未保存的笔记");
+  app.onDialog(() => "继续编辑");
+  await app.window("main").pressClose();
+  expect(app.value(editor)).toBe("尚未保存的笔记");
+  expect(app.enabled("id:note-save")).toBe(true);
+});
+
 test("Ctrl zoom is bounded and resets while the editor has focus", async () => {
   const app = await open(".", { width: 800, height: 600, platform: "linux" });
   await app.clear("id:markdown-editor");
