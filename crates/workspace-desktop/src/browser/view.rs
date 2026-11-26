@@ -61,7 +61,7 @@ pub(crate) fn browser_view(
         let page = page.get();
         let message = match tunnel {
             TunnelStatus::SignedOut => "请先使用 GitHub 登录。",
-            TunnelStatus::Connecting => "正在连接 QUIC…",
+            TunnelStatus::Connecting => "正在连接服务器…",
             TunnelStatus::Connected if page == PageStatus::Loading => {
                 "服务器已连接 · 正在加载网页…"
             }
@@ -70,9 +70,9 @@ pub(crate) fn browser_view(
         };
         let error = match (tunnel, page) {
             (TunnelStatus::Failed(summary), _) => Some(Diagnostic::new(
-                "QUIC 连接异常",
+                "服务器连接异常",
                 summary,
-                "检查服务端是否启用 QUIC、UDP 端口和证书是否可用。会话复核时会自动重试。",
+                "应用会自动重试。如果仍无法连接，请联系管理员。",
             )),
             (_, PageStatus::Failed(error)) => Some(error),
             _ => None,
@@ -222,7 +222,7 @@ pub(crate) fn browser_view(
                                     .as_str()
                                     .unwrap_or("WebKit 未提供错误码")
                                     .to_owned(),
-                                "检查网址和 QUIC 连接后刷新。若错误持续，请查看服务端代理日志。",
+                                "检查网址后刷新。如果其他网站也打不开，请检查服务器连接。",
                             ))),
                             _ => {}
                         }
@@ -245,7 +245,7 @@ fn http_diagnostic(status: u64) -> Diagnostic {
         404 => ("网站找不到此页面", "检查网址，或从网站首页重新打开。"),
         500..=599 => (
             "服务器暂时无法加载网页",
-            "稍后刷新。若其他网站也失败，请检查 QUIC 服务和代理日志。",
+            "稍后刷新。如果其他网站也打不开，请检查服务器连接。",
         ),
         _ => ("网站返回错误", "按页面提示操作，或检查网址后重试。"),
     };

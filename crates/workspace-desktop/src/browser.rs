@@ -38,7 +38,7 @@ pub(crate) fn set_status(status: TunnelStatus) {
 fn status() -> TunnelStatus {
     let status = *STATUS.lock().unwrap();
     if status == TunnelStatus::Connected && !connected() {
-        TunnelStatus::Failed("QUIC 已断开。正在等待会话复核。")
+        TunnelStatus::Failed("与服务器的连接已断开。")
     } else {
         status
     }
@@ -109,27 +109,24 @@ impl Browser {
             }
             true
         });
-        web.connect_decide_policy({
-            let context = context.clone();
-            move |_, decision, kind| {
-                if matches!(
-                    kind,
-                    PolicyDecisionType::NavigationAction | PolicyDecisionType::NewWindowAction
-                ) {
-                    let allowed = decision
-                        .downcast_ref::<NavigationPolicyDecision>()
-                        .and_then(|navigation| navigation.navigation_action())
-                        .and_then(|action| action.request())
-                        .and_then(|request| request.uri())
-                        .is_some_and(|uri| valid_url(&uri));
-                    if !allowed {
-                        decision.ignore();
-                        context.emit("error", JsonValue::from("只支持 HTTP 和 HTTPS 页面"));
-                        return true;
-                    }
+        web.connect_decide_policy(|_, decision, kind| {
+            if matches!(
+                kind,
+                PolicyDecisionType::NavigationAction | PolicyDecisionType::NewWindowAction
+            ) {
+                let allowed = decision
+                    .downcast_ref::<NavigationPolicyDecision>()
+                    .and_then(|navigation| navigation.navigation_action())
+                    .and_then(|action| action.request())
+                    .and_then(|request| request.uri())
+                    .is_some_and(|uri| valid_url(&uri));
+                if !allowed {
+                    // A blocked frame or popup can belong to a page that has already loaded.
+                    decision.ignore();
+                    return true;
                 }
-                false
             }
+            false
         });
         let pending: Rc<RefCell<Option<String>>> = Rc::default();
         web.connect_map({

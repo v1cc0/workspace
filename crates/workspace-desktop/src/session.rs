@@ -44,7 +44,7 @@ impl Error {
             Self::NoteConflict => "云端已有新版本，当前草稿仍保留。",
             Self::NoteTooLarge => "标题最多 120 字，正文最多 1 MiB。",
             #[cfg(target_os = "linux")]
-            Self::TunnelUnavailable => "登录服务尚未启用远程浏览，请先配置 QUIC 隧道。",
+            Self::TunnelUnavailable => "服务器尚未启用远程浏览。",
         }
     }
 }

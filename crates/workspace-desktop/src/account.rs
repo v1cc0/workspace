@@ -389,7 +389,7 @@ impl Account {
                 Err(error) => browser::set_status(TunnelStatus::Failed(match error {
                     Error::TunnelUnavailable => "服务器尚未启用远程浏览。",
                     Error::Unauthorized => "服务器拒绝了会话，请重新登录。",
-                    _ => "无法连接 QUIC。请检查服务器和证书。",
+                    _ => "无法连接服务器。",
                 })),
             }
             self.tunnel_task.replace(None);

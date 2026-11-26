@@ -153,6 +153,18 @@ async fn origin(
                 r#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"><rect width="1" height="1"/></svg>"#,
             ),
             "/resource" => ("200 OK", "Content-Type: text/plain\r\n", "ok"),
+            "/blocked-frame" => (
+                "200 OK",
+                "Content-Type: text/html\r\n",
+                r#"<!doctype html><title>Page loaded</title><script>
+window.addEventListener('load', () => setTimeout(() => {
+  const frame = document.createElement('iframe');
+  frame.src = 'workspace-fixture:ignored';
+  document.body.append(frame);
+  setTimeout(() => document.title = 'Frame navigation attempted', 100);
+}, 100));
+</script>"#,
+            ),
             "/rate-limited" => (
                 "429 Too Many Requests",
                 "Content-Type: text/html
@@ -436,6 +448,20 @@ fn native_browser_uses_quic_for_http_https_and_fails_closed() -> anyhow::Result<
         network.errors.lock().unwrap().is_empty(),
         "fixture errors: {:?}",
         network.errors.lock().unwrap()
+    );
+
+    load(&app, format!("http://{}/blocked-frame", network.http));
+    wait_for("the page and its delayed frame navigation", || {
+        let events = EVENTS.lock().unwrap();
+        events.iter().any(|(name, _)| name == "loaded")
+            && events.iter().any(|(name, value)| {
+                name == "titleChanged" && value.as_str() == Some("Frame navigation attempted")
+            })
+    });
+    let events = EVENTS.lock().unwrap().clone();
+    assert!(
+        events.iter().all(|(name, _)| name != "error"),
+        "blocked frame navigation must not report a page load failure: {events:?}"
     );
 
     load(&app, format!("http://{}/rate-limited", network.http));
