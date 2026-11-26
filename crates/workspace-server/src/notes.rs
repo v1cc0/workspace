@@ -5,7 +5,9 @@ use super::{
 };
 use std::sync::Arc;
 use turso::Connection;
-use workspace_protocol::{NOTE_JSON_LIMIT, NOTE_PAGE_SIZE, Note, NoteHead, NotePage, NoteText};
+use workspace_protocol::{
+    NOTE_JSON_LIMIT, NOTE_PAGE_SIZE, NOTE_SEARCH_LIMIT, Note, NoteHead, NotePage, NoteText,
+};
 
 const MISSING: ApiError = ApiError(StatusCode::NOT_FOUND, "note_not_found");
 const CONFLICT: ApiError = ApiError(StatusCode::CONFLICT, "note_changed");
@@ -15,6 +17,18 @@ pub(super) fn routes() -> Router<Arc<App>> {
         .route("/v1/notes", get(list))
         .route("/v1/notes/{id}", get(read).put(save))
         .layer(DefaultBodyLimit::max(NOTE_JSON_LIMIT))
+        .merge(
+            Router::new()
+                .route(
+                    "/v1/notes/{id}/embedding",
+                    axum::routing::put(save_embedding),
+                )
+                .route(
+                    "/v1/notes/search/vector",
+                    axum::routing::post(search_vectors),
+                )
+                .layer(DefaultBodyLimit::max(128 * 1024)),
+        )
 }
 
 async fn owner(db: &Connection, headers: &HeaderMap) -> ApiResult<i64> {
@@ -27,6 +41,8 @@ async fn owner(db: &Connection, headers: &HeaderMap) -> ApiResult<i64> {
 struct Page {
     #[serde(default)]
     page: u32,
+    #[serde(default)]
+    q: String,
 }
 
 async fn list(
@@ -34,19 +50,40 @@ async fn list(
     headers: HeaderMap,
     Query(page): Query<Page>,
 ) -> ApiResult<Json<NotePage>> {
+    let term = page.q.trim();
+    if term.chars().count() > NOTE_SEARCH_LIMIT as usize || term.chars().any(char::is_control) {
+        return Err(INVALID);
+    }
     let db = app.db.lock().await;
     let user = owner(&db, &headers).await?;
-    let mut rows = db
-        .query(
-            "SELECT id, title FROM notes WHERE github_user_id = ?1
-         ORDER BY updated_at DESC, id LIMIT ?2 OFFSET ?3",
-            params![
-                user,
-                i64::from(NOTE_PAGE_SIZE + 1),
-                i64::from(page.page) * i64::from(NOTE_PAGE_SIZE)
-            ],
+    let limit = i64::from(NOTE_PAGE_SIZE + 1);
+    let offset = i64::from(page.page) * i64::from(NOTE_PAGE_SIZE);
+    let total = if term.is_empty() {
+        Some(
+            first(
+                &db,
+                "SELECT total FROM note_counts WHERE github_user_id = ?1",
+                [user],
+            )
+            .await?
+            .map_or(Ok(0_i64), |row| row.get(0))? as u64,
         )
-        .await?;
+    } else {
+        None
+    };
+    let mut rows = if term.is_empty() {
+        db.query(
+            "SELECT id, title FROM notes WHERE github_user_id = ?1
+             ORDER BY updated_at DESC, id LIMIT ?2 OFFSET ?3",
+            params![user, limit, offset],
+        )
+        .await?
+    } else {
+        // Search for the literal phrase rather than accepting index query operators.
+        let phrase = format!("\"{}\"", term.replace(['\"', '\\'], " "));
+        db.query("SELECT id, title FROM notes WHERE github_user_id = ?1 AND fts_match(title, markdown, ?2)
+             ORDER BY updated_at DESC, id LIMIT ?3 OFFSET ?4", params![user, phrase, limit, offset]).await?
+    };
     let mut notes = Vec::new();
     while let Some(row) = rows.next().await? {
         notes.push(NoteHead {
@@ -56,7 +93,113 @@ async fn list(
     }
     let more = notes.len() > NOTE_PAGE_SIZE as usize;
     notes.truncate(NOTE_PAGE_SIZE as usize);
-    Ok(Json(NotePage { notes, more }))
+    Ok(Json(NotePage { notes, more, total }))
+}
+
+#[derive(serde::Deserialize)]
+struct Embedding {
+    model: String,
+    vector: Vec<f32>,
+}
+
+impl Embedding {
+    fn normalized(&self) -> ApiResult<String> {
+        if self.model.is_empty()
+            || self.model.len() > 100
+            || !self
+                .model
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"-_.:/".contains(&byte))
+            || !(1..=4096).contains(&self.vector.len())
+        {
+            return Err(INVALID);
+        }
+        let length = self
+            .vector
+            .iter()
+            .map(|&value| f64::from(value).powi(2))
+            .sum::<f64>()
+            .sqrt();
+        if !length.is_finite() || length == 0.0 {
+            return Err(INVALID);
+        }
+        let normalized = self
+            .vector
+            .iter()
+            .map(|&value| (f64::from(value) / length) as f32)
+            .collect::<Vec<_>>();
+        serde_json::to_string(&normalized).map_err(|_| INVALID)
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct NoteEmbedding {
+    revision: i64,
+    #[serde(flatten)]
+    embedding: Embedding,
+}
+
+async fn save_embedding(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    RoutePath(id): RoutePath<String>,
+    Json(request): Json<NoteEmbedding>,
+) -> ApiResult<StatusCode> {
+    if !valid_token(&id) || request.revision < 1 {
+        return Err(INVALID);
+    }
+    let embedding = request.embedding.normalized()?;
+    let db = app.db.lock().await;
+    let user = owner(&db, &headers).await?;
+    let saved = db.execute(
+        "INSERT INTO note_embeddings
+         SELECT github_user_id, id, revision, ?4, ?5, vector32(?6) FROM notes
+         WHERE github_user_id = ?1 AND id = ?2 AND revision = ?3
+         ON CONFLICT (github_user_id, id) DO UPDATE SET revision = excluded.revision,
+             model = excluded.model, dimensions = excluded.dimensions, embedding = excluded.embedding",
+        params![user, id, request.revision, request.embedding.model,
+            request.embedding.vector.len() as i64, embedding],
+    ).await?;
+    if saved == 0 {
+        return Err(CONFLICT);
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(serde::Serialize)]
+struct VectorMatch {
+    id: String,
+    title: String,
+    distance: f64,
+}
+
+async fn search_vectors(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Json(query): Json<Embedding>,
+) -> ApiResult<Json<Vec<VectorMatch>>> {
+    let embedding = query.normalized()?;
+    let db = app.db.lock().await;
+    let user = owner(&db, &headers).await?;
+    // shortcut: exact distance scans matching vectors for one account. Revisit if large accounts need ANN.
+    let mut rows = db
+        .query(
+            "SELECT n.id, n.title, vector_distance_cos(e.embedding, vector32(?4)) AS distance
+         FROM note_embeddings e JOIN notes n USING (github_user_id, id, revision)
+         WHERE e.github_user_id = ?1 AND e.model = ?2 AND e.dimensions = ?3
+         ORDER BY distance, n.id LIMIT 20",
+            params![user, query.model, query.vector.len() as i64, embedding],
+        )
+        .await?;
+    let mut matches = Vec::new();
+    while let Some(row) = rows.next().await? {
+        matches.push(VectorMatch {
+            id: row.get(0)?,
+            title: row.get(1)?,
+            distance: row.get(2)?,
+        });
+    }
+    Ok(Json(matches))
 }
 
 async fn stored_note(db: &Connection, user: i64, id: &str) -> ApiResult<Option<Note>> {

@@ -4,6 +4,10 @@ use tokio::task::JoinHandle;
 
 const VERIFIER: &str = "desktop_verifier_abcdefghijklmnopqrstuvwxyz";
 
+async fn open(path: &str) -> StartupResult<Connection> {
+    super::open(path, config::Storage::default()).await
+}
+
 async fn serve(listener: TcpListener, router: Router) -> JoinHandle<()> {
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() })
 }
@@ -321,6 +325,61 @@ async fn initializes_default_files_and_preserves_existing_settings() {
 }
 
 #[tokio::test]
+async fn server_database_encryption_preserves_notes_and_rejects_wrong_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("encrypted.db");
+    let path = path.to_str().unwrap();
+    let storage = |key: &str| config::Storage {
+        encryption: Some(turso::EncryptionOpts {
+            cipher: "aegis256".into(),
+            hexkey: key.repeat(32),
+        }),
+        ..Default::default()
+    };
+    let title = "Unique encrypted note title";
+    let mut db = super::open(path, storage("e1")).await.unwrap();
+    migrate(&mut db).await.unwrap();
+    db.execute("INSERT INTO users VALUES (42, 'octocat')", ())
+        .await
+        .unwrap();
+    db.execute(
+        "INSERT INTO notes VALUES (42, 'id', ?1, 'private', 1, 0)",
+        [title],
+    )
+    .await
+    .unwrap();
+    for entry in std::fs::read_dir(dir.path()).unwrap() {
+        let bytes = std::fs::read(entry.unwrap().path()).unwrap();
+        assert!(
+            !bytes
+                .windows(title.len())
+                .any(|part| part == title.as_bytes())
+        );
+    }
+    drop(db);
+    assert!(super::open(path, storage("d1")).await.is_err());
+    assert!(open(path).await.is_err());
+    let plain = dir.path().join("plain.db");
+    let plain = plain.to_str().unwrap();
+    let mut db = open(plain).await.unwrap();
+    migrate(&mut db).await.unwrap();
+    drop(db);
+    let original = std::fs::read(plain).unwrap();
+    assert!(super::open(plain, storage("e1")).await.is_err());
+    assert_eq!(std::fs::read(plain).unwrap(), original);
+    let db = super::open(path, storage("e1")).await.unwrap();
+    let row = first(
+        &db,
+        "SELECT title FROM notes WHERE fts_match(title, markdown, 'encrypted')",
+        (),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(row.get::<String>(0).unwrap(), title);
+}
+
+#[tokio::test]
 async fn notes_upgrade_and_persist_per_account_without_overwriting_newer_edits() {
     use workspace_protocol::{Note, NotePage, NoteText};
 
@@ -371,6 +430,66 @@ async fn notes_upgrade_and_persist_per_account_without_overwriting_newer_edits()
         StatusCode::NOT_FOUND
     );
 
+    let index = |token: &str, revision, vector: &[f32]| {
+        server
+            .http
+            .put(server.url(&format!("/v1/notes/{id}/embedding")))
+            .bearer_auth(token)
+            .json(&json!({"revision": revision, "model": "test:v1", "vector": vector}))
+    };
+    let vector_search = |token: &str, model: &str, vector: &[f32]| {
+        server
+            .http
+            .post(server.url("/v1/notes/search/vector"))
+            .bearer_auth(token)
+            .json(&json!({"model": model, "vector": vector}))
+    };
+    assert_eq!(
+        index(&second_user, 1, &[1.0, 0.0])
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        index(&first_user, 1, &[0.0, 0.0])
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        index(&first_user, 1, &[3.0, 0.0])
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    for (token, model, vector, count) in [
+        (&first_user, "test:v1", &[1.0, 0.0][..], 1),
+        (&first_user, "test:v2", &[1.0, 0.0][..], 0),
+        (&first_user, "test:v1", &[1.0, 0.0, 0.0][..], 0),
+        (&second_user, "test:v1", &[1.0, 0.0][..], 0),
+    ] {
+        let matches = vector_search(token, model, vector)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Vec<serde_json::Value>>()
+            .await
+            .unwrap();
+        assert_eq!(matches.len(), count);
+        if let Some(found) = matches.first() {
+            assert_eq!(found["id"], id);
+            assert!(found["distance"].as_f64().unwrap().abs() < 0.000_001);
+        }
+    }
+
     let updated = Note {
         revision: 1,
         text: NoteText {
@@ -396,6 +515,24 @@ async fn notes_upgrade_and_persist_per_account_without_overwriting_newer_edits()
         put(&first_user, &note).send().await.unwrap().status(),
         StatusCode::CONFLICT
     );
+    let matches = vector_search(&first_user, "test:v1", &[1.0, 0.0])
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Vec<serde_json::Value>>()
+        .await
+        .unwrap();
+    assert!(matches.is_empty());
+    assert_eq!(
+        index(&first_user, 1, &[1.0, 0.0])
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CONFLICT
+    );
     for (token, expected) in [(&first_user, 1), (&second_user, 0)] {
         let page = server
             .http
@@ -406,7 +543,30 @@ async fn notes_upgrade_and_persist_per_account_without_overwriting_newer_edits()
             .unwrap();
         assert_eq!(page.headers()[header::CACHE_CONTROL], "no-store");
         let page = page.json::<NotePage>().await.unwrap();
+        assert_eq!(page.total, Some(expected as u64));
         assert_eq!(page.notes.len(), expected);
+        let search = |term: &str| {
+            let mut url = server.url("/v1/notes");
+            url.query_pairs_mut().append_pair("q", term);
+            server.http.get(url).bearer_auth(token)
+        };
+        for (term, count) in [
+            ("新标题", expected),
+            ("中文正文", expected),
+            ("中文笔记", 0),
+        ] {
+            let page = search(term)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json::<NotePage>()
+                .await
+                .unwrap();
+            assert_eq!(page.notes.len(), count, "search: {term}");
+            assert_eq!(page.total, None);
+        }
         if let Some(head) = page.notes.first() {
             assert_eq!(head.id, id);
             assert_eq!(head.title, "新标题");

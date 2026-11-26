@@ -20,6 +20,7 @@ pub struct TunnelConfig {
 
 pub const NOTE_PAGE_SIZE: u32 = 20;
 pub const NOTE_TITLE_LIMIT: u32 = 120;
+pub const NOTE_SEARCH_LIMIT: u32 = 80;
 pub const NOTE_MARKDOWN_LIMIT: usize = 1024 * 1024;
 pub const NOTE_JSON_LIMIT: usize = 6 * NOTE_MARKDOWN_LIMIT + 8192;
 
@@ -54,6 +55,8 @@ pub struct NoteHead {
 pub struct NotePage {
     pub notes: Vec<NoteHead>,
     pub more: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total: Option<u64>,
 }
 
 pub fn authority(value: &str) -> Option<(Host<String>, u16)> {

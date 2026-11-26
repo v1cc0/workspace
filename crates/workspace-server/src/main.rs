@@ -30,7 +30,7 @@ const START: &str = "/v1/auth/github/start";
 const CALLBACK: &str = "/v1/auth/github/callback";
 const FLOW_TTL: i64 = 5 * 60;
 const SESSION_TTL: i64 = 7 * 24 * 60 * 60;
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 type StartupResult<T> = Result<T, Box<dyn std::error::Error>>;
 type ApiResult<T> = Result<T, ApiError>;
@@ -136,7 +136,7 @@ async fn main() -> StartupResult<()> {
         if use_default_db {
             config::create_default_db(path)?;
         }
-        return migrate(&mut open(path_str).await?).await;
+        return migrate(&mut open(path_str, config::Storage::load()?).await?).await;
     }
 
     let listener = TcpListener::bind(settings.listen()?).await?;
@@ -147,7 +147,7 @@ async fn main() -> StartupResult<()> {
     } else if !path.is_file() {
         return Err("run workspace-server migrate before serve for a custom database".into());
     }
-    let mut db = open(path_str).await?;
+    let mut db = open(path_str, config::Storage::load()?).await?;
     if use_default_db && schema_version(&db).await? < SCHEMA_VERSION {
         migrate(&mut db).await?;
     }
@@ -196,8 +196,16 @@ fn public_origin(value: &str) -> StartupResult<Url> {
     Ok(url)
 }
 
-async fn open(path: &str) -> turso::Result<Connection> {
-    let db = Builder::new_local(path).build().await?.connect()?;
+async fn open(path: &str, storage: config::Storage) -> StartupResult<Connection> {
+    let mut builder = Builder::new_local(path)
+        .with_io(storage.io)
+        .experimental_multiprocess_wal(storage.multiprocess_wal)
+        .experimental_index_method(true)
+        .experimental_materialized_views(true);
+    if let Some(key) = storage.encryption {
+        builder = builder.experimental_encryption(true).with_encryption(key);
+    }
+    let db = builder.build().await?.connect()?;
     db.execute("PRAGMA foreign_keys = ON", ()).await?;
     Ok(db)
 }
@@ -229,11 +237,14 @@ async fn migrate(db: &mut Connection) -> StartupResult<()> {
             }
             tx.execute_batch(include_str!("schema.sql")).await?;
         }
-        1 | SCHEMA_VERSION => {}
+        1..=SCHEMA_VERSION => {}
         _ => return Err("unsupported database schema version".into()),
     }
     if schema_version(&tx).await? == 1 {
         tx.execute_batch(include_str!("notes.sql")).await?;
+    }
+    if schema_version(&tx).await? == 2 {
+        tx.execute_batch(include_str!("note_search.sql")).await?;
     }
     tx.commit().await?;
     Ok(())

@@ -6,6 +6,7 @@ mod atomic_file;
 pub mod browser;
 mod config;
 mod note_file;
+mod note_outbox;
 #[cfg(target_os = "linux")]
 #[doc(hidden)]
 pub mod proxy;

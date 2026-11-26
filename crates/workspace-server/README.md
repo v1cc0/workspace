@@ -6,11 +6,23 @@
 cargo run --release --locked -p workspace-server -- serve
 ```
 
-已将二进制放入 `PATH` 时，可以直接运行 `workspace-server serve`。首次启动会在 `~/.config/workspace/server/` 生成 `config.toml` 和 `auth.db`。若设置了绝对路径 `XDG_CONFIG_HOME`，则使用 `$XDG_CONFIG_HOME/workspace/server/`。重启会读取已有配置和数据库。默认数据库会在启动时升级到版本 2，并保留现有会话。使用 `WORKSPACE_DB_PATH` 指定其他数据库时，先对该路径运行 `workspace-server migrate`。
+已将二进制放入 `PATH` 时，可以直接运行 `workspace-server serve`。首次启动会在 `~/.config/workspace/server/` 生成 `config.toml` 和 `auth.db`。若设置了绝对路径 `XDG_CONFIG_HOME`，则使用 `$XDG_CONFIG_HOME/workspace/server/`。重启会读取已有配置和数据库。默认数据库会在启动时升级到版本 3，并保留现有账户、会话和笔记。使用 `WORKSPACE_DB_PATH` 指定其他数据库时，先对该路径运行 `workspace-server migrate`。
 
 服务默认监听 `127.0.0.1:8789`。可在服务端配置文件中更改 `listen` 和 `public_origin`。环境变量 `WORKSPACE_LISTEN` 和 `WORKSPACE_PUBLIC_ORIGIN` 优先。使用 HTTPS 反向代理时，将 `public_origin` 设为外部访问地址，例如 `https://workspace.example.org`。在网关的 `ALLOWED_REDIRECT_URIS` 中登记该来源的完整 `/v1/auth/github/callback` 地址。本机回环地址由网关允许。反向代理的访问日志应省略回调查询参数。GitHub 密钥保存在网关。
 
 登录后的桌面可通过 `/v1/notes` 查询笔记标题，通过 `/v1/notes/{id}` 读写标题和正文。服务根据登录会话识别笔记所属的 GitHub 账户。保存要求版本匹配，以防较旧的草稿覆盖新版本。每篇笔记的标题最多 120 字，Markdown 正文最多 1 MiB。
+
+## 笔记数据库
+
+- `GET /v1/notes?q=关键词` 搜索标题和正文。省略 `q` 时，列表返回由 Turso 物化视图增量更新的账户笔记总数。
+- `PUT /v1/notes/{id}/embedding` 接受 `revision`、`model` 和 `vector`。`POST /v1/notes/search/vector` 接受 `model` 和 `vector`，按余弦距离返回最多 20 条当前版本的笔记。向量由调用方生成，支持 1–4096 个数字。两条接口都需要账户会话。
+- `WORKSPACE_DB_IO=io_uring` 在 Linux 启用异步磁盘 I/O。Windows 可指定 `iocp`，其他情况默认使用 `syscall`。
+- `WORKSPACE_DB_MULTIPROCESS_WAL=1` 启用实验性多进程 WAL。使用支持共享 WAL 的本地文件系统，并让共享数据库的进程使用相同 Turso 版本和配置。Windows 需要同时启用 `iocp`。先停止所有实例再迁移数据库。
+- `WORKSPACE_DB_KEY_FILE` 可指向一个包含 64 个十六进制字符的密钥文件，为新库启用 AEGIS-256。迁移和运行必须使用同一密钥文件。将密钥与数据分开保管。现有明文库需先备份并导出，再导入新加密库。
+
+服务端使用 Turso 0.9.0 预发行版。此版本修复了 0.8.4 的全文索引构建问题。物化视图需要 WAL。MVCC 与该版本的物化视图互斥，因此笔记库使用 WAL。Turso 的 `tursopg` 前端需要自己的 PostgreSQL 模式和关系目录。现有笔记库基于 SQLite 模式，接入 PostgreSQL 协议需先制定数据迁移或单独数据库的同步方案。
+
+## 远程浏览
 
 远程浏览默认关闭。要启用它，在服务端 `config.toml` 添加以下配置并重启服务。
 

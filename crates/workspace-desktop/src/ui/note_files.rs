@@ -13,6 +13,7 @@ use super::{Diagnostic, Feedback};
 use crate::{
     account::Account,
     atomic_file, note_file,
+    note_outbox::{Draft, Outbox},
     session::{Error, network},
 };
 
@@ -37,6 +38,9 @@ pub(super) struct NoteFiles {
     cloud_error: Signal<Option<Error>>,
     cloud: Signal<Option<CloudNote>>,
     note_owner: Signal<Option<i64>>,
+    outbox: Stored<Option<(i64, Outbox)>>,
+    checked_outbox: Signal<Option<i64>>,
+    local_text: Signal<Option<NoteText>>,
     account: Account,
     window_owner: Owner,
 }
@@ -58,16 +62,34 @@ impl NoteFiles {
             cloud_error: signal(None),
             cloud: signal(None),
             note_owner: signal(None),
+            outbox: stored(None),
+            checked_outbox: signal(None),
+            local_text: signal(None),
             account,
             window_owner: Owner::current(),
         };
         effect(move || {
-            if files.busy.get() || !files.needs_sync() {
+            let user = files.account.notes_user();
+            if user.is_some()
+                && files.checked_outbox.get() != user
+                && !files.busy.get()
+                && files
+                    .note_owner
+                    .get()
+                    .is_none_or(|owner| Some(owner) == user)
+            {
+                files.checked_outbox.set(user);
+                files.run(files.recover(true));
+            }
+        });
+        effect(move || {
+            if files.busy.get() || !(files.needs_sync() || files.needs_checkpoint()) {
                 return;
             }
             let delay = match files.cloud_error.get() {
                 None => Duration::from_millis(650),
-                Some(Error::Unavailable) => Duration::from_secs(5),
+                Some(Error::Unavailable | Error::LocalNotes) => Duration::from_secs(5),
+                _ if files.needs_checkpoint() => Duration::from_millis(650),
                 _ => return,
             };
             let task = set_timeout(delay, move || files.run(files.sync()));
@@ -149,19 +171,125 @@ impl NoteFiles {
         })
     }
 
-    async fn sync(self) {
-        let Some((user, api, token)) = self.account.notes_session() else {
+    fn needs_checkpoint(self) -> bool {
+        self.note_owner.get().is_some()
+            && (self.dirty() || self.local_text.with(Option::is_some))
+            && !self.checkpointed()
+    }
+
+    fn checkpointed(self) -> bool {
+        self.local_text
+            .with(|text| text.as_ref().is_some_and(|text| !self.differs(text)))
+    }
+
+    async fn outbox(self, user: i64) -> Result<Outbox, Error> {
+        if let Some((owner, store)) = self.outbox.get()
+            && owner == user
+        {
+            return Ok(store);
+        }
+        let (_, api, _) = self
+            .account
+            .notes_session()
+            .filter(|(owner, _, _)| *owner == user)
+            .ok_or(Error::Unavailable)?;
+        let outbox = network(async move { Outbox::open(&api, user).await }).await?;
+        self.outbox.replace(Some((user, outbox.clone())));
+        Ok(outbox)
+    }
+
+    pub async fn recover(self, startup: bool) {
+        let Some(user) = self.account.notes_user() else {
             return;
         };
-        if !untracked(|| self.needs_sync()) {
+        if !startup && !self.confirm_discard().await {
+            return;
+        }
+        let previous = self.current();
+        let result = async {
+            let store = self.outbox(user).await?;
+            let except = self.cloud.with_untracked(|note| {
+                note.as_ref()
+                    .map(|note| note.id.clone())
+                    .unwrap_or_default()
+            });
+            network(async move { store.latest(except).await }).await
+        }
+        .await;
+        match result {
+            Ok(Some(draft))
+                if self.account.notes_user() == Some(user)
+                    && self.current() == previous
+                    && (!startup || !untracked(|| self.dirty())) =>
+            {
+                self.restore_draft(user, draft);
+            }
+            Ok(None) if !startup => self.report(
+                "没有其他待同步的笔记",
+                "本地草稿库没有其他待传到服务器的笔记。",
+                "如要查看服务器上的笔记，请选择「打开云端笔记」。",
+            ),
+            Err(error) if !startup => self.cloud_error.set(Some(error)),
+            _ => {}
+        }
+    }
+
+    fn restore_draft(self, user: i64, draft: Draft) {
+        self.replace(
+            draft.latest.clone(),
+            None,
+            Some(user),
+            Some(CloudNote {
+                id: draft.id,
+                revision: draft.revision,
+                saved: None,
+                pending: draft.pending,
+            }),
+        );
+        self.local_text.set(Some(draft.latest));
+    }
+
+    async fn checkpoint(
+        self,
+        outbox: &Outbox,
+        id: String,
+        revision: i64,
+        pending: Option<NoteText>,
+        latest: NoteText,
+    ) -> Result<(), Error> {
+        let store = outbox.clone();
+        let draft = Draft {
+            id,
+            revision,
+            pending,
+            latest: latest.clone(),
+        };
+        network(async move { store.save(draft).await }).await?;
+        self.local_text.set(Some(latest));
+        Ok(())
+    }
+
+    async fn sync(self) {
+        let session = self.account.notes_session();
+        let Some(user) = self
+            .note_owner
+            .get_untracked()
+            .or_else(|| session.as_ref().map(|(user, _, _)| *user))
+        else {
+            return;
+        };
+        if !untracked(|| self.needs_sync() || self.needs_checkpoint()) {
             return;
         }
         self.note_owner.set(Some(user));
         let current = self.current();
-        if !current.valid() {
-            self.cloud_error.set(Some(Error::NoteTooLarge));
-            return;
-        }
+        let outbox = match self.outbox(user).await {
+            Ok(outbox) => outbox,
+            Err(error) => {
+                self.cloud_error.set(Some(error));
+                return;
+            }
+        };
         if self.cloud.with(Option::is_none) {
             let mut bytes = [0; 32];
             if getrandom::fill(&mut bytes).is_err() {
@@ -175,9 +303,38 @@ impl NoteFiles {
                 pending: None,
             }));
         }
+        let session = session
+            .filter(|(owner, _, _)| *owner == user && self.account.notes_user() == Some(user));
+        if !current.valid()
+            || session.is_none()
+            || self.cloud_error.get_untracked() == Some(Error::NoteConflict)
+        {
+            let state = self.cloud.get_untracked().expect("active cloud note");
+            if let Err(error) = self
+                .checkpoint(
+                    &outbox,
+                    state.id,
+                    state.revision,
+                    state.pending,
+                    current.clone(),
+                )
+                .await
+            {
+                self.cloud_error.set(Some(error));
+            } else if !current.valid() {
+                self.cloud_error.set(Some(Error::NoteTooLarge));
+            }
+            return;
+        }
+        let (_, api, token) = session.expect("confirmed session");
         self.cloud_error.set(None);
         // Resolve any unacknowledged write before sending the latest text.
         for _ in 0..2 {
+            let current = self.current();
+            if !current.valid() {
+                // The next checkpoint preserves the newer text locally and reports the limit.
+                return;
+            }
             self.cloud.update(|state| {
                 state
                     .as_mut()
@@ -196,33 +353,75 @@ impl NoteFiles {
                     },
                 )
             });
+            if let Err(error) = self
+                .checkpoint(
+                    &outbox,
+                    id.clone(),
+                    note.revision,
+                    Some(note.text.clone()),
+                    current.clone(),
+                )
+                .await
+            {
+                self.cloud_error.set(Some(error));
+                return;
+            }
+            if self.account.notes_user() != Some(user) {
+                return;
+            }
             let (worker, credential) = (api.clone(), token.clone());
+            let target = id.clone();
             let result = network(async move {
                 worker
-                    .save_note(&credential, &id, &note)
+                    .save_note(&credential, &target, &note)
                     .await
                     .map(|revision| (revision, note.text))
             })
             .await;
             match result {
                 Ok((revision, text)) => {
+                    let latest = self.current();
+                    let done = text == latest;
+                    let local = if done {
+                        let store = outbox.clone();
+                        network(async move { store.remove(id).await }).await
+                    } else {
+                        self.checkpoint(&outbox, id, revision, None, latest).await
+                    };
+                    if let Err(error) = local {
+                        self.cloud_error.set(Some(error));
+                        return;
+                    }
                     self.cloud.update(|state| {
                         let state = state.as_mut().expect("active cloud note");
                         state.revision = revision;
                         state.pending = None;
                         state.saved = Some(text.clone());
                     });
-                    let done = text == current;
                     self.baseline.set(text);
                     if done {
-                        return;
+                        self.local_text.set(None);
                     }
-                    if self.account.notes_user() != Some(user) {
+                    if done || self.account.notes_user() != Some(user) {
                         return;
                     }
                 }
                 Err(error) => {
-                    self.cloud_error.set(Some(error));
+                    let state = self.cloud.get_untracked().expect("active cloud note");
+                    let disk_result = if self.current() != current {
+                        self.checkpoint(
+                            &outbox,
+                            state.id,
+                            state.revision,
+                            state.pending,
+                            self.current(),
+                        )
+                        .await
+                    } else {
+                        Ok(())
+                    };
+                    self.cloud_error
+                        .set(Some(disk_result.err().unwrap_or(error)));
                     return;
                 }
             }
@@ -242,12 +441,15 @@ impl NoteFiles {
                 match error {
                     Error::NoteConflict => "先用「另存为 Markdown」保留草稿，再打开云端版本。",
                     Error::NoteTooLarge => "缩短标题或拆分正文后重试。",
+                    Error::LocalNotes => "检查钥匙串、可用磁盘空间和是否已打开另一窗口，再保存。",
                     _ => "检查登录和网络后，选择「保存」重试。",
                 },
             )
         });
         Feedback {
-            message: if owner.is_some() && owner != user {
+            message: if self.checkpointed() && (error.is_some() || owner != user) {
+                "笔记已保存在本机 · 待同步"
+            } else if owner.is_some() && owner != user {
                 "登录此笔记所属账户后同步"
             } else if self.needs_sync() {
                 if error.is_some() {
@@ -273,7 +475,7 @@ impl NoteFiles {
 
     pub async fn confirm_discard(self) -> bool {
         self.sync().await;
-        !untracked(|| self.dirty())
+        !untracked(|| self.dirty() && !self.checkpointed())
             || alert_dialog()
                 .title("放弃未保存的修改？")
                 .description("选择继续编辑，可以返回并保存笔记。")
@@ -368,6 +570,7 @@ impl NoteFiles {
         self.title.set(text.title);
         self.draft.set(text.markdown);
         self.cloud.set(cloud);
+        self.local_text.set(None);
         self.note_owner.set(owner);
         self.cloud_error.set(None);
         self.error.set(None);
@@ -391,6 +594,36 @@ impl NoteFiles {
         else {
             return;
         };
+        let store = match self.outbox(user).await {
+            Ok(store) => store,
+            Err(error) => {
+                self.cloud_error.set(Some(error));
+                return;
+            }
+        };
+        let key = id.clone();
+        match network(async move { store.find(key).await }).await {
+            Ok(Some(draft)) => {
+                if self
+                    .cloud
+                    .with_untracked(|note| note.as_ref().is_some_and(|note| note.id == id))
+                {
+                    return;
+                }
+                if self.account.notes_user() == Some(user)
+                    && self.confirm_discard().await
+                    && self.account.notes_user() == Some(user)
+                {
+                    self.restore_draft(user, draft);
+                }
+                return;
+            }
+            Ok(None) => {}
+            Err(error) => {
+                self.cloud_error.set(Some(error));
+                return;
+            }
+        }
         let key = id.clone();
         match network(async move { api.note(&token, &key).await }).await {
             Ok(note) if self.account.notes_user() == Some(user) => {

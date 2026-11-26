@@ -34,6 +34,57 @@ pub(crate) struct Config {
     pub(crate) tunnel: Option<crate::tunnel::Settings>,
 }
 
+#[derive(Default)]
+pub(crate) struct Storage {
+    pub io: turso::IoBackend,
+    pub multiprocess_wal: bool,
+    pub encryption: Option<turso::EncryptionOpts>,
+}
+
+impl Storage {
+    pub fn load() -> StartupResult<Self> {
+        let io = match setting("WORKSPACE_DB_IO")?.as_deref() {
+            None | Some("syscall") => turso::IoBackend::Syscall,
+            Some("io_uring") if cfg!(target_os = "linux") => turso::IoBackend::IoUring,
+            Some("iocp") if cfg!(target_os = "windows") => turso::IoBackend::IOCP,
+            _ => {
+                return Err(
+                    "WORKSPACE_DB_IO must be syscall, io_uring (Linux), or iocp (Windows)".into(),
+                );
+            }
+        };
+        let encryption = env::var_os("WORKSPACE_DB_KEY_FILE")
+            .map(|file| -> StartupResult<_> {
+                let text = fs::read_to_string(file)?;
+                let key = text.trim();
+                if key.len() != 64 || !key.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                    return Err(
+                        "WORKSPACE_DB_KEY_FILE must contain a 64-digit hexadecimal key".into(),
+                    );
+                }
+                Ok(turso::EncryptionOpts {
+                    cipher: "aegis256".into(),
+                    hexkey: key.into(),
+                })
+            })
+            .transpose()?;
+        let multiprocess_wal = match setting("WORKSPACE_DB_MULTIPROCESS_WAL")?.as_deref() {
+            None | Some("0") => false,
+            Some("1") if cfg!(target_os = "windows") && !matches!(io, turso::IoBackend::IOCP) => {
+                return Err("Multiprocess WAL on Windows requires WORKSPACE_DB_IO=iocp".into());
+            }
+            Some("1") if cfg!(all(any(unix, windows), target_pointer_width = "64")) => true,
+            Some("1") => return Err("Multiprocess WAL requires 64-bit Unix or Windows".into()),
+            _ => return Err("WORKSPACE_DB_MULTIPROCESS_WAL must be 0 or 1".into()),
+        };
+        Ok(Self {
+            io,
+            multiprocess_wal,
+            encryption,
+        })
+    }
+}
+
 pub(crate) fn server_dir() -> StartupResult<PathBuf> {
     let root = env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)

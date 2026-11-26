@@ -2,7 +2,7 @@ use nsh_base::{dialog, theme};
 use nsh_core::prelude::*;
 use workspace_protocol::NotePage;
 
-use super::{Zoom, action_button, note_files::NoteFiles, status_text};
+use super::{Zoom, action_button, field, note_files::NoteFiles, status_text};
 use crate::{
     account::Account,
     session::{Error, network},
@@ -16,11 +16,17 @@ pub(super) fn picker(
     let zoom = Zoom::current();
     let owner = open.get_untracked().expect("open cloud picker");
     let page = signal(0_u32);
-    let close = element_ref();
-    effect(move || close.focus());
+    let query = signal(String::new());
+    let search = signal(String::new());
+    let apply_search = move || {
+        page.set(0);
+        search.set(query.get_untracked());
+    };
+    let search_field = element_ref();
     let result = signal(None::<Result<NotePage, Error>>);
     effect(move || {
         let page = page.get();
+        let search = search.get();
         result.set(None);
         if let Some((_, api, token)) = account
             .notes_session()
@@ -28,7 +34,7 @@ pub(super) fn picker(
         {
             let task = spawn(async move {
                 result.set(Some(
-                    network(async move { api.notes(&token, page).await }).await,
+                    network(async move { api.notes(&token, page, &search).await }).await,
                 ));
             });
             cleanup(move || task.cancel());
@@ -36,6 +42,7 @@ pub(super) fn picker(
     });
     dialog()
         .label("打开云端笔记")
+        .on_open(move || search_field.focus())
         .on_cancel(move || open.set(None))
         .child(
             view()
@@ -56,13 +63,23 @@ pub(super) fn picker(
                         .border_color(move || theme().border)
                         .shadow_md()
                         .child(text("打开云端笔记").text_size(zoom.size(16.0)).font_weight(FontWeight::SEMIBOLD))
+                        .child(view().flex_row().gap(zoom.size(6.0)).child(
+                            field().test_id("note-search").label("搜索标题和正文").placeholder("搜索标题和正文")
+                                .element_ref(&search_field).value(move || query.get())
+                                .on_change(move |value: &str| query.set(value.to_owned()))
+                                .on_submit(move |_: &str| apply_search())
+                                .max_length(workspace_protocol::NOTE_SEARCH_LIMIT)
+                                .min_h(zoom.size(32.0)).px(zoom.size(8.0)).text_size(zoom.size(14.0)).flex_1().min_w_0(),
+                        ).child(action_button("note-search-submit", || "搜索", false, || false, apply_search)))
                         .child(when(
-                            move || result.with(|result| !matches!(result, Some(Ok(page)) if !page.notes.is_empty())),
+                            move || result.with(|result| !matches!(result, Some(Ok(page)) if !page.notes.is_empty() && page.total.is_none())),
                             move || status_text("note-picker-status", move || result.with(|result| match result {
-                                None => "正在读取笔记…",
-                                Some(Ok(_)) => "暂无笔记",
-                                Some(Err(_)) => "无法读取笔记。请检查连接后重新打开。",
-                            }.to_owned())),
+                                None => "正在读取笔记…".into(),
+                                Some(Ok(page)) if page.notes.is_empty() && !search.with(|text| text.trim().is_empty()) => "没有匹配的笔记".into(),
+                                Some(Ok(page)) if page.notes.is_empty() => "暂无笔记".into(),
+                                Some(Ok(page)) => format!("共 {} 篇笔记", page.total.unwrap_or_default()),
+                                Some(Err(_)) => "无法读取笔记。请检查连接后重新打开。".into(),
+                            })),
                         ))
                         .child(
                             scroll()
@@ -99,7 +116,7 @@ pub(super) fn picker(
                                 .child(action_button("cloud-notes-next", || "下一页", false,
                                     move || !result.with(|result| matches!(result, Some(Ok(page)) if page.more)),
                                     move || page.update(|page| *page = page.saturating_add(1))))
-                                .child(action_button("cloud-notes-close", || "关闭", false, || false, move || open.set(None)).element_ref(&close)),
+                                .child(action_button("cloud-notes-close", || "关闭", false, || false, move || open.set(None))),
                         ),
                 ),
         )

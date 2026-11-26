@@ -9,6 +9,7 @@ use sha2::{Digest, Sha256};
 const START: &str = "/v1/auth/github/start";
 // Keep the credential service name so an app ID change preserves existing sign-ins.
 const VAULT: &str = "com.example.workspace.session";
+const NOTES_VAULT: &str = "com.v1cc0.workspace.notes";
 
 static RUNTIME: LazyLock<std::io::Result<tokio::runtime::Runtime>> = LazyLock::new(|| {
     tokio::runtime::Builder::new_multi_thread()
@@ -28,6 +29,7 @@ pub enum Error {
     Browser,
     NoteConflict,
     NoteTooLarge,
+    LocalNotes,
     #[cfg(target_os = "linux")]
     TunnelUnavailable,
 }
@@ -43,6 +45,7 @@ impl Error {
             Self::Browser => "无法打开系统浏览器，请重试。",
             Self::NoteConflict => "云端已有新版本，当前草稿仍保留。",
             Self::NoteTooLarge => "标题最多 120 字，正文最多 1 MiB。",
+            Self::LocalNotes => "无法访问本地加密草稿库。",
             #[cfg(target_os = "linux")]
             Self::TunnelUnavailable => "服务器尚未启用远程浏览。",
         }
@@ -121,7 +124,8 @@ impl VaultError {
 }
 
 async fn vault<T: Send + 'static>(
-    origin: Url,
+    service: &'static str,
+    username: String,
     #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] prompt: bool,
     operation: impl FnOnce(keyring::Entry) -> keyring::Result<T> + Send + 'static,
 ) -> Result<T, VaultError> {
@@ -130,9 +134,9 @@ async fn vault<T: Send + 'static>(
         .map_err(|_| VaultError::Worker)?
         .spawn_blocking(move || {
             #[cfg(target_os = "linux")]
-            vault_unlocked(origin.as_str(), prompt)?;
+            vault_unlocked(service, &username, prompt)?;
             let entry =
-                keyring::Entry::new(VAULT, origin.as_str()).map_err(|_| VaultError::Unavailable)?;
+                keyring::Entry::new(service, &username).map_err(|_| VaultError::Unavailable)?;
             operation(entry).map_err(|error| match error {
                 keyring::Error::NoStorageAccess(_) => VaultError::Access,
                 _ => VaultError::Storage,
@@ -143,7 +147,7 @@ async fn vault<T: Send + 'static>(
 }
 
 #[cfg(target_os = "linux")]
-fn vault_unlocked(origin: &str, prompt: bool) -> Result<(), VaultError> {
+fn vault_unlocked(service_name: &str, username: &str, prompt: bool) -> Result<(), VaultError> {
     use secret_service::{EncryptionType, Error, blocking::SecretService};
 
     // Only an explicit save can show the system's password prompt.
@@ -154,7 +158,7 @@ fn vault_unlocked(origin: &str, prompt: bool) -> Result<(), VaultError> {
             collection.unlock()?;
         }
         collection.ensure_unlocked()?;
-        let attributes = [("service", VAULT), ("username", origin)];
+        let attributes = [("service", service_name), ("username", username)];
         let items = service.search_items(attributes.into())?;
         if items.locked.is_empty() {
             return Ok(());
@@ -303,15 +307,15 @@ impl Api {
         &self,
         token: &str,
         page: u32,
+        search: &str,
     ) -> Result<workspace_protocol::NotePage, Error> {
+        let mut url = self.url("/v1/notes");
+        url.query_pairs_mut().append_pair("page", &page.to_string());
+        if !search.is_empty() {
+            url.query_pairs_mut().append_pair("q", search);
+        }
         let page: workspace_protocol::NotePage = decode_limited(
-            response(
-                self.client
-                    .get(self.url(&format!("/v1/notes?page={page}")))
-                    .bearer_auth(token),
-                StatusCode::OK,
-            )
-            .await?,
+            response(self.client.get(url).bearer_auth(token), StatusCode::OK).await?,
             32 * 1024,
         )
         .await?;
@@ -399,8 +403,33 @@ impl Api {
         Ok(config)
     }
 
+    pub(crate) fn notes_scope(&self, user: i64) -> String {
+        URL_SAFE_NO_PAD.encode(Sha256::digest(format!("{}#{user}", self.origin)))
+    }
+
+    pub(crate) async fn notes_key(&self, scope: String, create: bool) -> Result<[u8; 32], Error> {
+        vault(NOTES_VAULT, scope, false, move |entry| {
+            match entry.get_secret() {
+                Ok(bytes) => Ok(bytes.try_into().ok()),
+                Err(keyring::Error::NoEntry) if create => {
+                    let mut key = [0; 32];
+                    if getrandom::fill(&mut key).is_err() {
+                        return Ok(None);
+                    }
+                    entry.set_secret(&key)?;
+                    Ok(Some(key))
+                }
+                Err(error) => Err(error),
+            }
+        })
+        .await
+        .ok()
+        .flatten()
+        .ok_or(Error::LocalNotes)
+    }
+
     pub(crate) async fn restore(&self) -> Result<Option<String>, VaultError> {
-        vault(self.origin.clone(), false, |entry| {
+        vault(VAULT, self.origin.to_string(), false, |entry| {
             match entry.get_password() {
                 Ok(token) => Ok(valid_token(&token).then_some(token)),
                 Err(keyring::Error::NoEntry) => Ok(None),
@@ -411,14 +440,14 @@ impl Api {
     }
 
     pub(crate) async fn save(&self, token: String) -> Result<(), VaultError> {
-        vault(self.origin.clone(), true, move |entry| {
+        vault(VAULT, self.origin.to_string(), true, move |entry| {
             entry.set_password(&token)
         })
         .await
     }
 
     pub(crate) async fn forget(&self) -> Result<(), VaultError> {
-        vault(self.origin.clone(), false, |entry| {
+        vault(VAULT, self.origin.to_string(), false, |entry| {
             match entry.delete_credential() {
                 Err(keyring::Error::NoEntry) => Ok(()),
                 result => result,
@@ -472,7 +501,7 @@ async fn decode_limited<T: DeserializeOwned>(
     serde_json::from_slice(&body).map_err(|_| Error::InvalidResponse)
 }
 
-fn valid_token(token: &str) -> bool {
+pub(crate) fn valid_token(token: &str) -> bool {
     token.len() == 43
         && token
             .bytes()

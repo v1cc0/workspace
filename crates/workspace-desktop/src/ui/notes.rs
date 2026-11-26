@@ -90,6 +90,12 @@ pub(crate) fn notes(
             move || picker.set(account.notes_user()),
         ),
         menu_action(
+            "note-recover",
+            || "恢复待同步笔记",
+            move || files.busy.get() || account.notes_user().is_none(),
+            move || files.run(files.recover(false)),
+        ),
+        menu_action(
             "note-open",
             move || {
                 if account.notes_user().is_some() {
