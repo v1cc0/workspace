@@ -46,9 +46,6 @@ pub fn App(props: AppProps) -> impl IntoElement {
 }
 
 fn workspace(persist_scale: bool) -> impl IntoElement {
-    nsh_core::element::set_tokens(
-        nsh_base::tokens_of(Some(include_str!("../theme.json"))).expect("valid Workspace theme"),
-    );
     let zoom = ui::Zoom::install(persist_scale);
     let draft = signal(SAMPLE.to_owned());
     let browser_mode = signal(false);

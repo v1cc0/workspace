@@ -6,7 +6,7 @@ mod vim;
 use nsh_base::{button, input, menu, menu_item, menu_separator, popover, theme};
 use nsh_core::{
     LayoutTransition,
-    element::{ElementRef, SharedString, Spring},
+    element::{AdaptiveColor, ElementRef, SharedString, Spring},
     geometry::Axis,
     keymap::When,
     platform::Appearance,
@@ -117,7 +117,11 @@ pub(crate) fn navigation_tabs(
             .bottom_0()
             .h(px(2.0))
             .test_id("tab-underline")
-            .bg(move || theme().color("tab-underline").expect("Workspace tab token"))
+            .bg(|| {
+                theme()
+                    .color("tab-underline")
+                    .unwrap_or(AdaptiveColor::rgb(0xF511B6, 0xF511B6))
+            })
             .pointer_events(PointerEvents::None)
             .accessibility_elements_hidden(true)
             .follow(move || Some(refs[usize::from(selected.get())]))
@@ -170,6 +174,8 @@ fn nav_tab(
         });
     }
     styled_menu(Align::Center)
+        // Keep the menu shadow below the underline.
+        .offset(px(6.0))
         .open(move || Some(current() && open.get()))
         .on_open_change(move |event: &nsh_base::MenuEvent| {
             if let nsh_base::MenuEvent::OpenChange(next, _) = event {

@@ -28,11 +28,31 @@ fn main() -> impl std::process::Termination {
     if let Err(error) = nsh_app_workspace::browser::initialize(&options.components) {
         log::error!("Remote browser could not start: {error}");
     }
-    // The standalone app owns the user's zoom setting. NSH test roots use temporary UI state.
-    let root = platform::Root::new::<nsh_app_workspace::App>(|| nsh_app_workspace::AppProps {
+    platform::run_app(platform::AppSource::Rust(workspace_root()), options)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+fn workspace_root() -> platform::Root {
+    // The run command has no nsh.json host to install the theme before the first frame.
+    let tokens = nsh_base::tokens_of(Some(include_str!("../theme.json")))
+        .expect("valid bundled Workspace theme");
+    platform::Root::new::<nsh_app_workspace::App>(|| nsh_app_workspace::AppProps {
         persist_scale: true,
-    });
-    platform::run_app(platform::AppSource::Rust(root), options)
+    })
+    .tokens(tokens)
+}
+
+#[cfg(test)]
+#[test]
+fn standalone_root_starts_with_the_pink_tab_underline() {
+    use nsh_core::element::AdaptiveColor;
+
+    assert_eq!(
+        workspace_root()
+            .tokens_ref()
+            .and_then(|tokens| tokens.color("tab-underline")),
+        Some(AdaptiveColor::rgb(0xF511B6, 0xF511B6)),
+    );
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
