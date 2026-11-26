@@ -82,18 +82,24 @@ test("centered tabs switch pages on the first press and open the menu on the sec
   await app.waitFor(editor);
 });
 
-test("editing the title keeps the same draft across page switches and protects it on close", async () => {
+test("the title can be clicked and edited after switching back to notes", async () => {
   const app = await open(".", { platform: "linux", reducedMotion: true });
+  await app.waitUntil(() => status(app.texts(), "草稿仅保留在此窗口 · 未登录"));
   await app.type(title, "会议记录🙂");
   await app.waitUntil(() => status(app.texts(), "有未保存的修改"));
   await app.press("id:tab-browser");
   expect(app.shows(title)).toBe(false);
+  await app.type("id:browser-address", "example.test");
   await app.press("id:tab-notes");
   expect(app.value(title)).toBe("会议记录🙂");
+  await app.type(title, "x");
+  const renamed = app.value(title);
+  expect(renamed?.includes("x")).toBe(true);
+  expect(renamed?.replace("x", "")).toBe("会议记录🙂");
   expect(app.value(editor)?.startsWith("# 中文笔记")).toBe(true);
   app.onDialog(() => "继续编辑");
   await app.window("main").pressClose();
-  expect(app.value(title)).toBe("会议记录🙂");
+  expect(app.value(title)).toBe(renamed);
 });
 
 test("arrow navigation switches tabs and Enter opens the selected menu", async () => {

@@ -12,7 +12,8 @@ cargo test --locked
 GTK_IM_MODULE=fcitx cargo run --release --locked --bin workspace
 nsh check crates/workspace-desktop
 nsh test crates/workspace-desktop
-GTK_IM_MODULE=fcitx nsh test crates/workspace-desktop --target linux
+# 使用单独的本地地址，避免原生测试恢复当前登录并自动保存测试草稿
+WORKSPACE_PUBLIC_ORIGIN=http://127.0.0.1:1 GTK_IM_MODULE=fcitx nsh test crates/workspace-desktop --target linux
 # 需要 Linux 显示会话的真实浏览器路由测试
 GTK_IM_MODULE=fcitx cargo test --locked --test browser_proxy native_browser -- --ignored --nocapture
 ```

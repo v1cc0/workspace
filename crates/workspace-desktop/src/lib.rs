@@ -14,7 +14,7 @@ mod session;
 mod ui;
 
 use nsh_base::theme;
-use nsh_core::prelude::*;
+use nsh_core::{element::StyleRefinement, prelude::*};
 
 pub use config::write_example as write_config_example;
 
@@ -65,10 +65,12 @@ fn workspace(persist_scale: bool) -> impl IntoElement {
         on_key_with("alt+2", options, move |_| browser_mode.set(true));
     }
     let (editor, note_actions, title, notes_status) = ui::notes(draft, browser_mode, account_state);
+    // GTK can still hit a native input at its last size after its page leaves the layout.
+    let hide = |style: StyleRefinement| style.hidden().pointer_events(PointerEvents::None);
     let left = view()
         .flex_1()
         .min_w_0()
-        .child(title.style_when(move || browser_mode.get(), |s| s.hidden()));
+        .child(title.style_when(move || browser_mode.get(), hide));
     let navigation = ui::navigation_tabs(
         browser_mode,
         note_actions,
@@ -97,14 +99,14 @@ fn workspace(persist_scale: bool) -> impl IntoElement {
     let notes = view().flex_1().min_h_0().p(zoom.size(16.0)).child(editor);
     #[cfg(target_os = "linux")]
     let shell = shell
-        .child(notes.style_when(move || browser_mode.get(), |style| style.hidden()))
+        .child(notes.style_when(move || browser_mode.get(), hide))
         .child(
             view()
                 .flex_1()
                 .min_h_0()
                 .p(zoom.size(16.0))
                 .child(browser)
-                .style_when(move || !browser_mode.get(), |style| style.hidden()),
+                .style_when(move || !browser_mode.get(), hide),
         );
     #[cfg(not(target_os = "linux"))]
     let shell = shell.child(notes);
