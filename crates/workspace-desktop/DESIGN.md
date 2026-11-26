@@ -2,24 +2,27 @@
 
 ## Scandinavian desktop
 
-A single top bar holds navigation on the left and account actions on the right. The account menu controls light, dark and system appearance and keeps sign-out last. The bottom bar holds context on the left, scale in the center and errors on the right. The browser groups address, history and bookmarks above its page. The embedded page owns its colors.
+A single top bar centers the page tabs. The selected page’s actions are on the left and account actions are on the right. The account menu controls light, dark and system appearance and keeps sign-out last. The bottom bar holds context on the left, scale in the center and errors on the right. The browser groups address, history and bookmarks above its page. The embedded page owns its colors.
 
-Notes use a single scrollable document. The active block shows its exact source in a native input. Inactive blocks render as Markdown and activate by click or keyboard. Whole-document source supports bulk editing. UI text uses the system font and raw Markdown uses monospace. Window zoom scales the chrome, document and web page.
+Notes open in a full-document Markdown editor. The top bar keeps Render Note visible beside the Notes actions menu. The same button returns to the source. Open, Save, Save As and Vim sit in the menu. Open and Save As use system file dialogs rooted at `notes/`. The top bar shows the filename and the bottom bar reports unsaved changes. Native confirmation protects the draft before replacing it or closing the window. UI text uses the system font and raw Markdown uses monospace. Window zoom scales the chrome, document and web page.
 
-Open, Save and Save As sit in the existing notes toolbar. Open and Save As use system file dialogs rooted at `notes/`. The filename appears next to the controls, and the bottom bar reports unsaved changes or errors. Native confirmation protects the draft before replacing it or closing the window.
+The selected Browse tab shows the sites menu in the top bar. The page has one row for history and address controls. The bottom-right error button opens an anchored panel showing each current diagnostic and the next action.
 
 | State change | Motion | Reduced motion |
 | --- | --- | --- |
 | Button and tab hover or press | 120 ms color transition, ease-out | Immediate |
 | Keyboard focus, zoom and Vim mode | Immediate ring, reflow or label update. Apply saved zoom before first layout | Immediate |
-| Tab change, active Markdown block and tunnel status | Immediate content update with retained draft and focus | Immediate |
-| Account menu opens or closes | 120 ms opacity transition, ease-out. Native menu owns dismissal and focus return | Immediate |
+| Tab change, Markdown preview and tunnel status | Immediate content update. The note retains the source and the render button keeps its identity | Immediate |
+| Account, Notes and Sites menus | 120 ms opacity transition, ease-out. The menu owns dismissal and focus return | Immediate |
+| Error details opens or closes | 120 ms opacity transition, ease-out. Focus enters on Close. Escape returns focus to the trigger | Immediate |
 | Open, Save and Save As | Existing button transition and focus ring. System file and discard dialogs use platform motion and focus | App button transition is immediate. System dialogs follow the platform |
 | New file, saved or failed save | Immediate filename, status and document update. No animation during edits. No spinner, drag or new layout transition | Same |
 
 Linux captures in `.nsh/workspace-07-*.png` check light and dark appearance, compact navigation, menu focus and the three status positions. The 800×600 capture at 150% shows the error wrapping on the right without shifting the zoom value. Keyboard testing checked `Alt+↓`, menu navigation, appearance switching and focus return. Complete screen-reader navigation and transition timing remain open.
 
 The notes toolbar matches the button radii, type, spacing, alignment and colors in the 800×600 light and dark captures (`.nsh/notes-storage-*.png`). The captures show the disabled Save As button on an untitled document and the filename after saving a copy. Native Linux testing reached the editor with Tab, saved with `Ctrl+S`, recovered a draft after an external edit and cancelled a close with Escape. AT-SPI exposed the file actions and confirmation buttons. Orca 51.2 read the editor, saved status and close confirmation during the native flow. Speech Dispatcher synthesized audio into a test sink. The app reuses the existing button hover and pressed styles. Their timing still needs verification.
+
+The Linux window at 800×600 shows the centered tabs, note actions, single browser toolbar, and error popover at 100% and 160%. The right-side controls wrap at high scale when they need more width. The light and dark captures in `.nsh/compact-*.png` show consistent menu and popover radii, legible type, aligned content edges, and distinct selected and disabled states. Escape and the Close button dismiss the error details. The native test checked the trigger’s expanded state and the captures show its focus ring after dismissal. Exact hover and press timing and a screen-reader pass for the new controls remain open.
 
 The standalone Linux app restores the scale before the first layout. The native status label measures 65×16 points at 100% and 84×21 points at the restored 130%. The status bar reports a failed configuration write and the zoom shortcut still updates the window.
 
@@ -88,7 +91,7 @@ Linux NSH keeps the account controls visible above the browser or notes. The URL
 | Navigation, shortcut and open buttons | Existing hover and press color transition, `instant` (120 ms), ease-out. Zero with reduced motion |
 | URL field focus | Same `instant` border transition and keyboard focus ring as the editor. Zero with reduced motion |
 | Notes/browser selection, connection, loading and errors | Immediate label and content changes so access loss is visible at once. No animated page transition or spinner |
-| Overlay, gesture and live visualization | None |
+| Sites menu and error details | Shared popup opacity transition and keyboard dismissal. Zero with reduced motion |
 
 The browser is a Linux native component registered as `workspace.browser`. NSH owns its frame and lifecycle, while WebKit owns page layout, keyboard focus and page interaction. The embedding app configures a dedicated ephemeral network session with an explicit HTTP proxy before constructing any WebView. The URL is a reactive input, never replaced with a fixed homepage. Only HTTP/HTTPS navigation is allowed. Loading/error events cross to the engine as values; no page bridge or account credential is exposed.
 

@@ -2,20 +2,26 @@ use std::time::Duration;
 
 use nsh_core::{JsonValue, prelude::*};
 
-use crate::ui::{Feedback, Zoom, action_button, browser_address};
+use crate::ui::{
+    Diagnostic, Feedback, Zoom, action_button, browser_address, dropdown, menu_action,
+};
 
 use super::TunnelStatus;
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, PartialEq)]
 enum PageStatus {
     Idle,
     Loading,
-    Failed(&'static str),
+    Failed(Diagnostic),
 }
 
 pub(crate) fn browser_view(
     selected: Signal<bool>,
-) -> (impl IntoElement, impl Fn() -> Feedback + Copy) {
+) -> (
+    impl IntoElement,
+    impl Fn() -> AnyElement + 'static,
+    impl Fn() -> Feedback + Copy,
+) {
     let zoom = Zoom::current();
     let field = element_ref();
     effect(move || {
@@ -63,15 +69,23 @@ pub(crate) fn browser_view(
             TunnelStatus::Failed(_) => "",
         };
         let error = match (tunnel, page) {
-            (TunnelStatus::Failed(error), _) | (_, PageStatus::Failed(error)) => error,
-            _ => "",
+            (TunnelStatus::Failed(summary), _) => Some(Diagnostic::new(
+                "QUIC 连接异常",
+                summary,
+                "检查服务端是否启用 QUIC、UDP 端口和证书是否可用。会话复核时会自动重试。",
+            )),
+            (_, PageStatus::Failed(error)) => Some(error),
+            _ => None,
         };
         Feedback { message, error }
     };
     effect(move || {
         if selected.get() {
             let Feedback { message, error } = feedback();
-            announce_for_accessibility(format!("{message} {error}"));
+            announce_for_accessibility(format!(
+                "{message} {}",
+                error.map_or("", |error| error.summary)
+            ));
         }
     });
 
@@ -87,10 +101,30 @@ pub(crate) fn browser_view(
             navigation.update(|entry| *entry = (url, entry.1.wrapping_add(1)));
             page.set(PageStatus::Loading);
         } else {
-            page.set(PageStatus::Failed("请输入有效的 HTTP 或 HTTPS 地址。"));
+            page.set(PageStatus::Failed(Diagnostic::new(
+                "网址格式无效",
+                "地址栏未收到有效的 HTTP 或 HTTPS 地址。",
+                "输入完整网址或域名后再打开。",
+            )));
         }
     };
 
+    let sites = move || {
+        dropdown("sites-menu", || "常用网站".into(), Align::Start)
+            .children(
+                [
+                    ("Google", "https://www.google.com/"),
+                    ("Twitter", "https://twitter.com/"),
+                    ("Reddit", "https://www.reddit.com/"),
+                    ("YouTube", "https://www.youtube.com/"),
+                    ("Facebook", "https://www.facebook.com/"),
+                ]
+                .map(move |(site, url)| {
+                    menu_action(site, move || site, move || !ready(), move || navigate(url))
+                }),
+            )
+            .into_element()
+    };
     let content = view()
         .flex_1()
         .min_h_0()
@@ -134,27 +168,6 @@ pub(crate) fn browser_view(
                     move || !ready(),
                     move || navigate(&address.get_untracked()),
                 )),
-        )
-        .child(
-            view().flex_row().flex_wrap().gap(zoom.size(6.0)).children(
-                [
-                    ("Google", "https://www.google.com/"),
-                    ("Twitter", "https://twitter.com/"),
-                    ("Reddit", "https://www.reddit.com/"),
-                    ("YouTube", "https://www.youtube.com/"),
-                    ("Facebook", "https://www.facebook.com/"),
-                ]
-                .into_iter()
-                .map(move |(site, url)| {
-                    action_button(
-                        site,
-                        move || site,
-                        false,
-                        move || !ready(),
-                        move || navigate(url),
-                    )
-                }),
-            ),
         )
         .child(each(
             move || {
@@ -200,13 +213,47 @@ pub(crate) fn browser_view(
                                 }
                             }
                             "loading" => page.set(PageStatus::Loading),
-                            "error" => {
-                                page.set(PageStatus::Failed("网页加载失败。请检查网址或重试。"))
+                            "interrupted" if page.get_untracked() == PageStatus::Loading => {
+                                page.set(PageStatus::Idle);
                             }
+                            "httpError" => {
+                                if let Some(status) = event.data.as_u64() {
+                                    page.set(PageStatus::Failed(http_diagnostic(status)));
+                                }
+                            }
+                            "error" => page.set(PageStatus::Failed(Diagnostic::new(
+                                "网页加载失败",
+                                event
+                                    .data
+                                    .as_str()
+                                    .unwrap_or("WebKit 未提供错误码")
+                                    .to_owned(),
+                                "检查网址和 QUIC 连接后刷新。若错误持续，请查看服务端代理日志。",
+                            ))),
                             _ => {}
                         }
                     })
             },
         ));
-    (content, feedback)
+    (content, sites, feedback)
+}
+
+fn http_diagnostic(status: u64) -> Diagnostic {
+    let (summary, suggestion) = match status {
+        429 => (
+            "网站限制了访问频率",
+            "如果页面要求验证，请按页面提示手动完成。否则等一会儿再刷新。",
+        ),
+        403 => (
+            "网站拒绝访问",
+            "如果页面要求验证，请按页面提示手动完成。否则请检查是否已登录该网站或具备访问权限。",
+        ),
+        404 => ("网站找不到此页面", "检查网址，或从网站首页重新打开。"),
+        500..=599 => (
+            "服务器暂时无法加载网页",
+            "稍后刷新。若其他网站也失败，请检查 QUIC 服务和代理日志。",
+        ),
+        _ => ("网站返回错误", "按页面提示操作，或检查网址后重试。"),
+    };
+    Diagnostic::new(summary, format!("页面响应 HTTP {status}"), suggestion)
 }

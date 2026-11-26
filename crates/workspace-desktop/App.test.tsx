@@ -1,34 +1,28 @@
 import { expect, open, test } from "nsh/test";
 
 const editor = "id:markdown-editor";
+const status = (texts: string[], value: string) => texts.some((text) => text.includes(value));
 const content = "# 新笔记\n\n中文实时预览\n\n| 列名 |\n| --- |\n| 内容 |\n\n~~已删除~~\n\n```rust\nlet value = 1;\n```\n";
 
-test("the active Markdown block shows source and other blocks render in the same document", async () => {
-  const app = await open(".", { width: 1100, height: 760, platform: "linux" });
-  expect(app.value(editor)).toBe("# 中文笔记");
-  await app.waitFor("id:markdown-document >> text:功能");
-  await app.press("id:source-mode");
+test("notes render on demand and return to the unchanged Markdown source", async () => {
+  const app = await open(".", { width: 1100, height: 760, platform: "linux", reducedMotion: true });
+  expect(app.value(editor)?.startsWith("# 中文笔记\n\n")).toBe(true);
+  expect(app.shows("id:markdown-document")).toBe(false);
   await app.clear(editor);
   await app.type(editor, content);
-  await app.press("id:source-mode");
-  expect(app.value(editor)).toBe("```rust\nlet value = 1;\n```");
+  expect(app.shows("id:markdown-document")).toBe(false);
+  await app.press("id:note-render");
   await app.waitFor("id:markdown-document >> text:列名");
-  await app.press("label:编辑段落 · 中文实时预览");
-  expect(app.value(editor)).toBe("中文实时预览");
-  await app.waitFor("id:markdown-document >> text:新笔记");
-  await app.clear(editor);
-  await app.type(editor, "中文编辑🙂");
-  await app.keyboard.press("alt+down");
-  expect(app.value(editor)).toBe("| 列名 |\n| --- |\n| 内容 |");
-  await app.waitFor("id:markdown-document >> text:中文编辑🙂");
-  await app.keyboard.press("ctrl+shift+m");
-  expect(app.value(editor)).toBe(content.replace("中文实时预览", "中文编辑🙂"));
+  await app.waitFor("id:markdown-document >> text:中文实时预览");
+  expect(app.shows(editor)).toBe(false);
+  await app.press("id:note-render");
+  expect(app.shows("id:markdown-document")).toBe(false);
+  expect(app.value(editor)).toBe(content);
 });
 
 test("long drafts remain editable with reduced motion in a small dark window", async () => {
   const app = await open(".", { width: 800, height: 600, platform: "linux", colorScheme: "dark", reducedMotion: true });
   const draft = "中文长段落与换行\n\n".repeat(80);
-  await app.press("id:source-mode");
   await app.clear(editor);
   await app.type(editor, draft);
   expect(app.value(editor)).toBe(draft);
@@ -53,16 +47,27 @@ test("the account menu switches themes and dismisses on Escape", async () => {
 
 test("switching to remote browsing keeps the notes draft", async () => {
   const app = await open(".", { width: 1100, height: 760, platform: "linux" });
-  await app.waitFor("text:草稿仅保留在此窗口");
+  await app.waitUntil(() => status(app.texts(), "草稿仅保留在此窗口"));
+  const notes = app.layout("id:tab-notes")!;
+  const browse = app.layout("id:tab-browser")!;
+  const width = app.layout("id:workspace-status")!.width;
+  expect(Math.abs((notes.x + browse.x + browse.width - width) / 2)).toBeLessThan(2);
+  await app.press("id:notes-menu");
   expect(app.enabled("id:note-save-as")).toBe(false);
+  await app.keyboard.press("escape");
   await app.clear(editor);
   await app.type(editor, "尚未保存的笔记");
-  await app.waitFor("text:有未保存的修改");
+  await app.waitUntil(() => status(app.texts(), "有未保存的修改"));
   await app.keyboard.press("alt+2");
   await app.waitFor("id:workspace-context");
-  expect(app.texts()).not.toContain("有未保存的修改");
+  expect(status(app.texts(), "有未保存的修改")).toBe(false);
+  expect(app.shows("id:notes-menu")).toBe(false);
+  await app.press("id:sites-menu");
+  await app.waitFor("id:Google");
+  expect(app.shows("id:Facebook")).toBe(true);
+  await app.keyboard.press("escape");
   await app.keyboard.press("alt+1");
-  await app.waitFor("text:有未保存的修改");
+  await app.waitUntil(() => status(app.texts(), "有未保存的修改"));
   expect(app.value(editor)).toBe("尚未保存的笔记");
 });
 
@@ -73,6 +78,7 @@ test("cancelling a notes window close keeps the draft editable", async () => {
   app.onDialog(() => "继续编辑");
   await app.window("main").pressClose();
   expect(app.value(editor)).toBe("尚未保存的笔记");
+  await app.press("id:notes-menu");
   expect(app.enabled("id:note-save")).toBe(true);
 });
 
@@ -84,6 +90,16 @@ test("Ctrl zoom is bounded and resets while the editor has focus", async () => {
   await app.waitFor("text:缩放 110%");
   for (let i = 0; i < 6; i++) await app.keyboard.press("ctrl+=");
   await app.waitFor("text:缩放 160%");
+  const render = app.layout("id:note-render")!;
+  const filename = app.layout("id:note-filename")!;
+  const notes = app.layout("id:tab-notes")!;
+  const browse = app.layout("id:tab-browser")!;
+  const account = app.layout("id:account-menu")!;
+  const windowWidth = app.layout("id:workspace-status")!.width;
+  expect(Math.abs((notes.x + browse.x + browse.width - windowWidth) / 2)).toBeLessThan(2);
+  expect(render.x + render.width).toBeLessThan(notes.x);
+  expect(filename.x + filename.width).toBeLessThan(notes.x);
+  expect(account.x + account.width).toBeLessThan(windowWidth);
   await app.keyboard.press("ctrl+-");
   await app.waitFor("text:缩放 150%");
   await app.keyboard.press("ctrl+0");
@@ -97,21 +113,24 @@ test("Vim Normal moves the cursor and Insert edits the same buffer", async () =>
   const app = await open(".", { width: 1100, height: 760, platform: "linux" });
   await app.clear(editor);
   await app.type(editor, "中🙂文");
+  await app.press("id:notes-menu");
   await app.press("id:vim-mode");
-  await app.waitFor("text:Vim · 普通");
+  await app.waitUntil(() => !app.shows("id:vim-mode"));
+  await app.waitUntil(() => status(app.texts(), "Vim · 普通"));
   expect(app.enabled(editor)).toBe(false);
   await app.keyboard.press("0");
   await app.keyboard.press("l");
   await app.keyboard.press("a");
-  await app.waitFor("text:Vim · 插入");
+  await app.waitUntil(() => status(app.texts(), "Vim · 插入"));
   await app.keyboard.press("x");
   const edited = app.value(editor);
   expect(edited?.replace("x", "")).toBe("中🙂文");
   expect(edited?.includes("x")).toBe(true);
   await app.keyboard.press("escape");
-  await app.waitFor("text:Vim · 普通");
+  await app.waitUntil(() => status(app.texts(), "Vim · 普通"));
   expect(app.enabled(editor)).toBe(false);
   expect(app.value(editor)).toBe(edited);
+  await app.press("id:notes-menu");
   await app.press("id:vim-mode");
   expect(app.enabled(editor)).toBe(true);
 });

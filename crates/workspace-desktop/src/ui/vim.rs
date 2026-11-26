@@ -13,25 +13,15 @@ pub(crate) enum Mode {
     Insert,
 }
 
-impl Mode {
-    pub(crate) fn label(self) -> &'static str {
-        match self {
-            Self::Off => "启用 Vim",
-            Self::Normal => "Vim · 普通",
-            Self::Insert => "Vim · 插入",
-        }
-    }
-}
-
 pub(crate) fn bind(
     mode: Signal<Mode>,
-    focused: Signal<bool>,
+    focused: impl Fn() -> bool + 'static,
     selection: Stored<Selection>,
     draft: Signal<String>,
     editor: ElementRef,
 ) {
     effect(move || {
-        if !focused.get() {
+        if !focused() {
             return;
         }
         let options = KeyOptions {

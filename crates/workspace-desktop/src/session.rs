@@ -81,27 +81,60 @@ pub async fn network<T: Send + 'static>(
     result
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum VaultError {
+    #[cfg(target_os = "linux")]
+    Locked,
+    Unavailable,
+    Access,
+    Storage,
+    Worker,
+}
+
+impl VaultError {
+    pub(crate) fn detail(self) -> &'static str {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::Locked => "Secret Service 报告系统钥匙串已锁定。",
+            Self::Unavailable => "无法打开系统凭据库。",
+            Self::Access => "系统拒绝访问凭据库。",
+            Self::Storage => "凭据库未能完成读取、写入或删除操作。",
+            Self::Worker => "凭据操作的后台任务未能完成。",
+        }
+    }
+
+    pub(crate) fn suggestion(self) -> &'static str {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::Locked => "在系统密码管理器中解锁钥匙串，再重试。",
+            _ => "确认系统密码管理器可用并允许 Workspace 访问，再重试。",
+        }
+    }
+}
+
 async fn vault<T: Send + 'static>(
     origin: Url,
     operation: impl FnOnce(keyring::Entry) -> keyring::Result<T> + Send + 'static,
-) -> Option<T> {
+) -> Result<T, VaultError> {
     RUNTIME
         .as_ref()
-        .ok()?
+        .map_err(|_| VaultError::Worker)?
         .spawn_blocking(move || {
             #[cfg(target_os = "linux")]
-            if !vault_unlocked(origin.as_str()) {
-                return None;
-            }
-            let entry = keyring::Entry::new(VAULT, origin.as_str()).ok()?;
-            operation(entry).ok()
+            vault_unlocked(origin.as_str())?;
+            let entry =
+                keyring::Entry::new(VAULT, origin.as_str()).map_err(|_| VaultError::Unavailable)?;
+            operation(entry).map_err(|error| match error {
+                keyring::Error::NoStorageAccess(_) => VaultError::Access,
+                _ => VaultError::Storage,
+            })
         })
         .await
-        .ok()?
+        .map_err(|_| VaultError::Worker)?
 }
 
 #[cfg(target_os = "linux")]
-fn vault_unlocked(origin: &str) -> bool {
+fn vault_unlocked(origin: &str) -> Result<(), VaultError> {
     use secret_service::{EncryptionType, blocking::SecretService};
 
     // Check metadata before keyring can prompt to unlock the collection.
@@ -113,7 +146,11 @@ fn vault_unlocked(origin: &str) -> bool {
         let items = service.search_items([("service", VAULT), ("username", origin)].into())?;
         Ok::<_, secret_service::Error>(items.locked.is_empty())
     };
-    check().unwrap_or(false)
+    match check() {
+        Ok(true) => Ok(()),
+        Ok(false) | Err(secret_service::Error::Locked) => Err(VaultError::Locked),
+        Err(_) => Err(VaultError::Unavailable),
+    }
 }
 
 #[derive(Clone)]
@@ -275,19 +312,20 @@ impl Api {
         Ok(config)
     }
 
-    pub async fn restore(&self) -> Option<String> {
-        vault(self.origin.clone(), |entry| entry.get_password())
-            .await
-            .filter(|token| valid_token(token))
+    pub(crate) async fn restore(&self) -> Result<Option<String>, VaultError> {
+        vault(self.origin.clone(), |entry| match entry.get_password() {
+            Ok(token) => Ok(valid_token(&token).then_some(token)),
+            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(error) => Err(error),
+        })
+        .await
     }
 
-    pub async fn save(&self, token: String) -> bool {
-        vault(self.origin.clone(), move |entry| entry.set_password(&token))
-            .await
-            .is_some()
+    pub(crate) async fn save(&self, token: String) -> Result<(), VaultError> {
+        vault(self.origin.clone(), move |entry| entry.set_password(&token)).await
     }
 
-    pub async fn forget(&self) -> bool {
+    pub(crate) async fn forget(&self) -> Result<(), VaultError> {
         vault(self.origin.clone(), |entry| {
             match entry.delete_credential() {
                 Err(keyring::Error::NoEntry) => Ok(()),
@@ -295,7 +333,6 @@ impl Api {
             }
         })
         .await
-        .is_some()
     }
 }
 

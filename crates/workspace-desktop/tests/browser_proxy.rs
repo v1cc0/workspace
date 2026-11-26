@@ -153,6 +153,12 @@ async fn origin(
                 r#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"><rect width="1" height="1"/></svg>"#,
             ),
             "/resource" => ("200 OK", "Content-Type: text/plain\r\n", "ok"),
+            "/rate-limited" => (
+                "429 Too Many Requests",
+                "Content-Type: text/html
+",
+                "<title>Verify manually</title>",
+            ),
             "/loopback" => (
                 "200 OK",
                 "Content-Type: text/html\r\n",
@@ -432,6 +438,18 @@ fn native_browser_uses_quic_for_http_https_and_fails_closed() -> anyhow::Result<
         network.errors.lock().unwrap()
     );
 
+    load(&app, format!("http://{}/rate-limited", network.http));
+    wait_for("HTTP 429 and the original page", || {
+        let events = EVENTS.lock().unwrap();
+        events
+            .iter()
+            .any(|(name, value)| name == "httpError" && value.as_u64() == Some(429))
+            && events.iter().any(|(name, value)| {
+                name == "titleChanged" && value.as_str() == Some("Verify manually")
+            })
+            && events.iter().all(|(name, _)| name != "error")
+    });
+
     let accepts = network.accepts.load(Ordering::SeqCst);
     network.server.close(0_u32.into(), b"P0 disconnect");
     runtime.block_on(async {
@@ -449,7 +467,7 @@ fn native_browser_uses_quic_for_http_https_and_fails_closed() -> anyhow::Result<
                 .lock()
                 .unwrap()
                 .iter()
-                .any(|(name, _)| name == "loaded" || name == "error")
+                .any(|(name, _)| matches!(name.as_str(), "loaded" | "error" | "interrupted"))
         });
         assert!(
             network.requests.lock().unwrap().is_empty(),

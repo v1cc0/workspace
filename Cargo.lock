@@ -3225,7 +3225,6 @@ dependencies = [
  "httparse",
  "keyring",
  "log",
- "markdown",
  "nsh-base",
  "nsh-core",
  "nsh-platform-linux",

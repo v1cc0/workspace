@@ -6,7 +6,7 @@ use nsh_core::{
     prelude::*,
 };
 
-use super::Feedback;
+use super::{Diagnostic, Feedback};
 use crate::{atomic_file, note_file};
 
 #[derive(Clone, Copy)]
@@ -16,7 +16,7 @@ pub(super) struct NoteFiles {
     pub busy: Signal<bool>,
     path: Signal<Option<PathBuf>>,
     saved: Signal<String>,
-    error: Signal<&'static str>,
+    error: Signal<Option<Diagnostic>>,
 }
 
 impl NoteFiles {
@@ -27,7 +27,7 @@ impl NoteFiles {
             busy: signal(false),
             path: signal(None),
             saved: signal(draft.get_untracked()),
-            error: signal(""),
+            error: signal(None),
         }
     }
 
@@ -88,12 +88,20 @@ impl NoteFiles {
     }
 
     pub async fn open(self) {
-        self.error.set("");
+        self.error.set(None);
         let Ok(directory) = note_file::directory() else {
-            return self.report("无法找到笔记目录。");
+            return self.report(
+                "无法找到笔记目录",
+                "无法解析当前工作目录。",
+                "从可访问的工作目录重新启动 Workspace。",
+            );
         };
         if !directory.is_dir() {
-            return self.report("无法打开 notes/。首次保存会创建该目录。");
+            return self.report(
+                "无法打开 notes/",
+                "当前工作目录中没有可用的 notes/ 目录。",
+                "首次保存会创建该目录。若目录已存在，请检查访问权限。",
+            );
         }
         let dialog = OpenDialog::files()
             .title("打开笔记")
@@ -102,14 +110,31 @@ impl NoteFiles {
         let path = match pick_paths(dialog).await {
             Ok(Some(paths)) => paths.into_iter().next(),
             Ok(None) => None,
-            Err(_) => return self.report("无法打开文件选择器。"),
+            Err(_) => {
+                return self.report(
+                    "无法打开文件选择器",
+                    "系统文件选择器没有返回结果。",
+                    "确认桌面文件选择服务可用后重试。",
+                );
+            }
         };
         let Some(path) = path else { return };
         if note_file::validate_path(&path, &directory).is_err() {
-            return self.report("请选择 notes/ 目录中的 .md 文件。");
+            return self.report(
+                "打开路径无效",
+                "所选路径不在 notes/ 下，或文件名不是 .md。",
+                "在 notes/ 目录中选择 .md 文件。",
+            );
         }
-        let Ok(text) = atomic_file::read(&path) else {
-            return self.report("无法读取笔记。请确认文件可访问且使用 UTF-8 编码。");
+        let text = match atomic_file::read(&path) {
+            Ok(text) => text,
+            Err(error) => {
+                return self.report(
+                    "无法读取笔记",
+                    format!("读取文件失败（{:?}）", error.kind()),
+                    "确认文件可访问且使用 UTF-8 编码。",
+                );
+            }
         };
         if self.confirm_discard().await {
             self.saved.set(text.clone());
@@ -120,7 +145,7 @@ impl NoteFiles {
     }
 
     pub async fn save(self, copy: bool) {
-        self.error.set("");
+        self.error.set(None);
         let current = self.path.get_untracked();
         let replacing = current.is_some() && !copy;
         let path = if replacing {
@@ -130,7 +155,11 @@ impl NoteFiles {
                 std::fs::create_dir_all(&dir)?;
                 Ok(dir)
             }) else {
-                return self.report("无法创建 notes/ 目录。草稿仍保留。");
+                return self.report(
+                    "无法创建 notes/ 目录",
+                    "创建笔记目录失败。草稿仍保留。",
+                    "检查当前工作目录是否可写，再保存。",
+                );
             };
             let dialog = SaveDialog::new()
                 .title("保存笔记")
@@ -140,10 +169,20 @@ impl NoteFiles {
             let path = match pick_save_path(dialog).await {
                 Ok(Some(path)) => path,
                 Ok(None) => return,
-                Err(_) => return self.report("无法打开保存对话框。草稿仍保留。"),
+                Err(_) => {
+                    return self.report(
+                        "无法打开保存对话框",
+                        "系统保存对话框没有返回结果。草稿仍保留。",
+                        "确认桌面文件选择服务可用后重试。",
+                    );
+                }
             };
             if note_file::validate_path(&path, &directory).is_err() {
-                return self.report("请在 notes/ 中填写以 .md 结尾的文件名。");
+                return self.report(
+                    "保存路径无效",
+                    "目标路径不在 notes/ 下，或文件名不是 .md。",
+                    "在 notes/ 中填写以 .md 结尾的文件名。",
+                );
             }
             path
         };
@@ -158,19 +197,37 @@ impl NoteFiles {
                 announce_for_accessibility("笔记已保存");
             }
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                self.report(if replacing {
-                    "磁盘上的笔记已修改。请另存为副本。"
+                if replacing {
+                    self.report(
+                        "磁盘上的笔记已修改",
+                        "为保留磁盘版本，已取消覆盖。",
+                        "选择「另存为」保存副本。",
+                    )
                 } else {
-                    "文件名已存在。请使用其他名称。"
-                })
+                    self.report(
+                        "文件名已存在",
+                        "目标文件已经存在。草稿仍保留。",
+                        "使用另一个文件名保存。",
+                    )
+                }
             }
-            Err(_) => self.report("无法保存笔记。草稿仍保留。"),
+            Err(error) => self.report(
+                "无法保存笔记",
+                format!("写入文件失败（{:?}）。草稿仍保留。", error.kind()),
+                "检查 notes/ 目录的权限和磁盘空间，再保存。",
+            ),
         }
     }
 
-    fn report(self, error: &'static str) {
-        self.error.set(error);
-        announce_for_accessibility(error);
+    fn report(
+        self,
+        summary: &'static str,
+        detail: impl Into<std::borrow::Cow<'static, str>>,
+        suggestion: &'static str,
+    ) {
+        self.error
+            .set(Some(Diagnostic::new(summary, detail, suggestion)));
+        announce_for_accessibility(summary);
     }
 }
 

@@ -6,7 +6,7 @@ use nsh_core::prelude::*;
 use crate::browser::{self, TunnelStatus};
 use crate::{
     config,
-    session::{Api, Error, network},
+    session::{Api, Error, VaultError, network},
     ui,
 };
 
@@ -42,7 +42,7 @@ impl Status {
         )
     }
 
-    fn feedback(&self) -> ui::Feedback {
+    fn feedback(&self, vault_error: Option<VaultError>) -> ui::Feedback {
         let (message, error) = match self {
             Self::Busy(message) | Self::SignedOut(message) => (*message, ""),
             Self::Waiting => ("请在系统浏览器完成 GitHub 授权。", ""),
@@ -51,6 +51,35 @@ impl Status {
             Self::Failed(error) => ("", *error),
             Self::Unverified => ("", "暂时无法验证会话。服务恢复后会自动重试。"),
             Self::RetryLogout => ("", "服务器未撤销会话，系统凭据也未删除。请重试。"),
+        };
+        let error = if let Some(cause) = vault_error {
+            let summary = if error.is_empty() {
+                "系统凭据未能读取"
+            } else {
+                error
+            };
+            let suggestion = if matches!(self, Self::SignedIn(_, false)) {
+                match cause {
+                    #[cfg(target_os = "linux")]
+                    VaultError::Locked => {
+                        "在系统密码管理器中解锁钥匙串，再在账户菜单选择「重试保存登录」。"
+                    }
+                    _ => "确认系统密码管理器可用，再在账户菜单选择「重试保存登录」。",
+                }
+            } else if matches!(self, Self::SignedOut(_)) {
+                "确认系统密码管理器可用并解锁钥匙串，再重新打开 Workspace。"
+            } else {
+                cause.suggestion()
+            };
+            Some(ui::Diagnostic::new(summary, cause.detail(), suggestion))
+        } else if error.is_empty() {
+            None
+        } else {
+            Some(ui::Diagnostic::new(
+                "账户操作未完成",
+                error,
+                "检查登录服务是否可用，再重试相应操作。",
+            ))
         };
         ui::Feedback { message, error }
     }
@@ -75,6 +104,8 @@ struct Credential {
 struct Account {
     api: Stored<Result<Api, Error>>,
     status: Signal<Status>,
+    vault_error: Signal<Option<VaultError>>,
+    saving: Signal<bool>,
     credential: Stored<Option<Credential>>,
     login_task: Stored<Option<Spawned<()>>>,
     #[cfg(target_os = "linux")]
@@ -90,6 +121,8 @@ pub(crate) fn account_control() -> (impl IntoElement, impl Fn() -> ui::Feedback 
     let account = Account {
         api: stored(api),
         status,
+        vault_error: signal(None),
+        saving: signal(false),
         credential: stored(None),
         login_task: stored(None),
         #[cfg(target_os = "linux")]
@@ -98,12 +131,16 @@ pub(crate) fn account_control() -> (impl IntoElement, impl Fn() -> ui::Feedback 
     if let Ok(api) = account.api.get() {
         let restore_api = api.clone();
         spawn(async move {
-            if let Some(token) = restore_api.restore().await {
-                let credential = Credential { token, saved: true };
-                account.credential.replace(Some(credential.clone()));
-                account.verify(restore_api, credential).await;
-            } else {
-                status.set(Status::SignedOut("未登录"));
+            match restore_api.restore().await {
+                Ok(Some(token)) => {
+                    let credential = Credential { token, saved: true };
+                    account.credential.replace(Some(credential.clone()));
+                    account.verify(restore_api, credential).await;
+                }
+                result => {
+                    account.vault_error.set(result.err());
+                    status.set(Status::SignedOut("未登录"));
+                }
             }
         });
         let verifying = stored(false);
@@ -132,7 +169,10 @@ pub(crate) fn account_control() -> (impl IntoElement, impl Fn() -> ui::Feedback 
     effect(move || announce_for_accessibility(status.get().text()));
 
     let control = view()
+        .w_full()
         .flex_row()
+        .flex_wrap()
+        .justify_end()
         .items_center()
         .gap(ui::Zoom::current().size(8.0))
         .child(
@@ -156,12 +196,20 @@ pub(crate) fn account_control() -> (impl IntoElement, impl Fn() -> ui::Feedback 
             move || status.with(Status::has_session),
             move || status.get().action(),
             move || account.press(),
+            move || matches!(status.get(), Status::SignedIn(_, false)),
+            move || account.saving.get(),
+            move || account.retry_save(),
         ));
-    (control, move || status.with(Status::feedback))
+    (control, move || {
+        status.with(|status| status.feedback(account.vault_error.get()))
+    })
 }
 
 impl Account {
     fn press(self) {
+        if self.saving.get_untracked() {
+            return;
+        }
         let Ok(api) = self.api.get() else { return };
         match self.status.get_untracked() {
             Status::Waiting => {
@@ -171,6 +219,7 @@ impl Account {
                 self.status.set(Status::SignedOut("已取消登录。"));
             }
             Status::SignedOut(_) | Status::Failed(_) => {
+                self.vault_error.set(None);
                 self.status.set(Status::Waiting);
                 let task = spawn(async move {
                     if let Err(error) = self.login(api).await {
@@ -215,7 +264,9 @@ impl Account {
         let worker = api.clone();
         let candidate = token.clone();
         let login = network(async move { worker.user(&candidate).await }).await?;
-        let saved = api.save(token.clone()).await;
+        let save_result = api.save(token.clone()).await;
+        let saved = save_result.is_ok();
+        self.vault_error.set(save_result.err());
         #[cfg(target_os = "linux")]
         self.open_tunnel(api, token.clone());
         self.credential.replace(Some(Credential { token, saved }));
@@ -223,15 +274,41 @@ impl Account {
         Ok(())
     }
 
+    fn retry_save(self) {
+        if self.saving.get_untracked() {
+            return;
+        }
+        let (Ok(api), Some(mut credential), Status::SignedIn(login, false)) = (
+            self.api.get(),
+            self.credential.get(),
+            self.status.get_untracked(),
+        ) else {
+            return;
+        };
+        self.saving.set(true);
+        spawn(async move {
+            let result = api.save(credential.token.clone()).await;
+            credential.saved = result.is_ok();
+            let saved = credential.saved;
+            self.credential.replace(Some(credential));
+            self.vault_error.set(result.err());
+            self.status.set(Status::SignedIn(login, saved));
+            self.saving.set(false);
+        });
+    }
+
     async fn verify(self, api: Api, credential: Credential) {
         let worker = api.clone();
         let token = credential.token.clone();
         let result = network(async move { worker.user(&token).await }).await;
-        if !self.credential.with(|current| {
-            current
-                .as_ref()
-                .is_some_and(|current| current.token == credential.token)
-        }) || matches!(self.status.get_untracked(), Status::RetryLogout)
+        let Some(credential) = self
+            .credential
+            .get()
+            .filter(|current| current.token == credential.token)
+        else {
+            return;
+        };
+        if self.saving.get_untracked() || matches!(self.status.get_untracked(), Status::RetryLogout)
         {
             return;
         }
@@ -246,8 +323,13 @@ impl Account {
                 #[cfg(target_os = "linux")]
                 self.close_tunnel();
                 self.status.set(Status::Busy("正在清理过期会话…"));
-                let cleared = !credential.saved || api.forget().await;
-                self.status.set(Status::Failed(if cleared {
+                let result = if credential.saved {
+                    api.forget().await
+                } else {
+                    Ok(())
+                };
+                self.vault_error.set(result.err());
+                self.status.set(Status::Failed(if result.is_ok() {
                     Error::Expired.message()
                 } else {
                     "登录已过期。系统凭据未能删除。"
@@ -302,7 +384,13 @@ impl Account {
         let revoked = network(async move { worker.revoke(&token).await })
             .await
             .is_ok();
-        let cleared = !credential.saved || api.forget().await;
+        let result = if credential.saved {
+            api.forget().await
+        } else {
+            Ok(())
+        };
+        let cleared = result.is_ok();
+        self.vault_error.set(result.err());
         if !revoked && !cleared {
             self.credential.replace(Some(credential));
             self.status.set(Status::RetryLogout);

@@ -145,19 +145,39 @@ impl Browser {
             let context = context.clone();
             let failed = failed.clone();
             move |web, event| {
-                if event == LoadEvent::Started { failed.set(false); context.emit("loading", JsonValue::Null); }
-                else if event == LoadEvent::Finished && !failed.get() {
+                if event == LoadEvent::Started {
+                    failed.set(false);
+                    context.emit("loading", JsonValue::Null);
+                } else if event == LoadEvent::Finished && !failed.get() {
                     context.emit("historyChanged", serde_json::json!({"back": web.can_go_back(), "forward": web.can_go_forward()}));
                     context.emit("loaded", JsonValue::from(web.uri().map(|uri| uri.to_string())));
+                    if let Some(response) = web.main_resource().and_then(|resource| resource.response()) {
+                        let status = response.status_code();
+                        if (400..=599).contains(&status) {
+                            context.emit("httpError", JsonValue::from(status));
+                        }
+                    }
                 }
             }
         });
         web.connect_load_failed({
             let context = context.clone();
             let failed = failed.clone();
-            move |_, _, _, error| {
+            move |_, event, _, error| {
                 failed.set(true);
-                context.emit("error", JsonValue::from(error.message()));
+                if navigation_interrupted(error) {
+                    context.emit("interrupted", JsonValue::Null);
+                    return true;
+                }
+                // WebKit error messages can contain the complete URL, including tokens.
+                context.emit(
+                    "error",
+                    JsonValue::from(format!(
+                        "WebKit {event:?}：{} ({})",
+                        error.domain().as_str(),
+                        error.code()
+                    )),
+                );
                 false
             }
         });
@@ -178,6 +198,28 @@ impl Browser {
             generation,
         }
     }
+}
+
+fn navigation_interrupted(error: &gtk::glib::Error) -> bool {
+    error.matches(webkit6::NetworkError::Cancelled)
+        || error.matches(webkit6::PolicyError::FrameLoadInterruptedByPolicyChange)
+}
+
+#[cfg(test)]
+#[test]
+fn canceled_navigation_does_not_report_a_load_failure() {
+    assert!(navigation_interrupted(&gtk::glib::Error::new(
+        webkit6::NetworkError::Cancelled,
+        "canceled"
+    )));
+    assert!(navigation_interrupted(&gtk::glib::Error::new(
+        webkit6::PolicyError::FrameLoadInterruptedByPolicyChange,
+        "redirected"
+    )));
+    assert!(!navigation_interrupted(&gtk::glib::Error::new(
+        webkit6::NetworkError::Failed,
+        "failed"
+    )));
 }
 
 fn valid_url(value: &str) -> bool {

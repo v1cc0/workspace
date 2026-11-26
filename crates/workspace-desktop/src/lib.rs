@@ -22,7 +22,7 @@ fn workspace_module(registry: &mut Registry) {
     registry.register::<App>();
 }
 
-const SAMPLE: &str = "# 中文笔记\n\n点击任意段落编辑 Markdown，其余内容保持渲染。\n\n**加粗**、~~删除线~~与 [链接](https://example.com)。\n\n| 功能 | 状态 |\n| --- | --- |\n| 中文编辑 | 验证中 |\n| 原生预览 | 验证中 |\n\n```rust\nfn main() {\n    println!(\"你好，Workspace\");\n}\n```\n";
+const SAMPLE: &str = "# 中文笔记\n\n在此编辑 Markdown，点击「渲染笔记」查看预览。\n\n**加粗**、~~删除线~~与 [链接](https://example.com)。\n\n| 功能 | 状态 |\n| --- | --- |\n| 中文编辑 | 验证中 |\n| 原生预览 | 验证中 |\n\n```rust\nfn main() {\n    println!(\"你好，Workspace\");\n}\n```\n";
 
 #[derive(Clone, PartialEq, Props)]
 pub struct AppProps {
@@ -54,7 +54,7 @@ fn workspace(persist_scale: bool) -> impl IntoElement {
     let browser_mode = signal(false);
     let (account, account_status) = account::account_control();
     #[cfg(target_os = "linux")]
-    let (browser, browser_status) = browser::browser_view(browser_mode);
+    let (browser, sites_menu, browser_status) = browser::browser_view(browser_mode);
     #[cfg(not(target_os = "linux"))]
     let browser_status = ui::Feedback::default;
     #[cfg(target_os = "linux")]
@@ -66,6 +66,14 @@ fn workspace(persist_scale: bool) -> impl IntoElement {
         on_key_with("alt+1", options, move |_| browser_mode.set(false));
         on_key_with("alt+2", options, move |_| browser_mode.set(true));
     }
+    let (editor, note_actions, notes_status) = ui::notes(draft, browser_mode);
+    let left = view().flex_1().min_w_0().items_start();
+    #[cfg(target_os = "linux")]
+    let left = left
+        .child(when(move || !browser_mode.get(), note_actions))
+        .child(when(move || browser_mode.get(), sites_menu));
+    #[cfg(not(target_os = "linux"))]
+    let left = left.child(note_actions());
     let shell = view()
         .flex_1()
         .min_h_0()
@@ -75,27 +83,16 @@ fn workspace(persist_scale: bool) -> impl IntoElement {
         .child(
             view()
                 .flex_row()
-                .flex_wrap()
-                .justify_between()
                 .items_center()
                 .gap(zoom.size(8.0))
                 .px(zoom.size(16.0))
                 .py(zoom.size(6.0))
                 .border_b_1()
                 .border_color(move || theme().border)
-                .child({
-                    #[cfg(target_os = "linux")]
-                    {
-                        ui::navigation_tabs(browser_mode)
-                    }
-                    #[cfg(not(target_os = "linux"))]
-                    {
-                        view()
-                    }
-                })
-                .child(account),
+                .child(left)
+                .child(ui::navigation_tabs(browser_mode))
+                .child(view().flex_1().min_w_0().items_end().child(account)),
         );
-    let (editor, notes_status) = ui::notes(draft, browser_mode);
     let notes = view().flex_1().min_h_0().p(zoom.size(16.0)).child(editor);
     #[cfg(target_os = "linux")]
     let shell = shell

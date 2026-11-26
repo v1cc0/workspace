@@ -2,7 +2,7 @@ mod note_files;
 mod notes;
 mod vim;
 
-use nsh_base::{button, input, menu, menu_item, menu_separator, tab, tabs, theme};
+use nsh_base::{button, input, menu, menu_item, menu_separator, popover, tab, tabs, theme};
 use nsh_core::{element::ElementRef, keymap::When, platform::Appearance, prelude::*};
 
 use crate::config::{self, DEFAULT_WINDOW_SCALE, WINDOW_SCALE_RANGE};
@@ -14,7 +14,7 @@ const INSTANT_MS: f32 = 120.0;
 #[derive(Clone, Copy)]
 pub(crate) struct Zoom {
     percent: Signal<i32>,
-    save_failed: Signal<bool>,
+    save_failed: Signal<Option<Diagnostic>>,
 }
 
 impl Zoom {
@@ -24,18 +24,21 @@ impl Zoom {
         } else {
             DEFAULT_WINDOW_SCALE
         });
-        let save_failed = signal(false);
+        let save_failed = signal(None::<Diagnostic>);
         let set_percent = move |next| {
-            if next == percent.get_untracked() && !save_failed.get_untracked() {
+            if next == percent.get_untracked() && save_failed.with_untracked(Option::is_none) {
                 return;
             }
             percent.set(next);
             if persist {
-                let result = config::save_window_scale(next);
-                save_failed.set(result.is_err());
-                if let Err(error) = result {
+                save_failed.set(config::save_window_scale(next).err().map(|error| {
                     eprintln!("Workspace: could not save window_scale: {error}");
-                }
+                    Diagnostic::new(
+                        "缩放比例未保存",
+                        format!("写入 window_scale 失败（{:?}）", error.kind()),
+                        "检查 config.toml 和所在目录的写入权限，再调整缩放比例。",
+                    )
+                }));
             }
         };
         let options = KeyOptions {
@@ -86,6 +89,7 @@ pub(crate) fn navigation_tabs(selected: Signal<bool>) -> impl IntoElement {
     let zoom = Zoom::current();
     tabs()
         .accessibility_label("Workspace 页面")
+        .flex_shrink_0()
         .flex_row()
         .gap(zoom.size(4.0))
         .indicator_style(|style| style.bottom_0().h(px(2.0)).bg(move || theme().primary))
@@ -95,12 +99,15 @@ pub(crate) fn navigation_tabs(selected: Signal<bool>) -> impl IntoElement {
             move || !selected.get(),
             move || selected.set(false),
         ))
-        .child(nav_tab(
-            "tab-browser",
-            "远程浏览",
-            move || selected.get(),
-            move || selected.set(true),
-        ))
+        .children([
+            #[cfg(target_os = "linux")]
+            nav_tab(
+                "tab-browser",
+                "浏览",
+                move || selected.get(),
+                move || selected.set(true),
+            ),
+        ])
 }
 
 fn nav_tab(
@@ -213,7 +220,7 @@ pub(crate) fn browser_address(
         .on_change(change)
         .on_submit(submit)
         .placeholder("输入网址或域名")
-        .label("远程浏览网址")
+        .label("浏览网址")
         .test_id("browser-address")
         .flex_1()
         .min_w_0()
@@ -240,10 +247,31 @@ fn field() -> nsh_core::element::Input {
         .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
 }
 
-#[derive(Clone, Copy, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Diagnostic {
+    pub summary: &'static str,
+    detail: std::borrow::Cow<'static, str>,
+    suggestion: &'static str,
+}
+
+impl Diagnostic {
+    pub(crate) fn new(
+        summary: &'static str,
+        detail: impl Into<std::borrow::Cow<'static, str>>,
+        suggestion: &'static str,
+    ) -> Self {
+        Self {
+            summary,
+            detail: detail.into(),
+            suggestion,
+        }
+    }
+}
+
+#[derive(Clone, Default, PartialEq)]
 pub(crate) struct Feedback {
     pub message: &'static str,
-    pub error: &'static str,
+    pub error: Option<Diagnostic>,
 }
 
 pub(crate) fn status_bar(
@@ -254,6 +282,13 @@ pub(crate) fn status_bar(
 ) -> impl IntoElement {
     let zoom = Zoom::current();
     let side = || view().flex_1().min_w_0();
+    let errors = move || {
+        let page = if browser.get() { remote() } else { notes() };
+        [account().error, page.error, zoom.save_failed.get()]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+    };
     view()
         .test_id("workspace-status")
         .flex_row()
@@ -272,26 +307,117 @@ pub(crate) fn status_bar(
             joined(context, account().message)
         })))
         .child(zoom.status().flex_shrink_0())
+        .child(side().items_end().child(when(
+            move || !errors().is_empty(),
+            move || error_details(errors),
+        )))
+}
+
+fn error_details(errors: impl Fn() -> Vec<Diagnostic> + Copy + 'static) -> impl IntoElement {
+    let zoom = Zoom::current();
+    let close = element_ref();
+    let open = signal(false);
+    popover()
+        .open(move || Some(open.get()))
+        .on_open_change(move |event: &nsh_base::PopoverEvent| {
+            if let nsh_base::PopoverEvent::OpenChange(next, _) = event {
+                open.set(*next);
+            }
+        })
+        .on_open(move || close.focus())
+        .placement(Placement::Top)
+        .align(Align::End)
+        .offset(px(8.0))
+        .margin(px(8.0))
+        .popup_style(move |s| {
+            s.w(move || px((400.0 * zoom.factor()).min((window().width.0 - 16.0).max(1.0))))
+                .p(zoom.size(16.0))
+                .bg(move || theme().popover)
+                .rounded(move || Length::from(px(theme().radius.0 * zoom.factor())))
+                .border_1()
+                .border_color(move || theme().border)
+                .shadow_md()
+                .transition_opacity()
+                .duration(duration)
+                .ease_out()
+        })
+        .popup_starting_style(|s| s.opacity(0.0))
+        .popup_ending_style(|s| s.opacity(0.0))
+        .trigger(
+            button()
+                .test_id("workspace-error")
+                .accessibility_label("错误详情")
+                .min_w_0()
+                .px_2()
+                .py_1()
+                .rounded(move || theme().radius)
+                .hover(|s| s.bg(move || theme().accent))
+                .active(|s| s.bg(move || theme().input))
+                .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
+                .transition_colors()
+                .duration(duration)
+                .ease_out()
+                .child(
+                    text(move || {
+                        let errors = errors();
+                        match errors.as_slice() {
+                            [] => String::new(),
+                            [error] => error.summary.to_owned(),
+                            _ => format!("错误详情（{}）", errors.len()),
+                        }
+                    })
+                    .text_right()
+                    .text_size(zoom.size(13.0))
+                    .text_color(move || theme().destructive),
+                ),
+        )
         .child(
-            side().child(
-                status_text("workspace-error", move || {
-                    let error = joined(
-                        account().error,
-                        if browser.get() {
-                            remote().error
-                        } else {
-                            notes().error
-                        },
-                    );
-                    if zoom.save_failed.get() {
-                        joined("缩放比例未保存", &error)
-                    } else {
-                        error
-                    }
-                })
-                .text_right()
-                .text_color(move || theme().destructive),
-            ),
+            view()
+                .gap(zoom.size(12.0))
+                .child(
+                    text("错误详情")
+                        .text_size(zoom.size(16.0))
+                        .font_weight(FontWeight::SEMIBOLD),
+                )
+                .child(
+                    scroll()
+                        .label("错误日志和处理建议")
+                        .focusable(true)
+                        .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
+                        .max_h(move || px(window().height.0 * 0.48))
+                        .child(view().gap(zoom.size(12.0)).child(each(
+                            errors,
+                            |error| error.summary,
+                            move |error, _| {
+                                view()
+                                    .gap(zoom.size(4.0))
+                                    .child(
+                                        text(move || error.with(|e| e.summary))
+                                            .text_size(zoom.size(14.0))
+                                            .font_weight(FontWeight::SEMIBOLD),
+                                    )
+                                    .child(status_text("error-log", move || {
+                                        error.with(|e| e.detail.to_string())
+                                    }))
+                                    .child(
+                                        text(move || error.with(|e| e.suggestion))
+                                            .text_size(zoom.size(13.0)),
+                                    )
+                            },
+                        ))),
+                )
+                .child(
+                    view().items_end().child(
+                        action_button(
+                            "error-close",
+                            || "关闭",
+                            false,
+                            || false,
+                            move || open.set(false),
+                        )
+                        .element_ref(&close),
+                    ),
+                ),
         )
 }
 
@@ -318,67 +444,13 @@ pub(crate) fn account_menu(
     signed_in: impl Fn() -> bool + Copy + 'static,
     logout_label: impl Fn() -> &'static str + Copy + 'static,
     logout: impl Fn() + Copy + 'static,
+    unsaved: impl Fn() -> bool + Copy + 'static,
+    saving: impl Fn() -> bool + Copy + 'static,
+    retry_save: impl Fn() + Copy + 'static,
 ) -> impl IntoElement {
     let zoom = Zoom::current();
     let appearance = signal(Appearance::System);
-    let radius = move || Length::from(px(theme().radius.0 * zoom.factor()));
-    let open = signal(false);
-    menu()
-        .align(Align::End)
-        .offset(px(4.0))
-        .margin(px(8.0))
-        .on_open_change(move |event: &nsh_base::MenuEvent| {
-            if let nsh_base::MenuEvent::OpenChange(is_open, _) = event {
-                open.set(*is_open);
-            }
-        })
-        .popup_style(move |s| {
-            s.min_w(zoom.size(164.0))
-                .p_1()
-                .rounded(radius)
-                .bg(move || theme().popover)
-                .border_1()
-                .border_color(move || theme().border)
-                .shadow_md()
-                .transition_opacity()
-                .duration(duration)
-                .ease_out()
-        })
-        .popup_starting_style(|s| s.opacity(0.0))
-        .popup_ending_style(|s| s.opacity(0.0))
-        .trigger(
-            view()
-                .test_id("account-menu")
-                .flex_row()
-                .items_center()
-                .gap(zoom.size(8.0))
-                .min_h(zoom.size(32.0))
-                .px(zoom.size(12.0))
-                .rounded(radius)
-                .bg(move || {
-                    if open.get() {
-                        theme().accent
-                    } else {
-                        theme().secondary
-                    }
-                })
-                .hover(|s| s.bg(move || theme().accent))
-                .active(|s| s.bg(move || theme().input))
-                .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
-                .transition_colors()
-                .duration(duration)
-                .ease_out()
-                .child(text(label).text_size(zoom.size(13.0)))
-                .child(
-                    view()
-                        .w(zoom.size(5.0))
-                        .h(zoom.size(5.0))
-                        .border_b_1()
-                        .border_r_1()
-                        .border_color(move || theme().foreground)
-                        .rotate(Radians(std::f32::consts::FRAC_PI_4)),
-                ),
-        )
+    dropdown("account-menu", label, Align::End)
         .child(
             text("主题")
                 .px(zoom.size(8.0))
@@ -428,9 +500,25 @@ pub(crate) fn account_menu(
                         .my_1()
                         .bg(move || theme().border),
                 )
+                .child(when(unsaved, move || {
+                    menu_action(
+                        "account-retry-save",
+                        move || {
+                            if saving() {
+                                "正在保存登录…"
+                            } else {
+                                "重试保存登录"
+                            }
+                        },
+                        saving,
+                        retry_save,
+                    )
+                }))
                 .child(
                     menu_row()
                         .test_id("account-logout")
+                        .disabled(saving)
+                        .disabled_style(|style| style.opacity(0.55))
                         .on_select(logout)
                         .child(
                             text(logout_label)
@@ -439,6 +527,87 @@ pub(crate) fn account_menu(
                         ),
                 )
         }))
+}
+
+pub(crate) fn dropdown(
+    id: &'static str,
+    label: impl Fn() -> String + 'static,
+    align: Align,
+) -> nsh_base::MenuElement {
+    let zoom = Zoom::current();
+    let radius = move || Length::from(px(theme().radius.0 * zoom.factor()));
+    let open = signal(false);
+    menu()
+        .align(align)
+        .offset(px(4.0))
+        .margin(px(8.0))
+        .on_open_change(move |event: &nsh_base::MenuEvent| {
+            if let nsh_base::MenuEvent::OpenChange(is_open, _) = event {
+                open.set(*is_open);
+            }
+        })
+        .popup_style(move |s| {
+            s.min_w(zoom.size(164.0))
+                .p_1()
+                .rounded(radius)
+                .bg(move || theme().popover)
+                .border_1()
+                .border_color(move || theme().border)
+                .shadow_md()
+                .transition_opacity()
+                .duration(duration)
+                .ease_out()
+        })
+        .popup_starting_style(|s| s.opacity(0.0))
+        .popup_ending_style(|s| s.opacity(0.0))
+        .trigger(
+            view()
+                .test_id(id)
+                .flex_row()
+                .items_center()
+                .gap(zoom.size(8.0))
+                .min_h(zoom.size(32.0))
+                .px(zoom.size(12.0))
+                .rounded(radius)
+                .bg(move || {
+                    if open.get() {
+                        theme().accent
+                    } else {
+                        theme().secondary
+                    }
+                })
+                .hover(|s| s.bg(move || theme().accent))
+                .active(|s| s.bg(move || theme().input))
+                .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
+                .transition_colors()
+                .duration(duration)
+                .ease_out()
+                .child(text(label).text_size(zoom.size(13.0)))
+                .child(
+                    view()
+                        .w(zoom.size(5.0))
+                        .h(zoom.size(5.0))
+                        .border_b_1()
+                        .border_r_1()
+                        .border_color(move || theme().foreground)
+                        .rotate(Radians(std::f32::consts::FRAC_PI_4)),
+                ),
+        )
+}
+
+pub(crate) fn menu_action(
+    id: &'static str,
+    label: impl Fn() -> &'static str + Copy + 'static,
+    disabled: impl Fn() -> bool + 'static,
+    press: impl Fn() + 'static,
+) -> nsh_base::MenuItemElement {
+    menu_row()
+        .test_id(id)
+        .accessibility_label(move || Some(label().into()))
+        .disabled(disabled)
+        .disabled_style(|style| style.opacity(0.55))
+        .on_select(press)
+        .child(text(label).text_size(Zoom::current().size(13.0)))
 }
 
 fn menu_row() -> nsh_base::MenuItemElement {

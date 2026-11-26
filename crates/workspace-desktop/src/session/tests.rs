@@ -106,15 +106,20 @@ async fn isolated_keyring_round_trip() {
     let phase = std::env::var("WORKSPACE_TEST_VAULT_PHASE").expect("isolated keyring test phase");
     let api = Api::new("https://workspace-keyring-test.invalid").unwrap();
     match phase.as_str() {
-        "save" => assert!(api.save(TOKEN.into()).await),
+        "save" => assert_eq!(api.save(TOKEN.into()).await, Ok(())),
         "restore" => {
-            assert_eq!(api.restore().await.as_deref(), Some(TOKEN));
-            assert!(api.forget().await);
+            assert_eq!(api.restore().await.unwrap().as_deref(), Some(TOKEN));
+            assert_eq!(api.forget().await, Ok(()));
         }
-        "empty" => assert!(api.restore().await.is_none()),
+        "empty" => assert_eq!(api.restore().await, Ok(None)),
         "unavailable" => {
-            assert!(!api.save(TOKEN.into()).await);
-            assert!(api.restore().await.is_none());
+            assert_eq!(api.save(TOKEN.into()).await, Err(VaultError::Unavailable));
+            assert_eq!(api.restore().await, Err(VaultError::Unavailable));
+        }
+        #[cfg(target_os = "linux")]
+        "locked" => {
+            assert_eq!(api.save(TOKEN.into()).await, Err(VaultError::Locked));
+            assert_eq!(api.restore().await, Err(VaultError::Locked));
         }
         _ => panic!("unexpected keyring test phase"),
     }
