@@ -1,17 +1,15 @@
 use nsh_base::{text_view, theme};
 use nsh_core::{element::Selection, keymap::When, prelude::*};
 
-use super::{
-    Feedback, Zoom, action_button, dropdown, field, menu_action, note_files::NoteFiles,
-    status_text, vim,
-};
+use super::{Feedback, Zoom, field, menu_action, note_files::NoteFiles, status_text, vim};
 
 pub(crate) fn notes(
     draft: Signal<String>,
     browser: Signal<bool>,
 ) -> (
     impl IntoElement,
-    impl Fn() -> AnyElement + 'static,
+    impl IntoIterator<Item = impl IntoElement>,
+    impl IntoElement,
     impl Fn() -> Feedback + Copy,
 ) {
     let zoom = Zoom::current();
@@ -46,69 +44,53 @@ pub(crate) fn notes(
         files.revision.get();
         rendered.set(false);
     });
-    let actions = move || {
-        view()
-            .w_full()
-            .flex_row()
-            .flex_wrap()
-            .items_center()
-            .gap(zoom.size(8.0))
-            .child(
-                dropdown("notes-menu", || "笔记操作".into(), Align::Start)
-                    .child(menu_action(
-                        "note-open",
-                        || "打开笔记",
-                        move || files.busy.get(),
-                        move || files.run(files.open()),
-                    ))
-                    .child(menu_action(
-                        "note-save",
-                        || "保存",
-                        move || files.busy.get(),
-                        save,
-                    ))
-                    .child(menu_action(
-                        "note-save-as",
-                        || "另存为",
-                        move || files.busy.get() || !files.has_path(),
-                        move || files.run(files.save(true)),
-                    ))
-                    .child(menu_action(
-                        "vim-mode",
-                        move || {
-                            if mode.get() == vim::Mode::Off {
-                                "启用 Vim"
-                            } else {
-                                "关闭 Vim"
-                            }
-                        },
-                        move || rendered.get(),
-                        move || {
-                            mode.set(if mode.get_untracked() == vim::Mode::Off {
-                                vim::Mode::Normal
-                            } else {
-                                vim::Mode::Off
-                            });
-                            editor.focus();
-                        },
-                    )),
-            )
-            .child(action_button(
-                "note-render",
-                move || {
-                    if rendered.get() {
-                        "返回源码"
-                    } else {
-                        "渲染笔记"
-                    }
-                },
-                false,
-                || false,
-                move || rendered.update(|current| *current = !*current),
-            ))
-            .child(status_text("note-filename", move || files.filename()).truncate())
-            .into_element()
-    };
+    let actions = [
+        menu_action(
+            "note-render",
+            move || {
+                if rendered.get() {
+                    "返回源码"
+                } else {
+                    "渲染笔记"
+                }
+            },
+            || false,
+            move || rendered.update(|current| *current = !*current),
+        ),
+        menu_action(
+            "note-open",
+            || "打开笔记",
+            move || files.busy.get(),
+            move || files.run(files.open()),
+        ),
+        menu_action("note-save", || "保存", move || files.busy.get(), save),
+        menu_action(
+            "note-save-as",
+            || "另存为",
+            move || files.busy.get() || !files.has_path(),
+            move || files.run(files.save(true)),
+        ),
+        menu_action(
+            "vim-mode",
+            move || {
+                if mode.get() == vim::Mode::Off {
+                    "启用 Vim"
+                } else {
+                    "关闭 Vim"
+                }
+            },
+            move || rendered.get(),
+            move || {
+                mode.set(if mode.get_untracked() == vim::Mode::Off {
+                    vim::Mode::Normal
+                } else {
+                    vim::Mode::Off
+                });
+                editor.focus();
+            },
+        ),
+    ];
+    let filename = status_text("note-filename", move || files.filename()).truncate();
 
     let page = view()
         .flex_1()
@@ -176,7 +158,7 @@ pub(crate) fn notes(
                     .child(preview(markdown))
             },
         ));
-    (page, actions, move || files.feedback())
+    (page, actions, filename, move || files.feedback())
 }
 
 fn preview(markdown: String) -> impl IntoElement {

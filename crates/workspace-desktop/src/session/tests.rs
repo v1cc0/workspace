@@ -107,6 +107,14 @@ async fn isolated_keyring_round_trip() {
     let api = Api::new("https://workspace-keyring-test.invalid").unwrap();
     match phase.as_str() {
         "save" => assert_eq!(api.save(TOKEN.into()).await, Ok(())),
+        #[cfg(target_os = "linux")]
+        "cancel-unlock" => {
+            assert_eq!(
+                api.save(TOKEN.into()).await,
+                Err(VaultError::UnlockCancelled)
+            );
+            assert_eq!(api.restore().await, Err(VaultError::Locked));
+        }
         "restore" => {
             assert_eq!(api.restore().await.unwrap().as_deref(), Some(TOKEN));
             assert_eq!(api.forget().await, Ok(()));
@@ -118,8 +126,8 @@ async fn isolated_keyring_round_trip() {
         }
         #[cfg(target_os = "linux")]
         "locked" => {
-            assert_eq!(api.save(TOKEN.into()).await, Err(VaultError::Locked));
             assert_eq!(api.restore().await, Err(VaultError::Locked));
+            assert_eq!(api.forget().await, Err(VaultError::Locked));
         }
         _ => panic!("unexpected keyring test phase"),
     }

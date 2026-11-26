@@ -2,8 +2,15 @@ mod note_files;
 mod notes;
 mod vim;
 
-use nsh_base::{button, input, menu, menu_item, menu_separator, popover, tab, tabs, theme};
-use nsh_core::{element::ElementRef, keymap::When, platform::Appearance, prelude::*};
+use nsh_base::{button, input, menu, menu_item, menu_separator, popover, theme};
+use nsh_core::{
+    LayoutTransition,
+    element::{ElementRef, Spring},
+    geometry::Axis,
+    keymap::When,
+    platform::Appearance,
+    prelude::*,
+};
 
 use crate::config::{self, DEFAULT_WINDOW_SCALE, WINDOW_SCALE_RANGE};
 
@@ -85,64 +92,139 @@ fn duration() -> f32 {
     if reduce_motion() { 0.0 } else { INSTANT_MS }
 }
 
-pub(crate) fn navigation_tabs(selected: Signal<bool>) -> impl IntoElement {
+pub(crate) fn navigation_tabs(
+    selected: Signal<bool>,
+    notes: impl IntoIterator<Item = impl IntoElement>,
+    #[cfg(target_os = "linux")] sites: impl IntoIterator<Item = impl IntoElement>,
+) -> impl IntoElement {
     let zoom = Zoom::current();
-    tabs()
-        .accessibility_label("Workspace 页面")
+    let refs = [element_ref(), element_ref()];
+    let navigation = view()
+        .role(AccessibilityRole::Tablist)
+        .accessibility_orientation(Some(Axis::Horizontal))
+        .label("Workspace 页面")
         .flex_shrink_0()
         .flex_row()
         .gap(zoom.size(4.0))
-        .indicator_style(|style| style.bottom_0().h(px(2.0)).bg(move || theme().primary))
-        .child(nav_tab(
-            "tab-notes",
-            "笔记",
-            move || !selected.get(),
-            move || selected.set(false),
-        ))
-        .children([
-            #[cfg(target_os = "linux")]
-            nav_tab(
-                "tab-browser",
-                "浏览",
-                move || selected.get(),
-                move || selected.set(true),
-            ),
-        ])
+        .child(
+            view()
+                .absolute()
+                .bottom_0()
+                .h(px(2.0))
+                .bg(move || theme().primary)
+                .pointer_events(PointerEvents::None)
+                .accessibility_elements_hidden(true)
+                .follow(move || Some(refs[usize::from(selected.get())]))
+                .follow_transition(move || {
+                    (!reduce_motion()).then_some(LayoutTransition::spring(
+                        Spring::new(280.0).damping_ratio(0.85),
+                    ))
+                }),
+        )
+        .child(nav_tab("tab-notes", "笔记", false, selected, refs, notes));
+    #[cfg(target_os = "linux")]
+    let navigation = navigation.child(nav_tab("tab-browser", "浏览", true, selected, refs, sites));
+    navigation
 }
 
 fn nav_tab(
     id: &'static str,
     label: &'static str,
-    selected: impl Fn() -> bool + Copy + 'static,
-    press: impl Fn() + 'static,
+    browser: bool,
+    selected: Signal<bool>,
+    refs: [ElementRef; 2],
+    items: impl IntoIterator<Item = impl IntoElement>,
 ) -> impl IntoElement {
     let zoom = Zoom::current();
-    tab()
-        .selected(selected)
-        .accessibility_label(label)
-        .test_id(id)
-        .on_press(move |_: &()| press())
-        .px(zoom.size(14.0))
-        .min_h(zoom.size(36.0))
-        .rounded(move || Length::from(px(theme().radius.0 * zoom.factor())))
-        .hover(|style| style.bg(move || theme().muted))
-        .active(|style| style.bg(move || theme().accent))
-        .focus_visible(|style| style.outline(px(2.0)).outline_color(move || theme().ring))
-        .transition_colors()
-        .duration(duration)
-        .ease_out()
-        .child(
-            text(label)
-                .text_size(zoom.size(14.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(move || {
-                    if selected() {
-                        theme().foreground
-                    } else {
-                        theme().muted_foreground
-                    }
-                }),
+    let open = signal(false);
+    let focused = signal(false);
+    let current = move || selected.get() == browser;
+    effect(move || {
+        if !current() {
+            open.set(false);
+        }
+    });
+    // A Tab in a Menu trigger slot does not join NSH's Tabs focus group.
+    if cfg!(target_os = "linux") {
+        effect(move || {
+            if !focused.get() || open.get() {
+                return;
+            }
+            let options = KeyOptions {
+                for_focus: true,
+                ..Default::default()
+            };
+            for (key, target) in [
+                ("left", !browser),
+                ("right", !browser),
+                ("home", false),
+                ("end", true),
+            ] {
+                on_key_with(key, options, move |_| {
+                    selected.set(target);
+                    refs[usize::from(target)].focus();
+                });
+            }
+        });
+    }
+    styled_menu(Align::Center)
+        .open(move || Some(current() && open.get()))
+        .on_open_change(move |event: &nsh_base::MenuEvent| {
+            if let nsh_base::MenuEvent::OpenChange(next, _) = event {
+                if *next && selected.get_untracked() != browser {
+                    selected.set(browser);
+                } else {
+                    open.set(*next);
+                }
+            }
+        })
+        .trigger(
+            view()
+                .role(AccessibilityRole::Tab)
+                .label(label)
+                .accessibility_state(move || AccessibilityState {
+                    selected: current(),
+                    ..AccessibilityState::default()
+                })
+                .accessibility_description("再次按下可打开此页菜单")
+                .test_id(id)
+                .focusable(current)
+                .element_ref(&refs[usize::from(browser)])
+                .on_focus(move || focused.set(true))
+                .on_blur(move || focused.set(false))
+                .px(zoom.size(14.0))
+                .min_h(zoom.size(36.0))
+                .rounded(move || Length::from(px(theme().radius.0 * zoom.factor())))
+                .hover(|style| style.bg(move || theme().muted))
+                .active(|style| style.bg(move || theme().accent))
+                .style_when(move || open.get(), |style| style.bg(move || theme().accent))
+                .focus_visible(|style| style.outline(px(2.0)).outline_color(move || theme().ring))
+                .transition_colors()
+                .duration(duration)
+                .ease_out()
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(zoom.size(8.0))
+                        .child(
+                            text(label)
+                                .text_size(zoom.size(14.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(move || {
+                                    if current() {
+                                        theme().foreground
+                                    } else {
+                                        theme().muted_foreground
+                                    }
+                                }),
+                        )
+                        .child(
+                            menu_chevron().opacity(move || if current() { 1.0_f32 } else { 0.0 }),
+                        ),
+                ),
         )
+        .children(items)
 }
 
 pub(crate) fn action_button(
@@ -537,29 +619,12 @@ pub(crate) fn dropdown(
     let zoom = Zoom::current();
     let radius = move || Length::from(px(theme().radius.0 * zoom.factor()));
     let open = signal(false);
-    menu()
-        .align(align)
-        .offset(px(4.0))
-        .margin(px(8.0))
+    styled_menu(align)
         .on_open_change(move |event: &nsh_base::MenuEvent| {
             if let nsh_base::MenuEvent::OpenChange(is_open, _) = event {
                 open.set(*is_open);
             }
         })
-        .popup_style(move |s| {
-            s.min_w(zoom.size(164.0))
-                .p_1()
-                .rounded(radius)
-                .bg(move || theme().popover)
-                .border_1()
-                .border_color(move || theme().border)
-                .shadow_md()
-                .transition_opacity()
-                .duration(duration)
-                .ease_out()
-        })
-        .popup_starting_style(|s| s.opacity(0.0))
-        .popup_ending_style(|s| s.opacity(0.0))
         .trigger(
             view()
                 .test_id(id)
@@ -583,16 +648,42 @@ pub(crate) fn dropdown(
                 .duration(duration)
                 .ease_out()
                 .child(text(label).text_size(zoom.size(13.0)))
-                .child(
-                    view()
-                        .w(zoom.size(5.0))
-                        .h(zoom.size(5.0))
-                        .border_b_1()
-                        .border_r_1()
-                        .border_color(move || theme().foreground)
-                        .rotate(Radians(std::f32::consts::FRAC_PI_4)),
-                ),
+                .child(menu_chevron()),
         )
+}
+
+fn menu_chevron() -> nsh_core::element::View {
+    let zoom = Zoom::current();
+    view()
+        .w(zoom.size(5.0))
+        .h(zoom.size(5.0))
+        .border_b_1()
+        .border_r_1()
+        .border_color(move || theme().foreground)
+        .rotate(Radians(std::f32::consts::FRAC_PI_4))
+}
+
+fn styled_menu(align: Align) -> nsh_base::MenuElement {
+    let zoom = Zoom::current();
+    let radius = move || Length::from(px(theme().radius.0 * zoom.factor()));
+    menu()
+        .align(align)
+        .offset(px(4.0))
+        .margin(px(8.0))
+        .popup_style(move |s| {
+            s.min_w(zoom.size(164.0))
+                .p_1()
+                .rounded(radius)
+                .bg(move || theme().popover)
+                .border_1()
+                .border_color(move || theme().border)
+                .shadow_md()
+                .transition_opacity()
+                .duration(duration)
+                .ease_out()
+        })
+        .popup_starting_style(|s| s.opacity(0.0))
+        .popup_ending_style(|s| s.opacity(0.0))
 }
 
 pub(crate) fn menu_action(

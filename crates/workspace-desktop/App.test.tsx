@@ -11,10 +11,12 @@ test("notes render on demand and return to the unchanged Markdown source", async
   await app.clear(editor);
   await app.type(editor, content);
   expect(app.shows("id:markdown-document")).toBe(false);
+  await app.press("id:tab-notes");
   await app.press("id:note-render");
   await app.waitFor("id:markdown-document >> text:列名");
   await app.waitFor("id:markdown-document >> text:中文实时预览");
   expect(app.shows(editor)).toBe(false);
+  await app.press("id:tab-notes");
   await app.press("id:note-render");
   expect(app.shows("id:markdown-document")).toBe(false);
   expect(app.value(editor)).toBe(content);
@@ -45,30 +47,51 @@ test("the account menu switches themes and dismisses on Escape", async () => {
   expect(app.texts()).not.toContain("跟随系统");
 });
 
-test("switching to remote browsing keeps the notes draft", async () => {
+test("centered tabs switch pages on the first press and open the menu on the second", async () => {
   const app = await open(".", { width: 1100, height: 760, platform: "linux" });
   await app.waitUntil(() => status(app.texts(), "草稿仅保留在此窗口"));
   const notes = app.layout("id:tab-notes")!;
   const browse = app.layout("id:tab-browser")!;
   const width = app.layout("id:workspace-status")!.width;
   expect(Math.abs((notes.x + browse.x + browse.width - width) / 2)).toBeLessThan(2);
-  await app.press("id:notes-menu");
+  await app.press("id:tab-notes");
+  await app.waitFor("id:note-save-as");
   expect(app.enabled("id:note-save-as")).toBe(false);
   await app.keyboard.press("escape");
   await app.clear(editor);
   await app.type(editor, "尚未保存的笔记");
   await app.waitUntil(() => status(app.texts(), "有未保存的修改"));
-  await app.keyboard.press("alt+2");
+  await app.press("id:tab-browser");
   await app.waitFor("id:workspace-context");
   expect(status(app.texts(), "有未保存的修改")).toBe(false);
-  expect(app.shows("id:notes-menu")).toBe(false);
-  await app.press("id:sites-menu");
+  expect(app.shows("id:Google")).toBe(false);
+  await app.press("id:tab-browser");
   await app.waitFor("id:Google");
   expect(app.shows("id:Facebook")).toBe(true);
   await app.keyboard.press("escape");
-  await app.keyboard.press("alt+1");
+  await app.waitUntil(() => !app.shows("id:Google"));
+  await app.press("id:tab-notes");
+  expect(app.shows("id:note-render")).toBe(false);
   await app.waitUntil(() => status(app.texts(), "有未保存的修改"));
   expect(app.value(editor)).toBe("尚未保存的笔记");
+  await app.keyboard.press("alt+2");
+  await app.waitFor("id:browser-address");
+  expect(app.shows("id:Google")).toBe(false);
+  await app.keyboard.press("alt+1");
+  await app.waitFor(editor);
+});
+
+test("arrow navigation switches tabs and Enter opens the selected menu", async () => {
+  const app = await open(".", { platform: "linux", reducedMotion: true });
+  await app.keyboard.press("tab");
+  await app.keyboard.press("enter");
+  await app.waitFor("id:note-render");
+  await app.keyboard.press("escape");
+  await app.keyboard.press("right");
+  await app.waitFor("id:browser-address");
+  expect(app.shows("id:Google")).toBe(false);
+  await app.keyboard.press("enter");
+  await app.waitFor("id:Google");
 });
 
 test("cancelling a notes window close keeps the draft editable", async () => {
@@ -78,7 +101,7 @@ test("cancelling a notes window close keeps the draft editable", async () => {
   app.onDialog(() => "继续编辑");
   await app.window("main").pressClose();
   expect(app.value(editor)).toBe("尚未保存的笔记");
-  await app.press("id:notes-menu");
+  await app.press("id:tab-notes");
   expect(app.enabled("id:note-save")).toBe(true);
 });
 
@@ -90,14 +113,12 @@ test("Ctrl zoom is bounded and resets while the editor has focus", async () => {
   await app.waitFor("text:缩放 110%");
   for (let i = 0; i < 6; i++) await app.keyboard.press("ctrl+=");
   await app.waitFor("text:缩放 160%");
-  const render = app.layout("id:note-render")!;
   const filename = app.layout("id:note-filename")!;
   const notes = app.layout("id:tab-notes")!;
   const browse = app.layout("id:tab-browser")!;
   const account = app.layout("id:account-menu")!;
   const windowWidth = app.layout("id:workspace-status")!.width;
   expect(Math.abs((notes.x + browse.x + browse.width - windowWidth) / 2)).toBeLessThan(2);
-  expect(render.x + render.width).toBeLessThan(notes.x);
   expect(filename.x + filename.width).toBeLessThan(notes.x);
   expect(account.x + account.width).toBeLessThan(windowWidth);
   await app.keyboard.press("ctrl+-");
@@ -113,7 +134,7 @@ test("Vim Normal moves the cursor and Insert edits the same buffer", async () =>
   const app = await open(".", { width: 1100, height: 760, platform: "linux" });
   await app.clear(editor);
   await app.type(editor, "中🙂文");
-  await app.press("id:notes-menu");
+  await app.press("id:tab-notes");
   await app.press("id:vim-mode");
   await app.waitUntil(() => !app.shows("id:vim-mode"));
   await app.waitUntil(() => status(app.texts(), "Vim · 普通"));
@@ -130,7 +151,7 @@ test("Vim Normal moves the cursor and Insert edits the same buffer", async () =>
   await app.waitUntil(() => status(app.texts(), "Vim · 普通"));
   expect(app.enabled(editor)).toBe(false);
   expect(app.value(editor)).toBe(edited);
-  await app.press("id:notes-menu");
+  await app.press("id:tab-notes");
   await app.press("id:vim-mode");
   expect(app.enabled(editor)).toBe(true);
 });

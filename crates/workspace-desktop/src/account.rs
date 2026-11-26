@@ -61,8 +61,8 @@ impl Status {
             let suggestion = if matches!(self, Self::SignedIn(_, false)) {
                 match cause {
                     #[cfg(target_os = "linux")]
-                    VaultError::Locked => {
-                        "在系统密码管理器中解锁钥匙串，再在账户菜单选择「重试保存登录」。"
+                    VaultError::Locked | VaultError::UnlockCancelled => {
+                        "在账户菜单选择「重试保存登录」，并在系统窗口中解锁钥匙串。"
                     }
                     _ => "确认系统密码管理器可用，再在账户菜单选择「重试保存登录」。",
                 }
@@ -201,7 +201,14 @@ pub(crate) fn account_control() -> (impl IntoElement, impl Fn() -> ui::Feedback 
             move || account.retry_save(),
         ));
     (control, move || {
-        status.with(|status| status.feedback(account.vault_error.get()))
+        if account.saving.get() {
+            ui::Feedback {
+                message: "正在保存登录。如系统要求，请解锁钥匙串。",
+                error: None,
+            }
+        } else {
+            status.with(|status| status.feedback(account.vault_error.get()))
+        }
     })
 }
 
@@ -264,6 +271,8 @@ impl Account {
         let worker = api.clone();
         let candidate = token.clone();
         let login = network(async move { worker.user(&candidate).await }).await?;
+        self.status
+            .set(Status::Busy("正在保存登录。如系统要求，请解锁钥匙串。"));
         let save_result = api.save(token.clone()).await;
         let saved = save_result.is_ok();
         self.vault_error.set(save_result.err());

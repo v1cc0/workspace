@@ -2,18 +2,19 @@
 
 ## Scandinavian desktop
 
-A single top bar centers the page tabs. The selected page’s actions are on the left and account actions are on the right. The account menu controls light, dark and system appearance and keeps sign-out last. The bottom bar holds context on the left, scale in the center and errors on the right. The browser groups address, history and bookmarks above its page. The embedded page owns its colors.
+A single top bar centers the page tabs, with the note filename on the left and account actions on the right. Press an inactive tab to switch pages. Press the selected tab to open its actions. The account menu controls light, dark and system appearance and keeps sign-out last. The bottom bar holds context on the left, scale in the center and errors on the right. The browser groups address, history and bookmarks above its page. The embedded page owns its colors.
 
-Notes open in a full-document Markdown editor. The top bar keeps Render Note visible beside the Notes actions menu. The same button returns to the source. Open, Save, Save As and Vim sit in the menu. Open and Save As use system file dialogs rooted at `notes/`. The top bar shows the filename and the bottom bar reports unsaved changes. Native confirmation protects the draft before replacing it or closing the window. UI text uses the system font and raw Markdown uses monospace. Window zoom scales the chrome, document and web page.
+Notes open in a full-document Markdown editor. The Notes menu offers Render Note, Open, Save, Save As and Vim. The same render action returns to the source. Open and Save As use system file dialogs rooted at `notes/`. The top bar shows the filename and the bottom bar reports unsaved changes. Native confirmation protects the draft before replacing it or closing the window. UI text uses the system font and raw Markdown uses monospace. Window zoom scales the chrome, document and web page.
 
-The selected Browse tab shows the sites menu in the top bar. The page has one row for history and address controls. The bottom-right error button opens an anchored panel showing each current diagnostic and the next action.
+The Browse tab opens the sites menu when selected. The page has one row for history and address controls. The bottom-right error button opens an anchored panel showing each current diagnostic and the next action.
 
 | State change | Motion | Reduced motion |
 | --- | --- | --- |
 | Button and tab hover or press | 120 ms color transition, ease-out | Immediate |
 | Keyboard focus, zoom and Vim mode | Immediate ring, reflow or label update. Apply saved zoom before first layout | Immediate |
-| Tab change, Markdown preview and tunnel status | Immediate content update. The note retains the source and the render button keeps its identity | Immediate |
-| Account, Notes and Sites menus | 120 ms opacity transition, ease-out. The menu owns dismissal and focus return | Immediate |
+| Tab change, Markdown preview and server status | Immediate content update and the existing native tab indicator. The note retains the source | Immediate |
+| Account and selected-tab menus | 120 ms opacity transition, ease-out. The menu owns dismissal and focus return | Immediate |
+| Keychain unlock | The system displays its own prompt. Workspace shows a status update while waiting | System setting |
 | Error details opens or closes | 120 ms opacity transition, ease-out. Focus enters on Close. Escape returns focus to the trigger | Immediate |
 | Open, Save and Save As | Existing button transition and focus ring. System file and discard dialogs use platform motion and focus | App button transition is immediate. System dialogs follow the platform |
 | New file, saved or failed save | Immediate filename, status and document update. No animation during edits. No spinner, drag or new layout transition | Same |

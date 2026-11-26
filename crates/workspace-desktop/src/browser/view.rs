@@ -2,9 +2,7 @@ use std::time::Duration;
 
 use nsh_core::{JsonValue, prelude::*};
 
-use crate::ui::{
-    Diagnostic, Feedback, Zoom, action_button, browser_address, dropdown, menu_action,
-};
+use crate::ui::{Diagnostic, Feedback, Zoom, action_button, browser_address, menu_action};
 
 use super::TunnelStatus;
 
@@ -19,7 +17,7 @@ pub(crate) fn browser_view(
     selected: Signal<bool>,
 ) -> (
     impl IntoElement,
-    impl Fn() -> AnyElement + 'static,
+    impl IntoIterator<Item = impl IntoElement>,
     impl Fn() -> Feedback + Copy,
 ) {
     let zoom = Zoom::current();
@@ -64,8 +62,10 @@ pub(crate) fn browser_view(
         let message = match tunnel {
             TunnelStatus::SignedOut => "请先使用 GitHub 登录。",
             TunnelStatus::Connecting => "正在连接 QUIC…",
-            TunnelStatus::Connected if page == PageStatus::Loading => "QUIC 已连接 · 正在加载网页…",
-            TunnelStatus::Connected => "QUIC 已连接",
+            TunnelStatus::Connected if page == PageStatus::Loading => {
+                "服务器已连接 · 正在加载网页…"
+            }
+            TunnelStatus::Connected => "服务器已连接",
             TunnelStatus::Failed(_) => "",
         };
         let error = match (tunnel, page) {
@@ -109,22 +109,16 @@ pub(crate) fn browser_view(
         }
     };
 
-    let sites = move || {
-        dropdown("sites-menu", || "常用网站".into(), Align::Start)
-            .children(
-                [
-                    ("Google", "https://www.google.com/"),
-                    ("Twitter", "https://twitter.com/"),
-                    ("Reddit", "https://www.reddit.com/"),
-                    ("YouTube", "https://www.youtube.com/"),
-                    ("Facebook", "https://www.facebook.com/"),
-                ]
-                .map(move |(site, url)| {
-                    menu_action(site, move || site, move || !ready(), move || navigate(url))
-                }),
-            )
-            .into_element()
-    };
+    let sites = [
+        ("Google", "https://www.google.com/"),
+        ("Twitter", "https://twitter.com/"),
+        ("Reddit", "https://www.reddit.com/"),
+        ("YouTube", "https://www.youtube.com/"),
+        ("Facebook", "https://www.facebook.com/"),
+    ]
+    .map(move |(site, url)| {
+        menu_action(site, move || site, move || !ready(), move || navigate(url))
+    });
     let content = view()
         .flex_1()
         .min_h_0()

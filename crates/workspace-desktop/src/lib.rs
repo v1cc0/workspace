@@ -22,7 +22,7 @@ fn workspace_module(registry: &mut Registry) {
     registry.register::<App>();
 }
 
-const SAMPLE: &str = "# 中文笔记\n\n在此编辑 Markdown，点击「渲染笔记」查看预览。\n\n**加粗**、~~删除线~~与 [链接](https://example.com)。\n\n| 功能 | 状态 |\n| --- | --- |\n| 中文编辑 | 验证中 |\n| 原生预览 | 验证中 |\n\n```rust\nfn main() {\n    println!(\"你好，Workspace\");\n}\n```\n";
+const SAMPLE: &str = "# 中文笔记\n\n在此编辑 Markdown。在「笔记」菜单选择「渲染笔记」查看预览。\n\n**加粗**、~~删除线~~与 [链接](https://example.com)。\n\n| 功能 | 状态 |\n| --- | --- |\n| 中文编辑 | 验证中 |\n| 原生预览 | 验证中 |\n\n```rust\nfn main() {\n    println!(\"你好，Workspace\");\n}\n```\n";
 
 #[derive(Clone, PartialEq, Props)]
 pub struct AppProps {
@@ -66,14 +66,19 @@ fn workspace(persist_scale: bool) -> impl IntoElement {
         on_key_with("alt+1", options, move |_| browser_mode.set(false));
         on_key_with("alt+2", options, move |_| browser_mode.set(true));
     }
-    let (editor, note_actions, notes_status) = ui::notes(draft, browser_mode);
-    let left = view().flex_1().min_w_0().items_start();
-    #[cfg(target_os = "linux")]
-    let left = left
-        .child(when(move || !browser_mode.get(), note_actions))
-        .child(when(move || browser_mode.get(), sites_menu));
-    #[cfg(not(target_os = "linux"))]
-    let left = left.child(note_actions());
+    let (editor, note_actions, filename, notes_status) = ui::notes(draft, browser_mode);
+    let left = view().flex_1().min_w_0().child(
+        view()
+            .min_w_0()
+            .child(filename)
+            .style_when(move || browser_mode.get(), |s| s.hidden()),
+    );
+    let navigation = ui::navigation_tabs(
+        browser_mode,
+        note_actions,
+        #[cfg(target_os = "linux")]
+        sites_menu,
+    );
     let shell = view()
         .flex_1()
         .min_h_0()
@@ -90,7 +95,7 @@ fn workspace(persist_scale: bool) -> impl IntoElement {
                 .border_b_1()
                 .border_color(move || theme().border)
                 .child(left)
-                .child(ui::navigation_tabs(browser_mode))
+                .child(navigation)
                 .child(view().flex_1().min_w_0().items_end().child(account)),
         );
     let notes = view().flex_1().min_h_0().p(zoom.size(16.0)).child(editor);
