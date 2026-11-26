@@ -78,7 +78,7 @@ async fn github_flow_is_bound_to_workspace_and_verifier() {
     let (flow, verifier) = api.start().await.unwrap();
     assert!(api.poll(&flow, ID).await.unwrap().is_none());
     let session = api.poll(&flow, &verifier).await.unwrap().unwrap();
-    assert_eq!(api.user(&session.token).await.unwrap(), "octocat");
+    assert_eq!(api.user(&session.token).await.unwrap().login, "octocat");
     assert_eq!(api.user(ID).await, Err(Error::Unauthorized));
     api.revoke(&session.token).await.unwrap();
     server.abort();

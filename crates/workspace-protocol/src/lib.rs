@@ -18,6 +18,44 @@ pub struct TunnelConfig {
     pub server_name: String,
 }
 
+pub const NOTE_PAGE_SIZE: u32 = 20;
+pub const NOTE_TITLE_LIMIT: u32 = 120;
+pub const NOTE_MARKDOWN_LIMIT: usize = 1024 * 1024;
+pub const NOTE_JSON_LIMIT: usize = 6 * NOTE_MARKDOWN_LIMIT + 8192;
+
+#[derive(Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct NoteText {
+    pub title: String,
+    pub markdown: String,
+}
+
+impl NoteText {
+    pub fn valid(&self) -> bool {
+        self.title.chars().count() <= NOTE_TITLE_LIMIT as usize
+            && !self.title.chars().any(char::is_control)
+            && self.markdown.len() <= NOTE_MARKDOWN_LIMIT
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct Note {
+    pub revision: i64,
+    #[serde(flatten)]
+    pub text: NoteText,
+}
+
+#[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct NoteHead {
+    pub id: String,
+    pub title: String,
+}
+
+#[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct NotePage {
+    pub notes: Vec<NoteHead>,
+    pub more: bool,
+}
+
 pub fn authority(value: &str) -> Option<(Host<String>, u16)> {
     let (host, port) = value.rsplit_once(':')?;
     if host.is_empty()

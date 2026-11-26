@@ -1,27 +1,39 @@
 use nsh_base::{text_view, theme};
 use nsh_core::{element::Selection, keymap::When, prelude::*};
 
-use super::{Feedback, Zoom, field, menu_action, note_files::NoteFiles, status_text, vim};
+use super::{
+    Feedback, Zoom, field, menu_action, note_files::NoteFiles, note_picker, status_text,
+    title_field, vim,
+};
+use crate::account::Account;
 
 pub(crate) fn notes(
     draft: Signal<String>,
     browser: Signal<bool>,
+    account: Account,
 ) -> (
     impl IntoElement,
     impl IntoIterator<Item = impl IntoElement>,
-    impl IntoElement,
+    nsh_core::element::Input,
     impl Fn() -> Feedback + Copy,
 ) {
     let zoom = Zoom::current();
-    let files = NoteFiles::new(draft);
+    let files = NoteFiles::new(draft, account);
+    let picker = signal(None);
     let window = nsh_core::element::desktop::current_window();
-    window.clone().on_close_press(move |_| {
-        let window = window.clone();
-        files.run(async move {
-            if files.confirm_discard().await {
-                window.close();
-            }
-        });
+    let closing = signal(false);
+    window.clone().on_close_press(move |_| closing.set(true));
+    effect(move || {
+        if closing.get() && !files.busy.get() {
+            let window = window.clone();
+            files.run(async move {
+                if files.confirm_discard().await {
+                    window.close();
+                } else {
+                    closing.set(false);
+                }
+            });
+        }
     });
     let save = move || files.run(files.save(false));
     effect(move || {
@@ -37,6 +49,14 @@ pub(crate) fn notes(
         }
     });
 
+    effect(move || {
+        if picker
+            .get()
+            .is_some_and(|owner| account.notes_user() != Some(owner) || browser.get())
+        {
+            picker.set(None);
+        }
+    });
     let rendered = signal(false);
     let mode = signal(vim::Mode::Off);
     let editor = element_ref();
@@ -58,16 +78,34 @@ pub(crate) fn notes(
             move || rendered.update(|current| *current = !*current),
         ),
         menu_action(
+            "note-new",
+            || "新建笔记",
+            move || files.busy.get(),
+            move || files.run(files.create()),
+        ),
+        menu_action(
+            "note-open-cloud",
+            || "打开云端笔记",
+            move || files.busy.get() || account.notes_user().is_none(),
+            move || picker.set(account.notes_user()),
+        ),
+        menu_action(
             "note-open",
-            || "打开笔记",
+            move || {
+                if account.notes_user().is_some() {
+                    "导入 Markdown 文件"
+                } else {
+                    "打开 Markdown 文件"
+                }
+            },
             move || files.busy.get(),
             move || files.run(files.open()),
         ),
         menu_action("note-save", || "保存", move || files.busy.get(), save),
         menu_action(
             "note-save-as",
-            || "另存为",
-            move || files.busy.get() || !files.has_path(),
+            || "另存为 Markdown",
+            move || files.busy.get() || !files.can_export(),
             move || files.run(files.save(true)),
         ),
         menu_action(
@@ -90,12 +128,23 @@ pub(crate) fn notes(
             },
         ),
     ];
-    let filename = status_text("note-filename", move || files.filename()).truncate();
+    let title = title_field()
+        .value(move || files.title.get())
+        .on_change(move |value: &str| files.change_title(value));
 
     let page = view()
         .flex_1()
         .min_h_0()
         .gap(zoom.size(8.0))
+        .child(when(
+            move || {
+                picker
+                    .get()
+                    .is_some_and(|owner| account.notes_user() == Some(owner))
+                    && !browser.get()
+            },
+            move || note_picker::picker(account, picker, files),
+        ))
         .child(when(
             move || !rendered.get() && mode.get() != vim::Mode::Off,
             move || {
@@ -124,7 +173,7 @@ pub(crate) fn notes(
                 field()
                     .element_ref(&editor)
                     .value(move || draft.get())
-                    .on_change(move |value: &str| draft.set(value.to_owned()))
+                    .on_change(move |value: &str| files.change_draft(value))
                     .readonly(move || mode.get() == vim::Mode::Normal)
                     .on_focus(move || focused.set(true))
                     .on_blur(move || focused.set(false))
@@ -158,7 +207,7 @@ pub(crate) fn notes(
                     .child(preview(markdown))
             },
         ));
-    (page, actions, filename, move || files.feedback())
+    (page, actions, title, move || files.feedback())
 }
 
 fn preview(markdown: String) -> impl IntoElement {

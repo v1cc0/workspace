@@ -1,0 +1,106 @@
+use nsh_base::{dialog, theme};
+use nsh_core::prelude::*;
+use workspace_protocol::NotePage;
+
+use super::{Zoom, action_button, note_files::NoteFiles, status_text};
+use crate::{
+    account::Account,
+    session::{Error, network},
+};
+
+pub(super) fn picker(
+    account: Account,
+    open: Signal<Option<i64>>,
+    files: NoteFiles,
+) -> impl IntoElement {
+    let zoom = Zoom::current();
+    let owner = open.get_untracked().expect("open cloud picker");
+    let page = signal(0_u32);
+    let close = element_ref();
+    effect(move || close.focus());
+    let result = signal(None::<Result<NotePage, Error>>);
+    effect(move || {
+        let page = page.get();
+        result.set(None);
+        if let Some((_, api, token)) = account
+            .notes_session()
+            .filter(|(user, _, _)| *user == owner)
+        {
+            let task = spawn(async move {
+                result.set(Some(
+                    network(async move { api.notes(&token, page).await }).await,
+                ));
+            });
+            cleanup(move || task.cancel());
+        }
+    });
+    dialog()
+        .label("打开云端笔记")
+        .on_cancel(move || open.set(None))
+        .child(
+            view()
+                .flex_1()
+                .items_center()
+                .justify_center()
+                .bg(move || theme().foreground.opacity(0.2))
+                .child(
+                    view()
+                        .test_id("note-picker")
+                        .w(move || px((400.0 * zoom.factor()).min((window().width.0 - 32.0).max(1.0))))
+                        .max_h(move || px((window().height.0 - 32.0).max(1.0)))
+                        .p(zoom.size(16.0))
+                        .gap(zoom.size(12.0))
+                        .bg(move || theme().popover)
+                        .rounded(move || theme().radius)
+                        .border_1()
+                        .border_color(move || theme().border)
+                        .shadow_md()
+                        .child(text("打开云端笔记").text_size(zoom.size(16.0)).font_weight(FontWeight::SEMIBOLD))
+                        .child(when(
+                            move || result.with(|result| !matches!(result, Some(Ok(page)) if !page.notes.is_empty())),
+                            move || status_text("note-picker-status", move || result.with(|result| match result {
+                                None => "正在读取笔记…",
+                                Some(Ok(_)) => "暂无笔记",
+                                Some(Err(_)) => "无法读取笔记。请检查连接后重新打开。",
+                            }.to_owned())),
+                        ))
+                        .child(
+                            scroll()
+                                .label("云端笔记列表")
+                                .min_h_0()
+                                .child(view().gap(zoom.size(4.0)).p(zoom.size(4.0)).child(each(
+                                    move || result.with(|result| match result {
+                                        Some(Ok(page)) => page.notes.clone(),
+                                        _ => Vec::new(),
+                                    }),
+                                    |note| note.id.clone(),
+                                    move |note, _| action_button(
+                                        "cloud-note-row",
+                                        move || note.with(|note| if note.title.trim().is_empty() {
+                                            "未命名笔记".to_owned()
+                                        } else {
+                                            note.title.clone()
+                                        }),
+                                        false,
+                                        move || files.busy.get(),
+                                        move || {
+                                            let id = note.with(|note| note.id.clone());
+                                            open.set(None);
+                                            files.run(files.open_cloud(owner, id));
+                                        },
+                                    ).min_w_0(),
+                                ))),
+                        )
+                        .child(
+                            view().flex_row().flex_wrap().gap(zoom.size(8.0))
+                                .child(action_button("cloud-notes-prev", || "上一页", false,
+                                    move || page.get() == 0 || result.with(Option::is_none),
+                                    move || page.update(|page| *page = page.saturating_sub(1))))
+                                .child(action_button("cloud-notes-next", || "下一页", false,
+                                    move || !result.with(|result| matches!(result, Some(Ok(page)) if page.more)),
+                                    move || page.update(|page| *page = page.saturating_add(1))))
+                                .child(action_button("cloud-notes-close", || "关闭", false, || false, move || open.set(None)).element_ref(&close)),
+                        ),
+                ),
+        )
+}

@@ -26,6 +26,8 @@ pub enum Error {
     Expired,
     Denied,
     Browser,
+    NoteConflict,
+    NoteTooLarge,
     #[cfg(target_os = "linux")]
     TunnelUnavailable,
 }
@@ -39,6 +41,8 @@ impl Error {
             Self::Unauthorized | Self::Expired => "登录已过期，请重新登录。",
             Self::Denied => "GitHub 授权未完成，请重试。",
             Self::Browser => "无法打开系统浏览器，请重试。",
+            Self::NoteConflict => "云端已有新版本，当前草稿仍保留。",
+            Self::NoteTooLarge => "标题最多 120 字，正文最多 1 MiB。",
             #[cfg(target_os = "linux")]
             Self::TunnelUnavailable => "登录服务尚未启用远程浏览，请先配置 QUIC 隧道。",
         }
@@ -189,10 +193,10 @@ pub struct Session {
     pub token: String,
 }
 
-#[derive(Deserialize)]
-struct Profile {
-    id: i64,
-    login: String,
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub(crate) struct Profile {
+    pub id: i64,
+    pub login: String,
 }
 
 impl Api {
@@ -273,7 +277,7 @@ impl Api {
         Ok(Some(session))
     }
 
-    pub async fn user(&self, token: &str) -> Result<String, Error> {
+    pub async fn user(&self, token: &str) -> Result<Profile, Error> {
         let profile: Profile = decode(
             response(
                 self.client.get(self.url("/v1/me")).bearer_auth(token),
@@ -292,7 +296,73 @@ impl Api {
         {
             return Err(Error::InvalidResponse);
         }
-        Ok(profile.login)
+        Ok(profile)
+    }
+
+    pub async fn notes(
+        &self,
+        token: &str,
+        page: u32,
+    ) -> Result<workspace_protocol::NotePage, Error> {
+        let page: workspace_protocol::NotePage = decode_limited(
+            response(
+                self.client
+                    .get(self.url(&format!("/v1/notes?page={page}")))
+                    .bearer_auth(token),
+                StatusCode::OK,
+            )
+            .await?,
+            32 * 1024,
+        )
+        .await?;
+        if page.notes.len() > workspace_protocol::NOTE_PAGE_SIZE as usize
+            || page.notes.iter().any(|note| !valid_token(&note.id))
+        {
+            return Err(Error::InvalidResponse);
+        }
+        Ok(page)
+    }
+
+    pub async fn note(&self, token: &str, id: &str) -> Result<workspace_protocol::Note, Error> {
+        let note: workspace_protocol::Note = decode_limited(
+            response(
+                self.client
+                    .get(self.url(&format!("/v1/notes/{id}")))
+                    .bearer_auth(token),
+                StatusCode::OK,
+            )
+            .await?,
+            workspace_protocol::NOTE_JSON_LIMIT,
+        )
+        .await?;
+        if note.revision <= 0 || !note.text.valid() {
+            return Err(Error::InvalidResponse);
+        }
+        Ok(note)
+    }
+
+    pub async fn save_note(
+        &self,
+        token: &str,
+        id: &str,
+        note: &workspace_protocol::Note,
+    ) -> Result<i64, Error> {
+        let reply = self
+            .client
+            .put(self.url(&format!("/v1/notes/{id}")))
+            .bearer_auth(token)
+            .json(note)
+            .send()
+            .await
+            .map_err(|_| Error::Unavailable)?;
+        if reply.status() == StatusCode::CONFLICT {
+            return Err(Error::NoteConflict);
+        }
+        let revision: i64 = decode(expect_status(reply, StatusCode::OK)?).await?;
+        if note.revision.checked_add(1) != Some(revision) {
+            return Err(Error::InvalidResponse);
+        }
+        Ok(revision)
     }
 
     pub async fn revoke(&self, token: &str) -> Result<(), Error> {
@@ -384,10 +454,17 @@ fn expect_status(
     }
 }
 
-async fn decode<T: DeserializeOwned>(mut response: reqwest::Response) -> Result<T, Error> {
+async fn decode<T: DeserializeOwned>(response: reqwest::Response) -> Result<T, Error> {
+    decode_limited(response, 8192).await
+}
+
+async fn decode_limited<T: DeserializeOwned>(
+    mut response: reqwest::Response,
+    limit: usize,
+) -> Result<T, Error> {
     let mut body = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(|_| Error::Unavailable)? {
-        if body.len() + chunk.len() > 8192 {
+        if body.len() + chunk.len() > limit {
             return Err(Error::InvalidResponse);
         }
         body.extend_from_slice(&chunk);

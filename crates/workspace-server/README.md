@@ -1,14 +1,16 @@
-# Workspace 登录服务
+# Workspace 服务端
 
-本地浏览器通过 `dev-oauth.pages.dev` 完成 GitHub 授权。`workspace-server` 使用原生 Turso 文件保存账号和 Workspace 会话。从仓库根目录执行以下命令即可启动。
+本地浏览器通过 `dev-oauth.pages.dev` 完成 GitHub 授权。`workspace-server` 使用原生 Turso 文件保存账号、Workspace 会话和笔记。从仓库根目录执行以下命令即可启动。
 
 ```sh
 cargo run --release --locked -p workspace-server -- serve
 ```
 
-已将二进制放入 `PATH` 时，可以直接运行 `workspace-server serve`。首次启动会在 `~/.config/workspace/server/` 生成 `config.toml` 和 `auth.db`。若设置了绝对路径 `XDG_CONFIG_HOME`，则使用 `$XDG_CONFIG_HOME/workspace/server/`。重启会读取已有配置和数据库。使用 `WORKSPACE_DB_PATH` 指定其他数据库时，先对该路径运行 `workspace-server migrate`。
+已将二进制放入 `PATH` 时，可以直接运行 `workspace-server serve`。首次启动会在 `~/.config/workspace/server/` 生成 `config.toml` 和 `auth.db`。若设置了绝对路径 `XDG_CONFIG_HOME`，则使用 `$XDG_CONFIG_HOME/workspace/server/`。重启会读取已有配置和数据库。默认数据库会在启动时升级到版本 2，并保留现有会话。使用 `WORKSPACE_DB_PATH` 指定其他数据库时，先对该路径运行 `workspace-server migrate`。
 
 服务默认监听 `127.0.0.1:8789`。可在服务端配置文件中更改 `listen` 和 `public_origin`。环境变量 `WORKSPACE_LISTEN` 和 `WORKSPACE_PUBLIC_ORIGIN` 优先。使用 HTTPS 反向代理时，将 `public_origin` 设为外部访问地址，例如 `https://workspace.example.org`。在网关的 `ALLOWED_REDIRECT_URIS` 中登记该来源的完整 `/v1/auth/github/callback` 地址。本机回环地址由网关允许。反向代理的访问日志应省略回调查询参数。GitHub 密钥保存在网关。
+
+登录后的桌面可通过 `/v1/notes` 查询笔记标题，通过 `/v1/notes/{id}` 读写标题和正文。服务根据登录会话识别笔记所属的 GitHub 账户。保存要求版本匹配，以防较旧的草稿覆盖新版本。每篇笔记的标题最多 120 字，Markdown 正文最多 1 MiB。
 
 远程浏览默认关闭。要启用它，在服务端 `config.toml` 添加以下配置并重启服务。
 

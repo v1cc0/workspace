@@ -6,7 +6,7 @@ use nsh_core::prelude::*;
 use crate::browser::{self, TunnelStatus};
 use crate::{
     config,
-    session::{Api, Error, VaultError, network},
+    session::{Api, Error, Profile, VaultError, network},
     ui,
 };
 
@@ -16,7 +16,7 @@ enum Status {
     Waiting,
     SignedOut(&'static str),
     Failed(&'static str),
-    SignedIn(String, bool),
+    SignedIn(Profile, bool),
     Unverified,
     RetryLogout,
 }
@@ -28,8 +28,8 @@ impl Status {
                 (*message).into()
             }
             Self::Waiting => "请在系统浏览器完成 GitHub 授权。".into(),
-            Self::SignedIn(login, true) => format!("GitHub · @{login}"),
-            Self::SignedIn(login, false) => format!("GitHub · @{login} · 仅本次运行"),
+            Self::SignedIn(profile, true) => format!("GitHub · @{}", profile.login),
+            Self::SignedIn(profile, false) => format!("GitHub · @{} · 仅本次运行", profile.login),
             Self::Unverified => "暂时无法验证会话。服务恢复后会自动重试。".into(),
             Self::RetryLogout => "服务器未撤销会话，系统凭据也未删除。请重试。".into(),
         }
@@ -101,7 +101,7 @@ struct Credential {
 }
 
 #[derive(Clone, Copy)]
-struct Account {
+pub(crate) struct Account {
     api: Stored<Result<Api, Error>>,
     status: Signal<Status>,
     vault_error: Signal<Option<VaultError>>,
@@ -112,7 +112,7 @@ struct Account {
     tunnel_task: Stored<Option<Spawned<()>>>,
 }
 
-pub(crate) fn account_control() -> (impl IntoElement, impl Fn() -> ui::Feedback + Copy) {
+pub(crate) fn account_control() -> (impl IntoElement, impl Fn() -> ui::Feedback + Copy, Account) {
     let api = config::public_origin().and_then(|origin| Api::new(&origin));
     let status = signal(match &api {
         Ok(_) => Status::Busy("正在恢复登录…"),
@@ -189,7 +189,7 @@ pub(crate) fn account_control() -> (impl IntoElement, impl Fn() -> ui::Feedback 
         )
         .child(ui::account_menu(
             move || match status.get() {
-                Status::SignedIn(login, _) => format!("GitHub · @{login}"),
+                Status::SignedIn(profile, _) => format!("GitHub · @{}", profile.login),
                 other if other.has_session() => "GitHub 账户".into(),
                 _ => "主题".into(),
             },
@@ -200,19 +200,38 @@ pub(crate) fn account_control() -> (impl IntoElement, impl Fn() -> ui::Feedback 
             move || account.saving.get(),
             move || account.retry_save(),
         ));
-    (control, move || {
-        if account.saving.get() {
-            ui::Feedback {
-                message: "正在保存登录。如系统要求，请解锁钥匙串。",
-                error: None,
+    (
+        control,
+        move || {
+            if account.saving.get() {
+                ui::Feedback {
+                    message: "正在保存登录。如系统要求，请解锁钥匙串。",
+                    error: None,
+                }
+            } else {
+                status.with(|status| status.feedback(account.vault_error.get()))
             }
-        } else {
-            status.with(|status| status.feedback(account.vault_error.get()))
-        }
-    })
+        },
+        account,
+    )
 }
 
 impl Account {
+    pub fn notes_user(self) -> Option<i64> {
+        self.status.with(|status| match status {
+            Status::SignedIn(profile, _) => Some(profile.id),
+            _ => None,
+        })
+    }
+
+    pub fn notes_session(self) -> Option<(i64, Api, String)> {
+        Some((
+            self.notes_user()?,
+            self.api.get().ok()?,
+            self.credential.get()?.token,
+        ))
+    }
+
     fn press(self) {
         if self.saving.get_untracked() {
             return;
@@ -270,7 +289,7 @@ impl Account {
         self.status.set(Status::Busy("正在确认 GitHub 账号…"));
         let worker = api.clone();
         let candidate = token.clone();
-        let login = network(async move { worker.user(&candidate).await }).await?;
+        let profile = network(async move { worker.user(&candidate).await }).await?;
         self.status
             .set(Status::Busy("正在保存登录。如系统要求，请解锁钥匙串。"));
         let save_result = api.save(token.clone()).await;
@@ -279,7 +298,7 @@ impl Account {
         #[cfg(target_os = "linux")]
         self.open_tunnel(api, token.clone());
         self.credential.replace(Some(Credential { token, saved }));
-        self.status.set(Status::SignedIn(login, saved));
+        self.status.set(Status::SignedIn(profile, saved));
         Ok(())
     }
 
@@ -322,8 +341,8 @@ impl Account {
             return;
         }
         match result {
-            Ok(login) => {
-                self.status.set(Status::SignedIn(login, credential.saved));
+            Ok(profile) => {
+                self.status.set(Status::SignedIn(profile, credential.saved));
                 #[cfg(target_os = "linux")]
                 self.open_tunnel(api, credential.token);
             }

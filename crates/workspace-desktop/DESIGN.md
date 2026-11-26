@@ -2,9 +2,9 @@
 
 ## Scandinavian desktop
 
-A single top bar centers the page tabs, with the note filename on the left and account actions on the right. Press an inactive tab to switch pages. Press the selected tab to open its actions. The account menu controls light, dark and system appearance and keeps sign-out last. The bottom bar holds context on the left, scale in the center and errors on the right. The browser groups address, history and bookmarks above its page. The embedded page owns its colors.
+A single top bar centers the page tabs, with the editable note title on the left and account actions on the right. Press an inactive tab to switch pages. Press the selected tab to open its actions. The account menu controls light, dark and system appearance and keeps sign-out last. The bottom bar holds context on the left, scale in the center and errors on the right. The browser groups address, history and bookmarks above its page. The embedded page owns its colors.
 
-Notes open in a full-document Markdown editor. The Notes menu offers Render Note, Open, Save, Save As and Vim. The same render action returns to the source. Open and Save As use system file dialogs rooted at `notes/`. The top bar shows the filename and the bottom bar reports unsaved changes. Native confirmation protects the draft before replacing it or closing the window. UI text uses the system font and raw Markdown uses monospace. Window zoom scales the chrome, document and web page.
+Notes open in a full-document Markdown editor. The Notes menu offers Render Note, Open, Save, Save As and Vim. The same render action returns to the source. Open and Save As use system file dialogs rooted at `notes/`. The title is a single-line field in the top bar. The bottom bar reports cloud save progress and errors. The Notes menu includes New Note and Open Cloud Note, with a keyboard-dismissible picker. Opening a local Markdown file imports it into the active account. Native confirmation protects the draft before replacing it or closing the window. UI text uses the system font and raw Markdown uses monospace. Window zoom scales the chrome, document and web page.
 
 The Browse tab opens the sites menu when selected. The page has one row for history and address controls. The bottom-right error button opens an anchored panel showing each current diagnostic and the next action.
 
@@ -17,7 +17,9 @@ The Browse tab opens the sites menu when selected. The page has one row for hist
 | Keychain unlock | The system displays its own prompt. Workspace shows a status update while waiting | System setting |
 | Error details opens or closes | 120 ms opacity transition, ease-out. Focus enters on Close. Escape returns focus to the trigger | Immediate |
 | Open, Save and Save As | Existing button transition and focus ring. System file and discard dialogs use platform motion and focus | App button transition is immediate. System dialogs follow the platform |
-| New file, saved or failed save | Immediate filename, status and document update. No animation during edits. No spinner, drag or new layout transition | Same |
+| Title focus and cloud save | Existing 120 ms field border transition and immediate focus ring. Status changes in place after editing pauses | Immediate |
+| New note or cloud selection | The document and title change together. The native dialog owns focus and Escape dismissal | Native dialog follows platform settings |
+| Selected tab underline | The existing follow spring moves the pink underline between tabs. The hover and menu fills end above the underline | Immediate |
 
 Linux captures in `.nsh/workspace-07-*.png` check light and dark appearance, compact navigation, menu focus and the three status positions. The 800×600 capture at 150% shows the error wrapping on the right without shifting the zoom value. Keyboard testing checked `Alt+↓`, menu navigation, appearance switching and focus return. Complete screen-reader navigation and transition timing remain open.
 
@@ -26,6 +28,8 @@ The notes toolbar matches the button radii, type, spacing, alignment and colors 
 The Linux window at 800×600 shows the centered tabs, note actions, single browser toolbar, and error popover at 100% and 160%. The right-side controls wrap at high scale when they need more width. The light and dark captures in `.nsh/compact-*.png` show consistent menu and popover radii, legible type, aligned content edges, and distinct selected and disabled states. Escape and the Close button dismiss the error details. The native test checked the trigger’s expanded state and the captures show its focus ring after dismissal. Exact hover and press timing and a screen-reader pass for the new controls remain open.
 
 The standalone Linux app restores the scale before the first layout. The native status label measures 65×16 points at 100% and 84×21 points at the restored 130%. The status bar reports a failed configuration write and the zoom shortcut still updates the window.
+
+Linux GTK captures at 800×600 show the editable title, cloud picker and pink tab underline (`.nsh/cloud-notes-*.png`). Light at 100% and dark at 160% preserve the theme radii, text hierarchy, header alignment and editor insets. The underline stays visible when the tab is hovered or its menu is open. The title has a visible focus ring. The cloud picker shows disabled pagination and dismisses on Escape. Native testing used an isolated account and verified opening a saved note. Exact transition timing and a full screen-reader pass remain open.
 
 ## Earlier NSH 0.6 baseline
 

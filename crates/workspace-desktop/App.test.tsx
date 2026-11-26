@@ -1,6 +1,7 @@
 import { expect, open, test } from "nsh/test";
 
 const editor = "id:markdown-editor";
+const title = "id:note-title";
 const status = (texts: string[], value: string) => texts.some((text) => text.includes(value));
 const content = "# 新笔记\n\n中文实时预览\n\n| 列名 |\n| --- |\n| 内容 |\n\n~~已删除~~\n\n```rust\nlet value = 1;\n```\n";
 
@@ -81,8 +82,23 @@ test("centered tabs switch pages on the first press and open the menu on the sec
   await app.waitFor(editor);
 });
 
+test("editing the title keeps the same draft across page switches and protects it on close", async () => {
+  const app = await open(".", { platform: "linux", reducedMotion: true });
+  await app.type(title, "会议记录🙂");
+  await app.waitUntil(() => status(app.texts(), "有未保存的修改"));
+  await app.press("id:tab-browser");
+  expect(app.shows(title)).toBe(false);
+  await app.press("id:tab-notes");
+  expect(app.value(title)).toBe("会议记录🙂");
+  expect(app.value(editor)?.startsWith("# 中文笔记")).toBe(true);
+  app.onDialog(() => "继续编辑");
+  await app.window("main").pressClose();
+  expect(app.value(title)).toBe("会议记录🙂");
+});
+
 test("arrow navigation switches tabs and Enter opens the selected menu", async () => {
   const app = await open(".", { platform: "linux", reducedMotion: true });
+  await app.keyboard.press("tab");
   await app.keyboard.press("tab");
   await app.keyboard.press("enter");
   await app.waitFor("id:note-render");
@@ -113,13 +129,16 @@ test("Ctrl zoom is bounded and resets while the editor has focus", async () => {
   await app.waitFor("text:缩放 110%");
   for (let i = 0; i < 6; i++) await app.keyboard.press("ctrl+=");
   await app.waitFor("text:缩放 160%");
-  const filename = app.layout("id:note-filename")!;
+  const titleField = app.layout(title)!;
   const notes = app.layout("id:tab-notes")!;
   const browse = app.layout("id:tab-browser")!;
   const account = app.layout("id:account-menu")!;
   const windowWidth = app.layout("id:workspace-status")!.width;
   expect(Math.abs((notes.x + browse.x + browse.width - windowWidth) / 2)).toBeLessThan(2);
-  expect(filename.x + filename.width).toBeLessThan(notes.x);
+  expect(titleField.x + titleField.width).toBeLessThan(notes.x);
+  const underline = app.layout("id:tab-underline")!;
+  expect(underline.y).toBeGreaterThan(notes.y + notes.height);
+  expect(underline.height).toBe(2);
   expect(account.x + account.width).toBeLessThan(windowWidth);
   await app.keyboard.press("ctrl+-");
   await app.waitFor("text:缩放 150%");

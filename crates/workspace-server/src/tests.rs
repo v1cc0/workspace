@@ -321,6 +321,116 @@ async fn initializes_default_files_and_preserves_existing_settings() {
 }
 
 #[tokio::test]
+async fn notes_upgrade_and_persist_per_account_without_overwriting_newer_edits() {
+    use workspace_protocol::{Note, NotePage, NoteText};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("auth.db");
+    let mut db = open(path.to_str().unwrap()).await.unwrap();
+    db.execute_batch(include_str!("schema.sql")).await.unwrap();
+    let first_user = random_token().unwrap();
+    let second_user = random_token().unwrap();
+    for (user, token) in [(42_i64, &first_user), (43, &second_user)] {
+        db.execute("INSERT INTO users VALUES (?1, 'octocat')", [user])
+            .await
+            .unwrap();
+        db.execute(
+            "INSERT INTO sessions VALUES (?1, ?2, ?3)",
+            params![digest(token), user, now() + 300],
+        )
+        .await
+        .unwrap();
+    }
+    migrate(&mut db).await.unwrap();
+    migrate(&mut db).await.unwrap();
+    let server = TestServer::start(db, Url::parse(GATEWAY).unwrap()).await;
+    let id = random_token().unwrap();
+    let url = server.url(&format!("/v1/notes/{id}"));
+    let note = Note {
+        revision: 0,
+        text: NoteText {
+            title: "中文笔记".into(),
+            markdown: "中文正文🙂
+"
+            .repeat(800),
+        },
+    };
+    let put = |token: &str, note: &Note| server.http.put(url.clone()).bearer_auth(token).json(note);
+    let get = |token: &str| server.http.get(url.clone()).bearer_auth(token);
+    assert_eq!(
+        server.http.get(url.clone()).send().await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let saved = put(&first_user, &note).send().await.unwrap();
+    assert_eq!(saved.status(), StatusCode::OK);
+    assert_eq!(saved.json::<i64>().await.unwrap(), 1);
+    let retry = put(&first_user, &note).send().await.unwrap();
+    assert_eq!(retry.json::<i64>().await.unwrap(), 1);
+    assert_eq!(
+        get(&second_user).send().await.unwrap().status(),
+        StatusCode::NOT_FOUND
+    );
+
+    let updated = Note {
+        revision: 1,
+        text: NoteText {
+            title: "新标题".into(),
+            markdown: note.text.markdown.clone(),
+        },
+    };
+    assert_eq!(
+        put(&second_user, &updated).send().await.unwrap().status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        put(&first_user, &updated)
+            .send()
+            .await
+            .unwrap()
+            .json::<i64>()
+            .await
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        put(&first_user, &note).send().await.unwrap().status(),
+        StatusCode::CONFLICT
+    );
+    for (token, expected) in [(&first_user, 1), (&second_user, 0)] {
+        let page = server
+            .http
+            .get(server.url("/v1/notes"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(page.headers()[header::CACHE_CONTROL], "no-store");
+        let page = page.json::<NotePage>().await.unwrap();
+        assert_eq!(page.notes.len(), expected);
+        if let Some(head) = page.notes.first() {
+            assert_eq!(head.id, id);
+            assert_eq!(head.title, "新标题");
+        }
+    }
+    drop(server);
+    let db = open(path.to_str().unwrap()).await.unwrap();
+    let server = TestServer::start(db, Url::parse(GATEWAY).unwrap()).await;
+    let result = server
+        .http
+        .get(server.url(&format!("/v1/notes/{id}")))
+        .bearer_auth(&first_user)
+        .send()
+        .await
+        .unwrap()
+        .json::<Note>()
+        .await
+        .unwrap();
+    assert_eq!(result.revision, 2);
+    assert_eq!(result.text.title, updated.text.title);
+    assert_eq!(result.text.markdown, updated.text.markdown);
+}
+
+#[tokio::test]
 async fn quic_checks_certificate_session_and_egress_and_closes_at_logout() {
     use quinn::Endpoint;
     use rustls::{RootCertStore, pki_types::PrivateKeyDer};

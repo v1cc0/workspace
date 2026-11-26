@@ -22,6 +22,7 @@ use tokio::{net::TcpListener, sync::Mutex};
 use turso::{Builder, Connection, IntoParams, Row, params, transaction::TransactionBehavior};
 
 mod config;
+mod notes;
 mod tunnel;
 
 const GATEWAY: &str = "https://dev-oauth.pages.dev/";
@@ -29,11 +30,12 @@ const START: &str = "/v1/auth/github/start";
 const CALLBACK: &str = "/v1/auth/github/callback";
 const FLOW_TTL: i64 = 5 * 60;
 const SESSION_TTL: i64 = 7 * 24 * 60 * 60;
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
 type StartupResult<T> = Result<T, Box<dyn std::error::Error>>;
 type ApiResult<T> = Result<T, ApiError>;
 
+#[derive(Debug)]
 struct ApiError(StatusCode, &'static str);
 
 impl IntoResponse for ApiError {
@@ -91,6 +93,7 @@ impl App {
             .route("/health/live", get(|| async { StatusCode::NO_CONTENT }))
             .route("/health/ready", get(ready))
             .layer(DefaultBodyLimit::max(4096))
+            .merge(notes::routes())
             .layer(map_response(|mut response: Response| async move {
                 response
                     .headers_mut()
@@ -145,7 +148,7 @@ async fn main() -> StartupResult<()> {
         return Err("run workspace-server migrate before serve for a custom database".into());
     }
     let mut db = open(path_str).await?;
-    if use_default_db && schema_version(&db).await? == 0 {
+    if use_default_db && schema_version(&db).await? < SCHEMA_VERSION {
         migrate(&mut db).await?;
     }
     if schema_version(&db).await? != SCHEMA_VERSION {
@@ -172,7 +175,7 @@ async fn main() -> StartupResult<()> {
             dir.join("config.toml").display()
         );
     }
-    eprintln!("Workspace authentication API listening on {listen}");
+    eprintln!("Workspace API listening on {listen}");
     axum::serve(listener, app.routes()).await?;
     Ok(())
 }
@@ -226,8 +229,11 @@ async fn migrate(db: &mut Connection) -> StartupResult<()> {
             }
             tx.execute_batch(include_str!("schema.sql")).await?;
         }
-        SCHEMA_VERSION => {}
+        1 | SCHEMA_VERSION => {}
         _ => return Err("unsupported database schema version".into()),
+    }
+    if schema_version(&tx).await? == 1 {
+        tx.execute_batch(include_str!("notes.sql")).await?;
     }
     tx.commit().await?;
     Ok(())

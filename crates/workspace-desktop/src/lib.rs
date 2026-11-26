@@ -52,7 +52,7 @@ fn workspace(persist_scale: bool) -> impl IntoElement {
     let zoom = ui::Zoom::install(persist_scale);
     let draft = signal(SAMPLE.to_owned());
     let browser_mode = signal(false);
-    let (account, account_status) = account::account_control();
+    let (account, account_status, account_state) = account::account_control();
     #[cfg(target_os = "linux")]
     let (browser, sites_menu, browser_status) = browser::browser_view(browser_mode);
     #[cfg(not(target_os = "linux"))]
@@ -66,13 +66,11 @@ fn workspace(persist_scale: bool) -> impl IntoElement {
         on_key_with("alt+1", options, move |_| browser_mode.set(false));
         on_key_with("alt+2", options, move |_| browser_mode.set(true));
     }
-    let (editor, note_actions, filename, notes_status) = ui::notes(draft, browser_mode);
-    let left = view().flex_1().min_w_0().child(
-        view()
-            .min_w_0()
-            .child(filename)
-            .style_when(move || browser_mode.get(), |s| s.hidden()),
-    );
+    let (editor, note_actions, title, notes_status) = ui::notes(draft, browser_mode, account_state);
+    let left = view()
+        .flex_1()
+        .min_w_0()
+        .child(title.style_when(move || browser_mode.get(), |s| s.hidden()));
     let navigation = ui::navigation_tabs(
         browser_mode,
         note_actions,

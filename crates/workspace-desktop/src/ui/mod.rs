@@ -1,11 +1,12 @@
 mod note_files;
+mod note_picker;
 mod notes;
 mod vim;
 
 use nsh_base::{button, input, menu, menu_item, menu_separator, popover, theme};
 use nsh_core::{
     LayoutTransition,
-    element::{ElementRef, Spring},
+    element::{ElementRef, SharedString, Spring},
     geometry::Axis,
     keymap::When,
     platform::Appearance,
@@ -106,25 +107,26 @@ pub(crate) fn navigation_tabs(
         .flex_shrink_0()
         .flex_row()
         .gap(zoom.size(4.0))
-        .child(
-            view()
-                .absolute()
-                .bottom_0()
-                .h(px(2.0))
-                .bg(move || theme().primary)
-                .pointer_events(PointerEvents::None)
-                .accessibility_elements_hidden(true)
-                .follow(move || Some(refs[usize::from(selected.get())]))
-                .follow_transition(move || {
-                    (!reduce_motion()).then_some(LayoutTransition::spring(
-                        Spring::new(280.0).damping_ratio(0.85),
-                    ))
-                }),
-        )
+        .pb(px(4.0))
         .child(nav_tab("tab-notes", "笔记", false, selected, refs, notes));
     #[cfg(target_os = "linux")]
     let navigation = navigation.child(nav_tab("tab-browser", "浏览", true, selected, refs, sites));
-    navigation
+    navigation.child(
+        view()
+            .absolute()
+            .bottom_0()
+            .h(px(2.0))
+            .test_id("tab-underline")
+            .bg(move || theme().color("tab-underline").expect("Workspace tab token"))
+            .pointer_events(PointerEvents::None)
+            .accessibility_elements_hidden(true)
+            .follow(move || Some(refs[usize::from(selected.get())]))
+            .follow_transition(move || {
+                (!reduce_motion()).then_some(LayoutTransition::spring(
+                    Spring::new(280.0).damping_ratio(0.85),
+                ))
+            }),
+    )
 }
 
 fn nav_tab(
@@ -192,8 +194,9 @@ fn nav_tab(
                 .element_ref(&refs[usize::from(browser)])
                 .on_focus(move || focused.set(true))
                 .on_blur(move || focused.set(false))
-                .px(zoom.size(14.0))
-                .min_h(zoom.size(36.0))
+                .px(zoom.size(12.0))
+                .min_h(zoom.size(32.0))
+                .justify_center()
                 .rounded(move || Length::from(px(theme().radius.0 * zoom.factor())))
                 .hover(|style| style.bg(move || theme().muted))
                 .active(|style| style.bg(move || theme().accent))
@@ -227,9 +230,9 @@ fn nav_tab(
         .children(items)
 }
 
-pub(crate) fn action_button(
+pub(crate) fn action_button<L: Into<SharedString>>(
     id: &'static str,
-    label: impl Fn() -> &'static str + Copy + 'static,
+    label: impl Fn() -> L + Copy + 'static,
     primary: bool,
     disabled: impl Fn() -> bool + 'static,
     press: impl Fn() + 'static,
@@ -280,13 +283,18 @@ pub(crate) fn action_button(
         .transition_colors()
         .duration(duration)
         .ease_out()
-        .child(text(label).text_size(zoom.size(13.0)).text_color(move || {
-            if primary {
-                theme().primary_foreground
-            } else {
-                theme().foreground
-            }
-        }))
+        .child(
+            text(move || label().into())
+                .truncate()
+                .text_size(zoom.size(13.0))
+                .text_color(move || {
+                    if primary {
+                        theme().primary_foreground
+                    } else {
+                        theme().foreground
+                    }
+                }),
+        )
 }
 
 pub(crate) fn browser_address(
@@ -309,6 +317,24 @@ pub(crate) fn browser_address(
         .min_h(zoom.size(32.0))
         .px(zoom.size(12.0))
         .text_size(zoom.size(14.0))
+}
+
+fn title_field() -> nsh_core::element::Input {
+    let zoom = Zoom::current();
+    field()
+        .bg(move || theme().background)
+        .border_color(move || theme().background)
+        .hover(|s| s.bg(move || theme().muted))
+        .w_full()
+        .min_w_0()
+        .max_w(zoom.size(220.0))
+        .min_h(zoom.size(32.0))
+        .px(zoom.size(6.0))
+        .text_size(zoom.size(14.0))
+        .max_length(workspace_protocol::NOTE_TITLE_LIMIT)
+        .label("笔记标题")
+        .placeholder("未命名笔记")
+        .test_id("note-title")
 }
 
 fn field() -> nsh_core::element::Input {
