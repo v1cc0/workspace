@@ -117,11 +117,7 @@ pub(crate) fn navigation_tabs(
             .bottom_0()
             .h(px(2.0))
             .test_id("tab-underline")
-            .bg(|| {
-                theme()
-                    .color("tab-underline")
-                    .unwrap_or(AdaptiveColor::rgb(0xF511B6, 0xF511B6))
-            })
+            .bg(active_underline)
             .pointer_events(PointerEvents::None)
             .accessibility_elements_hidden(true)
             .follow(move || Some(refs[usize::from(selected.get())]))
@@ -327,10 +323,11 @@ pub(crate) fn browser_address(
 
 fn title_field() -> nsh_core::element::Input {
     let zoom = Zoom::current();
-    field()
+    note_field()
         .bg(move || theme().background)
-        .border_color(move || theme().background)
         .hover(|s| s.bg(move || theme().muted))
+        .font_weight(nsh_core::element::FontWeight::BOLD)
+        .italic()
         .w_full()
         .min_w_0()
         .max_w(zoom.size(220.0))
@@ -343,14 +340,31 @@ fn title_field() -> nsh_core::element::Input {
         .test_id("note-title")
 }
 
-fn field() -> nsh_core::element::Input {
-    let zoom = Zoom::current();
+fn active_underline() -> AdaptiveColor {
+    theme()
+        .color("active-underline")
+        .unwrap_or(AdaptiveColor::rgb(0xF511B6, 0xF511B6))
+}
+
+fn text_input() -> nsh_core::element::Input {
     input()
         .text_color(move || theme().foreground)
         .placeholder_color(|| color(theme().muted_foreground))
         .caret_color(|| color(theme().primary))
         .selection_color(|| color(theme().selection()))
         .bg(move || theme().muted)
+}
+
+fn note_field() -> nsh_core::element::Input {
+    text_input()
+        .border_b(px(2.0))
+        .border_b_color(AdaptiveColor::TRANSPARENT)
+        .focus(|s| s.border_b_color(active_underline))
+}
+
+fn field() -> nsh_core::element::Input {
+    let zoom = Zoom::current();
+    text_input()
         .border_1()
         .border_color(move || theme().input)
         .rounded(move || Length::from(px(theme().radius.0 * zoom.factor())))

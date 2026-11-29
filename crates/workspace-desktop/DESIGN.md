@@ -17,7 +17,8 @@ The Browse tab opens the sites menu when selected. The page has one row for hist
 | Keychain unlock | The system displays its own prompt. Workspace shows a status update while waiting | System setting |
 | Error details opens or closes | 120 ms opacity transition, ease-out. Focus enters on Close. Escape returns focus to the trigger | Immediate |
 | Open, Save and Save As | Existing button transition and focus ring. System file and discard dialogs use platform motion and focus | App button transition is immediate. System dialogs follow the platform |
-| Title focus and cloud save | Existing 120 ms field border transition and immediate focus ring. Status changes in place after editing pauses | Immediate |
+| Title and editor focus | A full-width pink underline appears immediately for pointer and keyboard focus. Cloud save status changes in place after editing pauses | Same |
+| Mermaid preview | The preview shows a status while the diagram renders. It replaces the status with the diagram or its source and an error message | Same |
 | New note or cloud selection | The document and title change together. The native dialog owns focus and Escape dismissal | Native dialog follows platform settings |
 | Selected tab underline | The existing follow spring moves the pink underline between tabs. The hover and menu fills end above the underline | Immediate |
 
@@ -30,6 +31,8 @@ The Linux window at 800×600 shows the centered tabs, note actions, single brows
 The standalone Linux app restores the scale before the first layout. The native status label measures 65×16 points at 100% and 84×21 points at the restored 130%. The status bar reports a failed configuration write and the zoom shortcut still updates the window.
 
 Linux GTK captures at 800×600 show the editable title, cloud picker and pink tab underline (`.nsh/cloud-notes-*.png`). Light at 100% and dark at 160% preserve the theme radii, text hierarchy, header alignment and editor insets. The underline stays visible when the tab is hovered or its menu is open. The title has a visible focus ring. The cloud picker shows disabled pagination and dismisses on Escape. Native testing used an isolated account and verified opening a saved note. Exact transition timing and a full screen-reader pass remain open.
+
+Linux GTK captures in `.nsh/mermaid-{title,editor,preview}-{light,dark}.png` show square field edges, bold italic titles, aligned insets and readable diagrams. Pixel checks confirmed the two-point pink underline spans the focused field in both appearances. Native input tests covered editing, opening the preview and returning to the same source. The compositor supplied a 1920×2120 viewport. The related menu hover and pressed styles were not re-tested, and complete screen-reader navigation remains open.
 
 ## Earlier NSH 0.6 baseline
 

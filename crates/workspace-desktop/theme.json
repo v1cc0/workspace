@@ -3,7 +3,7 @@
   "cssVars": {
     "theme": {
       "radius": "0.375rem",
-      "tab-underline": "#F511B6"
+      "active-underline": "#F511B6"
     },
     "light": {
       "background": "#ffffff",

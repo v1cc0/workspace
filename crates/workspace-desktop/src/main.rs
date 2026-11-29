@@ -50,7 +50,7 @@ fn standalone_root_starts_with_the_pink_tab_underline() {
     assert_eq!(
         workspace_root()
             .tokens_ref()
-            .and_then(|tokens| tokens.color("tab-underline")),
+            .and_then(|tokens| tokens.color("active-underline")),
         Some(AdaptiveColor::rgb(0xF511B6, 0xF511B6)),
     );
 }

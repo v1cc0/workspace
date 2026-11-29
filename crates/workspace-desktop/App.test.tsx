@@ -3,7 +3,7 @@ import { expect, open, test } from "nsh/test";
 const editor = "id:markdown-editor";
 const title = "id:note-title";
 const status = (texts: string[], value: string) => texts.some((text) => text.includes(value));
-const content = "# 新笔记\n\n中文实时预览\n\n| 列名 |\n| --- |\n| 内容 |\n\n~~已删除~~\n\n```rust\nlet value = 1;\n```\n";
+const content = "# 新笔记\n\n中文实时预览\n\n| 列名 |\n| --- |\n| 内容 |\n\n~~已删除~~\n\n```rust\nlet value = 1;\n```\n\n```mermaid\nflowchart LR\n  A[Start] --> B[Done]\n```\n\n~~~mermaid\nsequenceDiagram\n  Alice->>Bob: Hello\n~~~\n\n```mermaid\ninvalid diagram\n```\n\n![封面](https://example.com/cover.png)\n";
 
 test("notes render on demand and return to the unchanged Markdown source", async () => {
   const app = await open(".", { width: 1100, height: 760, platform: "linux", reducedMotion: true });
@@ -16,6 +16,11 @@ test("notes render on demand and return to the unchanged Markdown source", async
   await app.press("id:note-render");
   await app.waitFor("id:markdown-document >> text:列名");
   await app.waitFor("id:markdown-document >> text:中文实时预览");
+  await app.waitFor("text:let value = 1;");
+  await app.waitUntil(() => app.count("id:mermaid-diagram") === 2);
+  await app.waitFor("无法渲染 Mermaid 图表，请检查源码。");
+  await app.waitFor("invalid diagram");
+  await app.waitFor("[图片预览已关闭]");
   expect(app.shows(editor)).toBe(false);
   await app.press("id:tab-notes");
   await app.press("id:note-render");

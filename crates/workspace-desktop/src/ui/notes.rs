@@ -1,8 +1,19 @@
-use nsh_base::{text_view, theme};
-use nsh_core::{element::Selection, keymap::When, prelude::*};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use mermaid_rs_renderer::{RenderOptions, Theme};
+use nsh_base::{
+    text_view,
+    text_view::{CustomNode, MarkdownExtension, TextViewPart as Part, TextViewParts},
+    theme,
+};
+use nsh_core::{
+    element::{ImageSrc, Selection, blocking},
+    geometry::{Points, Size},
+    keymap::When,
+    prelude::*,
+};
 
 use super::{
-    Feedback, Zoom, field, menu_action, note_files::NoteFiles, note_picker, status_text,
+    Feedback, Zoom, menu_action, note_field, note_files::NoteFiles, note_picker, status_text,
     title_field, vim,
 };
 use crate::account::Account;
@@ -176,7 +187,7 @@ pub(crate) fn notes(
                     draft,
                     editor,
                 );
-                field()
+                note_field()
                     .element_ref(&editor)
                     .value(move || draft.get())
                     .on_change(move |value: &str| files.change_draft(value))
@@ -218,7 +229,6 @@ pub(crate) fn notes(
 
 fn preview(markdown: String) -> impl IntoElement {
     let zoom = Zoom::current();
-    use nsh_base::text_view::{TextViewPart as Part, TextViewParts};
     let mut parts = TextViewParts::new();
     for (part, size, leading) in [
         (Part::Root, 15.0, 1.7),
@@ -239,9 +249,72 @@ fn preview(markdown: String) -> impl IntoElement {
     provide_context(parts);
     text_view()
         .markdown(markdown)
+        .extensions(vec![MarkdownExtension::language("mermaid", "mermaid")])
+        .render_custom(|node: &CustomNode| mermaid_preview(node.text.clone()))
         .render_image(|_: &nsh_base::text_view::Image| {
             text("[图片预览已关闭]").text_color(move || theme().muted_foreground)
         })
         .w_full()
         .text_color(move || theme().foreground)
+}
+
+fn mermaid_preview(source: String) -> impl IntoElement {
+    let zoom = Zoom::current();
+    let input = source.clone();
+    let diagram = resource(
+        move || Some((input.clone(), dark())),
+        |(input, dark), _| async move {
+            blocking(move || render_mermaid(&input, dark))
+                .await
+                .ok()
+                .flatten()
+                .ok_or(())
+        },
+    );
+    dynamic(move || {
+        if let Some((src, size)) = diagram.get() {
+            image(src)
+                .w(zoom.size(size.width.0))
+                .max_w(relative(1.0))
+                .aspect_ratio(size.width.0 / size.height.0)
+                .label("Mermaid 图表")
+                .test_id("mermaid-diagram")
+                .into_element()
+        } else if diagram.error().is_some() {
+            view()
+                .child(text("无法渲染 Mermaid 图表，请检查源码。"))
+                .child(
+                    scroll()
+                        .horizontal()
+                        .child(text(source.clone()).font_family(nsh_core::element::FONT_MONO)),
+                )
+                .into_element()
+        } else {
+            text("正在渲染 Mermaid 图表…")
+                .text_color(move || theme().muted_foreground)
+                .into_element()
+        }
+    })
+}
+
+fn render_mermaid(source: &str, dark: bool) -> Option<(ImageSrc, Size<Points>)> {
+    // shortcut: render blocks up to 16 KiB, revisit when the renderer can limit layout work.
+    if source.len() > 16 * 1024 {
+        return None;
+    }
+    let options = if dark {
+        RenderOptions {
+            theme: Theme::dark(),
+            ..RenderOptions::default()
+        }
+    } else {
+        RenderOptions::default()
+    };
+    let svg =
+        std::panic::catch_unwind(|| mermaid_rs_renderer::render_with_options(source, options))
+            .ok()?
+            .ok()?;
+    let size = nsh_core::svg::size(svg.as_bytes()).ok()?;
+    let uri = format!("data:image/svg+xml;base64,{}", STANDARD.encode(svg));
+    Some((ImageSrc::from(uri).size(size), size))
 }
