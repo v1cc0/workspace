@@ -4,7 +4,7 @@
 
 A single top bar centers the page tabs, with the editable note title on the left and account actions on the right. Press an inactive tab to switch pages. Press the selected tab to open its actions. The account menu controls light, dark and system appearance and keeps sign-out last. The bottom bar holds context on the left, scale in the center and errors on the right. The browser groups address, history and bookmarks above its page. The embedded page owns its colors.
 
-Notes open in a full-document Markdown editor. The Notes menu offers Render Note, Open, Save, Save As and Vim. The same render action returns to the source. Open and Save As use system file dialogs rooted at `notes/`. The title is a single-line field in the top bar. The bottom bar reports cloud save progress and errors. The Notes menu includes New Note and Open Cloud Note, with a keyboard-dismissible picker. Opening a local Markdown file imports it into the active account. Native confirmation protects the draft before replacing it or closing the window. UI text uses the system font and raw Markdown uses monospace. Window zoom scales the chrome, document and web page.
+Notes open in a full-document Markdown editor. The Notes menu offers Render Note, Open, Save, Save As and Vim. The same render action returns to the source. The system folder chooser imports Markdown into the active account's local library. Open Cloud Note and Open Local Note share the keyboard-dismissible picker. The title is a single-line field in the top bar. The bottom bar reports import results and save errors. Native confirmation protects the draft before replacing it or closing the window. UI text uses the system font and raw Markdown uses monospace. Window zoom scales the chrome, document and web page.
 
 The Browse tab opens the sites menu when selected. The page has one row for history and address controls. The bottom-right error button opens an anchored panel showing each current diagnostic and the next action.
 
@@ -16,8 +16,9 @@ The Browse tab opens the sites menu when selected. The page has one row for hist
 | Account and selected-tab menus | 120 ms opacity transition, ease-out. The menu owns dismissal and focus return | Immediate |
 | Keychain unlock | The system displays its own prompt. Workspace shows a status update while waiting | System setting |
 | Error details opens or closes | 120 ms opacity transition, ease-out. Focus enters on Close. Escape returns focus to the trigger | Immediate |
-| Open, Save and Save As | Existing button transition and focus ring. System file and discard dialogs use platform motion and focus | App button transition is immediate. System dialogs follow the platform |
+| Open, Import, Save and Save As | Existing button transition and focus ring. System file, folder and discard dialogs use platform motion and focus. Import counts update in the status bar | App button and status updates are immediate. System dialogs follow the platform |
 | Title and editor focus | A full-width pink underline appears immediately for pointer and keyboard focus. Cloud save status changes in place after editing pauses | Same |
+| Save as PDF | Existing save dialog and status bar show export progress, completion or error | System dialogs follow the platform. Status updates are immediate |
 | Mermaid preview | The preview shows a status while the diagram renders. It replaces the status with the diagram or its source and an error message | Same |
 | New note or cloud selection | The document and title change together. The native dialog owns focus and Escape dismissal | Native dialog follows platform settings |
 | Selected tab underline | The existing follow spring moves the pink underline between tabs. The hover and menu fills end above the underline | Immediate |

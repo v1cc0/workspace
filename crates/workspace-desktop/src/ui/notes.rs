@@ -61,10 +61,14 @@ pub(crate) fn notes(
     });
 
     effect(move || {
-        if picker
-            .get()
-            .is_some_and(|owner| account.notes_user() != Some(owner) || browser.get())
-        {
+        if picker.get().is_some_and(|(owner, local)| {
+            let current = if local {
+                account.local_user()
+            } else {
+                account.notes_user()
+            };
+            current != Some(owner) || browser.get()
+        }) {
             picker.set(None);
         }
     });
@@ -98,25 +102,37 @@ pub(crate) fn notes(
             "note-open-cloud",
             || "打开云端笔记",
             move || files.busy.get() || account.notes_user().is_none(),
-            move || picker.set(account.notes_user()),
+            move || picker.set(account.notes_user().map(|user| (user, false))),
+        ),
+        menu_action(
+            "note-open-local",
+            || "打开本机笔记",
+            move || files.busy.get() || account.local_user().is_none(),
+            move || picker.set(account.local_user().map(|user| (user, true))),
         ),
         menu_action(
             "note-recover",
             || "恢复待同步笔记",
-            move || files.busy.get() || account.notes_user().is_none(),
+            move || files.busy.get() || account.local_user().is_none(),
             move || files.run(files.recover(false)),
         ),
         menu_action(
             "note-open",
             move || {
-                if account.notes_user().is_some() {
-                    "导入 Markdown 文件"
+                if account.local_user().is_some() {
+                    "导入 Markdown 文件目录"
                 } else {
                     "打开 Markdown 文件"
                 }
             },
             move || files.busy.get(),
-            move || files.run(files.open()),
+            move || {
+                if account.local_user().is_some() {
+                    files.run(files.import_directory());
+                } else {
+                    files.run(files.open());
+                }
+            },
         ),
         menu_action("note-save", || "保存", move || files.busy.get(), save),
         menu_action(
@@ -124,6 +140,12 @@ pub(crate) fn notes(
             || "另存为 Markdown",
             move || files.busy.get() || !files.can_export(),
             move || files.run(files.save(true)),
+        ),
+        menu_action(
+            "note-save-pdf",
+            || "另存为 PDF",
+            move || files.busy.get(),
+            move || files.run(files.save_pdf()),
         ),
         menu_action(
             "vim-mode",
@@ -154,12 +176,7 @@ pub(crate) fn notes(
         .min_h_0()
         .gap(zoom.size(8.0))
         .child(when(
-            move || {
-                picker
-                    .get()
-                    .is_some_and(|owner| account.notes_user() == Some(owner))
-                    && !browser.get()
-            },
+            move || picker.get().is_some() && !browser.get(),
             move || note_picker::picker(account, picker, files),
         ))
         .child(when(

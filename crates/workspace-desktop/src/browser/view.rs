@@ -77,7 +77,10 @@ pub(crate) fn browser_view(
             (_, PageStatus::Failed(error)) => Some(error),
             _ => None,
         };
-        Feedback { message, error }
+        Feedback {
+            message: message.into(),
+            error,
+        }
     };
     effect(move || {
         if selected.get() {

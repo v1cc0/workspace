@@ -17,7 +17,7 @@ const DEFAULT_ORIGIN: &str = "http://127.0.0.1:8789";
 pub(crate) const DEFAULT_WINDOW_SCALE: i32 = 100;
 pub(crate) const WINDOW_SCALE_RANGE: RangeInclusive<i32> = 80..=160;
 
-fn config_dir() -> Option<PathBuf> {
+pub(crate) fn config_dir() -> Option<PathBuf> {
     env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())

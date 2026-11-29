@@ -13,6 +13,7 @@ test("notes render on demand and return to the unchanged Markdown source", async
   await app.type(editor, content);
   expect(app.shows("id:markdown-document")).toBe(false);
   await app.press("id:tab-notes");
+  await app.waitFor("id:note-save-pdf");
   await app.press("id:note-render");
   await app.waitFor("id:markdown-document >> text:列名");
   await app.waitFor("id:markdown-document >> text:中文实时预览");

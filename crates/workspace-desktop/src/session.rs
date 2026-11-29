@@ -29,6 +29,7 @@ pub enum Error {
     Browser,
     NoteConflict,
     NoteTooLarge,
+    NoteDirectory,
     LocalNotes,
     #[cfg(target_os = "linux")]
     TunnelUnavailable,
@@ -45,7 +46,8 @@ impl Error {
             Self::Browser => "无法打开系统浏览器，请重试。",
             Self::NoteConflict => "云端已有新版本，当前草稿仍保留。",
             Self::NoteTooLarge => "标题最多 120 字，正文最多 1 MiB。",
-            Self::LocalNotes => "无法访问本地加密草稿库。",
+            Self::NoteDirectory => "无法读取所选目录。",
+            Self::LocalNotes => "无法访问本地加密笔记库。",
             #[cfg(target_os = "linux")]
             Self::TunnelUnavailable => "服务器尚未启用远程浏览。",
         }

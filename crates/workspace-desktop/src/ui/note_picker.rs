@@ -10,11 +10,16 @@ use crate::{
 
 pub(super) fn picker(
     account: Account,
-    open: Signal<Option<i64>>,
+    open: Signal<Option<(i64, bool)>>,
     files: NoteFiles,
 ) -> impl IntoElement {
     let zoom = Zoom::current();
-    let owner = open.get_untracked().expect("open cloud picker");
+    let (owner, local) = open.get_untracked().expect("open note picker");
+    let label = if local {
+        "打开本机笔记"
+    } else {
+        "打开云端笔记"
+    };
     let page = signal(0_u32);
     let query = signal(String::new());
     let search = signal(String::new());
@@ -28,7 +33,12 @@ pub(super) fn picker(
         let page = page.get();
         let search = search.get();
         result.set(None);
-        if let Some((_, api, token)) = account
+        if local {
+            let task = spawn(async move {
+                result.set(Some(files.local_notes(owner, page, search).await));
+            });
+            cleanup(move || task.cancel());
+        } else if let Some((_, api, token)) = account
             .notes_session()
             .filter(|(user, _, _)| *user == owner)
         {
@@ -41,7 +51,7 @@ pub(super) fn picker(
         }
     });
     dialog()
-        .label("打开云端笔记")
+        .label(label)
         .on_open(move || search_field.focus())
         .on_cancel(move || open.set(None))
         .child(
@@ -62,7 +72,7 @@ pub(super) fn picker(
                         .border_1()
                         .border_color(move || theme().border)
                         .shadow_md()
-                        .child(text("打开云端笔记").text_size(zoom.size(16.0)).font_weight(FontWeight::SEMIBOLD))
+                        .child(text(label).text_size(zoom.size(16.0)).font_weight(FontWeight::SEMIBOLD))
                         .child(view().flex_row().gap(zoom.size(6.0)).child(
                             field().test_id("note-search").label("搜索标题和正文").placeholder("搜索标题和正文")
                                 .element_ref(&search_field).value(move || query.get())
@@ -78,12 +88,12 @@ pub(super) fn picker(
                                 Some(Ok(page)) if page.notes.is_empty() && !search.with(|text| text.trim().is_empty()) => "没有匹配的笔记".into(),
                                 Some(Ok(page)) if page.notes.is_empty() => "暂无笔记".into(),
                                 Some(Ok(page)) => format!("共 {} 篇笔记", page.total.unwrap_or_default()),
-                                Some(Err(_)) => "无法读取笔记。请检查连接后重新打开。".into(),
+                                Some(Err(error)) => error.message().into(),
                             })),
                         ))
                         .child(
                             scroll()
-                                .label("云端笔记列表")
+                                .label(if local { "本机笔记列表" } else { "云端笔记列表" })
                                 .min_h_0()
                                 .child(view().gap(zoom.size(4.0)).p(zoom.size(4.0)).child(each(
                                     move || result.with(|result| match result {
@@ -92,7 +102,7 @@ pub(super) fn picker(
                                     }),
                                     |note| note.id.clone(),
                                     move |note, _| action_button(
-                                        "cloud-note-row",
+                                        if local { "local-note-row" } else { "cloud-note-row" },
                                         move || note.with(|note| if note.title.trim().is_empty() {
                                             "未命名笔记".to_owned()
                                         } else {
@@ -103,7 +113,11 @@ pub(super) fn picker(
                                         move || {
                                             let id = note.with(|note| note.id.clone());
                                             open.set(None);
-                                            files.run(files.open_cloud(owner, id));
+                                            if local {
+                                                files.run(files.open_local(owner, id));
+                                            } else {
+                                                files.run(files.open_cloud(owner, id));
+                                            }
                                         },
                                     ).min_w_0(),
                                 ))),

@@ -398,7 +398,7 @@ impl Diagnostic {
 
 #[derive(Clone, Default, PartialEq)]
 pub(crate) struct Feedback {
-    pub message: &'static str,
+    pub message: std::borrow::Cow<'static, str>,
     pub error: Option<Diagnostic>,
 }
 
@@ -432,7 +432,7 @@ pub(crate) fn status_bar(
             } else {
                 notes().message
             };
-            joined(context, account().message)
+            joined(&context, &account().message)
         })))
         .child(zoom.status().flex_shrink_0())
         .child(side().items_end().child(when(

@@ -1,7 +1,75 @@
 use std::{
-    io,
+    fs::{self, File},
+    io::{self, Read},
     path::{Path, PathBuf},
 };
+
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use sha2::{Digest, Sha256};
+use workspace_protocol::{NOTE_MARKDOWN_LIMIT, NOTE_TITLE_LIMIT, NoteText};
+
+pub(crate) fn import_paths(directory: &Path) -> io::Result<Vec<PathBuf>> {
+    let directory = directory.canonicalize()?;
+    // shortcut: import direct children only, add recursion if users want to include subfolders.
+    let mut paths = Vec::new();
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        let path = entry.path();
+        if entry.file_type()?.is_file()
+            && path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| {
+                    ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown")
+                })
+        {
+            paths.push(path);
+        }
+    }
+    paths.sort_unstable();
+    Ok(paths)
+}
+
+pub(crate) fn import_text(path: &Path) -> io::Result<(String, NoteText)> {
+    if !path.symlink_metadata()?.is_file() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let file = File::open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let mut markdown = String::new();
+    file.take(NOTE_MARKDOWN_LIMIT as u64 + 1)
+        .read_to_string(&mut markdown)?;
+    if markdown.len() > NOTE_MARKDOWN_LIMIT {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let id = URL_SAFE_NO_PAD.encode(
+        Sha256::new()
+            .chain_update(b"workspace/import/v1\0")
+            .chain_update(path.as_os_str().as_encoded_bytes())
+            .chain_update([0])
+            .chain_update(markdown.as_bytes())
+            .finalize(),
+    );
+    Ok((
+        id,
+        NoteText {
+            title: title(path),
+            markdown,
+        },
+    ))
+}
+
+pub(crate) fn title(path: &Path) -> String {
+    path.file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(NOTE_TITLE_LIMIT as usize)
+        .collect()
+}
 
 pub(crate) fn directory() -> io::Result<PathBuf> {
     Ok(std::env::current_dir()?.join("notes"))

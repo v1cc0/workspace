@@ -17,7 +17,7 @@ enum Status {
     SignedOut(&'static str),
     Failed(&'static str),
     SignedIn(Profile, bool),
-    Unverified,
+    Unverified(Option<Profile>),
     RetryLogout,
 }
 
@@ -30,7 +30,7 @@ impl Status {
             Self::Waiting => "请在系统浏览器完成 GitHub 授权。".into(),
             Self::SignedIn(profile, true) => format!("GitHub · @{}", profile.login),
             Self::SignedIn(profile, false) => format!("GitHub · @{} · 仅本次运行", profile.login),
-            Self::Unverified => "暂时无法验证会话。服务恢复后会自动重试。".into(),
+            Self::Unverified(_) => "暂时无法验证会话。服务恢复后会自动重试。".into(),
             Self::RetryLogout => "服务器未撤销会话，系统凭据也未删除。请重试。".into(),
         }
     }
@@ -38,7 +38,7 @@ impl Status {
     fn has_session(&self) -> bool {
         matches!(
             self,
-            Self::SignedIn(..) | Self::Unverified | Self::RetryLogout
+            Self::SignedIn(..) | Self::Unverified(_) | Self::RetryLogout
         )
     }
 
@@ -49,7 +49,7 @@ impl Status {
             Self::SignedIn(_, true) => ("", ""),
             Self::SignedIn(_, false) => ("仅本次运行", "系统凭据未能保存。"),
             Self::Failed(error) => ("", *error),
-            Self::Unverified => ("", "暂时无法验证会话。服务恢复后会自动重试。"),
+            Self::Unverified(_) => ("", "暂时无法验证会话。服务恢复后会自动重试。"),
             Self::RetryLogout => ("", "服务器未撤销会话，系统凭据也未删除。请重试。"),
         };
         let error = if let Some(cause) = vault_error {
@@ -81,14 +81,17 @@ impl Status {
                 "检查登录服务是否可用，再重试相应操作。",
             ))
         };
-        ui::Feedback { message, error }
+        ui::Feedback {
+            message: message.into(),
+            error,
+        }
     }
 
     fn action(&self) -> &'static str {
         match self {
             Self::Busy(_) | Self::SignedOut(_) | Self::Failed(_) => "使用 GitHub 登录",
             Self::Waiting => "取消登录",
-            Self::SignedIn(..) | Self::Unverified => "退出登录",
+            Self::SignedIn(..) | Self::Unverified(_) => "退出登录",
             Self::RetryLogout => "重试退出",
         }
     }
@@ -148,7 +151,7 @@ pub(crate) fn account_control() -> (impl IntoElement, impl Fn() -> ui::Feedback 
             if verifying.get()
                 || !matches!(
                     status.get_untracked(),
-                    Status::SignedIn(..) | Status::Unverified
+                    Status::SignedIn(..) | Status::Unverified(_)
                 )
             {
                 return;
@@ -205,7 +208,7 @@ pub(crate) fn account_control() -> (impl IntoElement, impl Fn() -> ui::Feedback 
         move || {
             if account.saving.get() {
                 ui::Feedback {
-                    message: "正在保存登录。如系统要求，请解锁钥匙串。",
+                    message: "正在保存登录。如系统要求，请解锁钥匙串。".into(),
                     error: None,
                 }
             } else {
@@ -222,6 +225,19 @@ impl Account {
             Status::SignedIn(profile, _) => Some(profile.id),
             _ => None,
         })
+    }
+
+    pub fn local_user(self) -> Option<i64> {
+        self.status.with(|status| match status {
+            Status::SignedIn(profile, _) | Status::Unverified(Some(profile)) => Some(profile.id),
+            _ => None,
+        })
+    }
+
+    pub fn local_api(self, user: i64) -> Option<Api> {
+        (self.local_user() == Some(user))
+            .then(|| self.api.get().ok())
+            .flatten()
     }
 
     pub fn notes_session(self) -> Option<(i64, Api, String)> {
@@ -254,7 +270,7 @@ impl Account {
                 });
                 self.login_task.replace(Some(task));
             }
-            Status::SignedIn(..) | Status::Unverified | Status::RetryLogout => {
+            Status::SignedIn(..) | Status::Unverified(_) | Status::RetryLogout => {
                 if let Some(credential) = self.credential.replace(None) {
                     #[cfg(target_os = "linux")]
                     self.close_tunnel();
@@ -366,7 +382,12 @@ impl Account {
             Err(_) => {
                 #[cfg(target_os = "linux")]
                 self.close_tunnel();
-                self.status.set(Status::Unverified);
+                let profile = match self.status.get_untracked() {
+                    Status::SignedIn(profile, _) => Some(profile),
+                    Status::Unverified(profile) => profile,
+                    _ => None,
+                };
+                self.status.set(Status::Unverified(profile));
             }
         }
     }
