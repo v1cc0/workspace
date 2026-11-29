@@ -44,4 +44,10 @@ GTK_IM_MODULE=fcitx cargo test --locked --test browser_proxy native_browser -- -
 
 根目录的 `cargo build --release` 生成 `workspace`（NSH 桌面）和 `workspace-server`（登录服务）。二进制位于 Cargo 构建目录的 `release/` 下，本项目默认路径为 `target/release/`。如果 Cargo 配置了自定义构建目录，运行 `cargo metadata --no-deps --format-version 1` 查看 `target_directory`。要直接输入 `workspace` 启动，请将对应的 `release/` 目录加入 `PATH`。
 
+### 在另一台 Linux 机器构建
+
+从仓库根目录运行 `./build-remote.sh dev`，通过 SSH 在 `dev` 上构建桌面和服务端 Release 版。也可以运行 `./build-remote.sh`，使用本地 `.cargo-remote.toml` 中第一个 `[[remote]]` 的 `host`（需 Python 3.11 或更新版本）。脚本同步 Git 已跟踪的源码及其未提交修改。新文件需先 `git add`。
+
+构建机需要 Rust、`rsync`、`flock` 和上文的 Linux 开发库。`dev` 的 WebKitGTK 6 库也可以放在 `~/.cache/workspace-remote/webkitgtk-6.0/usr`，其中的 `.pc` 文件应指向该目录下的头文件和库。构建产物在 `dev:~/.cache/workspace-remote/target/release/`，供同架构且系统库兼容的机器使用。
+
 根目录的 `cargo test --locked` 同时测试桌面和登录服务。使用 NSH CLI 0.7.1 运行 `nsh` 命令。Cargo 锁定到 0.7.1，Linux 后端针对 GTK 4.20 及以上版本使用 `gtk-interface-color-scheme`。Linux 的 `workspace` 进程默认使用 OpenGL 渲染器。如果设置 `GSK_RENDERER`，则使用该值。设计与验证记录见 `DESIGN.md`。
