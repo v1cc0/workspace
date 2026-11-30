@@ -11,8 +11,8 @@ cargo build --release --locked
 cargo test --locked
 GTK_IM_MODULE=fcitx cargo run --release --locked --bin workspace
 nsh check crates/workspace-desktop
-nsh test crates/workspace-desktop
-# 使用单独的本地地址，避免原生测试恢复当前登录并自动保存测试草稿
+# 无头和原生测试都使用单独的本地地址，避免连接已登录的笔记服务
+WORKSPACE_PUBLIC_ORIGIN=http://127.0.0.1:1 nsh test crates/workspace-desktop
 WORKSPACE_PUBLIC_ORIGIN=http://127.0.0.1:1 GTK_IM_MODULE=fcitx nsh test crates/workspace-desktop --target linux
 # 需要 Linux 显示会话的真实浏览器路由测试
 GTK_IM_MODULE=fcitx cargo test --locked --test browser_proxy native_browser -- --ignored --nocapture
@@ -56,7 +56,13 @@ GTK_IM_MODULE=fcitx cargo test --locked --test browser_proxy native_browser -- -
 
 从仓库根目录（或其子目录）运行 `workspace`。右侧助手读取最近一层的 `.env.local`，使用 `OPENAI_API_URL` 和 `OPENAI_API_KEY`。地址可填 Responses API 的基础地址（例如 `https://api.openai.com/v1`）或完整的 `/responses` 地址。此文件不应提交；建议权限为 `0600`。修改配置后，下次发送即生效。
 
-拖动分隔线调整宽度，或按 `Alt+Shift+←/→`。消息在右侧独立滚动，输入框固定在底部。`Enter` 发送，`Shift+Enter` 换行，回复时可点「停止」。对话只保留在当前窗口；每次发送新消息和最近 12 轮成功对话，请求中关闭 Responses 对象存储。工作区不会自动发送笔记、附件、浏览记录或本机文件。API 使用量由配置的服务商计费。
+拖动分隔线或按 `Alt+Shift+←/→` 调整助手宽度。点分隔线旁的 `›` 收起右栏，点窗口右缘的 `‹` 恢复原来的宽度。笔记和浏览共用对话与输入草稿。`Enter` 发送，`Shift+Enter` 换行，生成时可点「停止」。
+
+助手知道当前标签页。在「笔记」中，可以说「把这篇文章追加到当前笔记」或「画 Mermaid 流程图并预览」。追加会写入当前编辑器，替换正文前会显示拟写入的内容。写入后的笔记沿用现有的保存与同步流程。
+
+在 Linux 的「浏览」页，输入任务后点「共享网页并发送」，可让助手摘取或总结当前视口的可见文字。普通「发送」只传聊天消息。助手每条消息可执行一次网页操作，支持滚动主页面、查找文字、打开当前站点上的可见链接。打开链接前会显示链接文字供确认。
+
+对话只保留在当前窗口。每次发送会附带当前标签页最近 12 轮普通成功对话。共享过网页的对话不会随之后的请求重发，已有笔记和浏览历史也不会自动发送。请求关闭 Responses 对象存储。API 用量由配置的服务商计费。
 
 ### 在另一台 Linux 机器构建
 

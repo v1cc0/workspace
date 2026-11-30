@@ -37,11 +37,14 @@ Linux GTK captures in `.nsh/mermaid-{title,editor,preview}-{light,dark}.png` sho
 
 ## AI assistant
 
-The Notes page keeps its editor or preview on the left. A native, resizable divider separates it from the right-hand conversation. The panel uses NSH's shadcn theme tokens and the [AI Elements Chat](https://ui.shadcn.com/docs/ai-elements/base/chat) and [Prompt Input](https://ui.shadcn.com/docs/ai-elements/base/prompt-input) patterns: muted user bubbles, unframed model replies and a fixed multiline composer below an independent scroller. Only the chat text is sent. The panel owns the unsaved conversation and composer for the window. The desktop targets use the same composition, with Linux as the initial verification target.
+Notes and Browser share the conversation on the right. A native divider separates it from the active workspace. A keyboard-focusable arrow moves from the divider to the window edge when the panel closes. Closing the panel gives its width to the active page. Reopening restores the width, conversation and unsent message. The panel uses the NSH shadcn theme, muted user bubbles, unframed model replies and a fixed multiline composer below an independent scroller. See the [AI Elements Chat](https://ui.shadcn.com/docs/ai-elements/base/chat) and [Prompt Input](https://ui.shadcn.com/docs/ai-elements/base/prompt-input) patterns.
+
+The send action captures the active tab. Note edits target the same draft revision that was active when the user sent the message. A replacement shows its Markdown before applying. Browser actions target the same WebKit page. A separate send button shares visible page text for that request. The link action shows the visible label before navigating.
 
 | State change | Motion | Reduced motion |
 | --- | --- | --- |
-| Splitter drag and keyboard resize | The native splitter follows the pointer; the keyboard moves it one step. No spring on release | Same |
+| Splitter drag and keyboard resize | The native splitter follows the pointer. The keyboard moves it one step | Same |
+| Collapse and reopen | Apply immediately. Keep focus on the arrow at its new position | Same |
 | Composer focus, send and stop controls | Inherited 120 ms color transition, ease-out; immediate focus ring | Immediate |
 | Sending, streamed reply, stop and error | Stream text in place. Follow the latest text only while at the end. Keep the composer and scroll position stable while reading earlier text. Announce completion or failure once | Same |
 

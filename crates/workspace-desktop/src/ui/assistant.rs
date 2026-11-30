@@ -6,16 +6,26 @@ use nsh_core::{
     prelude::*,
 };
 
-use super::{Zoom, action_button, duration, text_input};
-use crate::assistant::{self, Message};
+use super::{Zoom, action_button, duration, notes::NoteAssistant, text_input};
+use crate::assistant::{self, Action, Message, Tab};
+#[cfg(target_os = "linux")]
+use crate::browser::BrowserAssistant;
 
 const MIN_EDITOR: f32 = 216.0;
 const MIN_CHAT: f32 = 280.0;
 // shortcut: send the latest 12 completed turns, revisit if longer conversations need a summary.
 const CONTEXT_TURNS: usize = 12;
 
-pub(crate) fn split(editor: impl IntoElement, browser: Signal<bool>) -> impl IntoElement {
+pub(crate) fn split(
+    content: impl IntoElement,
+    browser: Signal<bool>,
+    notes: NoteAssistant,
+    #[cfg(target_os = "linux")] web: BrowserAssistant,
+) -> impl IntoElement {
+    let zoom = Zoom::current();
+    let expanded = signal(true);
     let available = signal(0.0_f32);
+    let panel_width = signal(0.0_f32);
     let fraction = signal(0.48_f32);
     let right_width = |width: f32, fraction: f32| {
         if width >= MIN_CHAT + MIN_EDITOR {
@@ -25,7 +35,7 @@ pub(crate) fn split(editor: impl IntoElement, browser: Signal<bool>) -> impl Int
         }
     };
     effect(move || {
-        if !browser.get() {
+        if expanded.get() {
             let options = KeyOptions {
                 when: When::Always,
                 ..Default::default()
@@ -41,8 +51,8 @@ pub(crate) fn split(editor: impl IntoElement, browser: Signal<bool>) -> impl Int
             }
         }
     });
-    h_resizable()
-        .handle_accessibility_label("调整笔记和助手的宽度")
+    let split = h_resizable()
+        .handle_accessibility_label("调整工作区和助手的宽度")
         .handle_class("bg-border group-hover:bg-ring group-active:bg-primary")
         .handle_thumb_class("h-5 w-1 rounded-sm bg-muted-foreground")
         .on_resize(move |sizes: &Vec<Points>| {
@@ -59,19 +69,81 @@ pub(crate) fn split(editor: impl IntoElement, browser: Signal<bool>) -> impl Int
                 .min_size(px(MIN_EDITOR))
                 .size(move || {
                     let width = available.get();
-                    (width > 0.0).then(|| px(width - right_width(width, fraction.get())))
+                    let open = expanded.get();
+                    (open && width > 0.0).then(|| px(width - right_width(width, fraction.get())))
                 })
-                .child(editor),
+                .child(content),
         )
         .child(
             resizable_panel()
+                .visible(expanded)
                 .min_size(px(MIN_CHAT))
                 .size(move || {
                     let width = available.get();
                     (width > 0.0).then(|| px(right_width(width, fraction.get())))
                 })
-                .child(chat()),
-        )
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w_0()
+                        .min_h_0()
+                        .p(zoom.size(16.0))
+                        .on_layout(move |bounds: &Bounds<Points>| {
+                            panel_width.set(bounds.size.width.0)
+                        })
+                        .style_when(
+                            move || !expanded.get(),
+                            |s| s.hidden().pointer_events(PointerEvents::None),
+                        )
+                        .child(chat(
+                            browser,
+                            notes,
+                            #[cfg(target_os = "linux")]
+                            web,
+                        )),
+                ),
+        );
+    view().relative().flex_1().min_h_0().child(split).child(
+        nsh_base::button()
+            .test_id("assistant-toggle")
+            .accessibility_label(move || {
+                Some(
+                    if expanded.get() {
+                        "收起助手"
+                    } else {
+                        "展开助手"
+                    }
+                    .into(),
+                )
+            })
+            .on_press(move || expanded.update(|value| *value = !*value))
+            .absolute()
+            .right(move || {
+                if expanded.get() {
+                    px((panel_width.get() - 28.0 * zoom.factor() - 5.0).max(0.0))
+                } else {
+                    px(0.0)
+                }
+            })
+            .top(relative(0.5))
+            .mt(move || px(-16.0 * zoom.factor()))
+            .w(zoom.size(28.0))
+            .h(zoom.size(32.0))
+            .items_center()
+            .justify_center()
+            .rounded(move || px(theme().radius.0 * zoom.factor()))
+            .border_1()
+            .border_color(move || theme().border)
+            .bg(move || theme().secondary)
+            .hover(|s| s.bg(move || theme().accent))
+            .active(|s| s.bg(move || theme().input))
+            .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
+            .child(
+                text(move || if expanded.get() { "›" } else { "‹" })
+                    .text_size(zoom.size(20.0))
+                    .text_color(move || theme().foreground),
+            ),
+    )
 }
 
 #[derive(Clone, PartialEq)]
@@ -79,9 +151,31 @@ struct Turn {
     prompt: SharedString,
     reply: SharedString,
     status: Option<&'static str>,
+    tab: Tab,
+    shared_page: bool,
+    proposal: Option<(Action, Target)>,
+    applied: Option<String>,
 }
 
-fn chat() -> impl IntoElement {
+#[derive(Clone, Copy, PartialEq)]
+enum Target {
+    Notes((u64, u64)),
+    #[cfg(target_os = "linux")]
+    Browser(Option<u64>),
+}
+
+fn chat(
+    browser: Signal<bool>,
+    notes: NoteAssistant,
+    #[cfg(target_os = "linux")] web: BrowserAssistant,
+) -> impl IntoElement {
+    let active_tab = move || match browser.get() {
+        #[cfg(target_os = "linux")]
+        true => Tab::Browser,
+        _ => Tab::Notes,
+    };
+    #[cfg(target_os = "linux")]
+    let chat_owner = Owner::current();
     let zoom = Zoom::current();
     let draft = signal(String::new());
     let turns = signal(Vec::<Turn>::new());
@@ -101,7 +195,33 @@ fn chat() -> impl IntoElement {
         follow();
         announce_for_accessibility(status.unwrap_or("回复已完成"));
     };
-    let send = move || {
+    let apply = move |index: usize| {
+        let Some((action, target)) = turns.with_untracked(|turns| turns[index].proposal.clone())
+        else {
+            return;
+        };
+        let record = move |message: String| {
+            announce_for_accessibility(message.clone());
+            turns.update(|turns| turns[index].applied = Some(message));
+            follow();
+        };
+        turns.update(|turns| turns[index].proposal = None);
+        match target {
+            Target::Notes(target) => record(notes.apply(target, action).into()),
+            #[cfg(target_os = "linux")]
+            Target::Browser(page) => chat_owner.run(move || {
+                spawn(async move {
+                    let result = if let Some(page) = page {
+                        web.run(page, Some(action)).await
+                    } else {
+                        None
+                    };
+                    record(result.unwrap_or_else(|| "当前网页已更改或无法操作。".into()));
+                });
+            }),
+        }
+    };
+    let send = move |share_page: bool| {
         if busy.get_untracked() {
             return;
         }
@@ -109,11 +229,22 @@ fn chat() -> impl IntoElement {
         if prompt.is_empty() {
             return;
         }
+        let tab = active_tab();
+        let target = match tab {
+            Tab::Notes => Target::Notes(notes.target()),
+            #[cfg(target_os = "linux")]
+            Tab::Browser => Target::Browser(web.page.get_untracked()),
+        };
         let history = turns.with_untracked(|turns| {
             let mut history: Vec<_> = turns
                 .iter()
                 .rev()
-                .filter(|turn| turn.status.is_none())
+                .filter(|turn| {
+                    turn.tab == tab
+                        && turn.status.is_none()
+                        && !turn.shared_page
+                        && !turn.reply.is_empty()
+                })
                 .take(CONTEXT_TURNS)
                 .cloned()
                 .collect();
@@ -124,7 +255,15 @@ fn chat() -> impl IntoElement {
             turns.push(Turn {
                 prompt: prompt.clone().into(),
                 reply: SharedString::default(),
-                status: Some("正在等待回复…"),
+                status: Some(if share_page {
+                    "正在读取网页…"
+                } else {
+                    "正在等待回复…"
+                }),
+                tab,
+                shared_page: false,
+                proposal: None,
+                applied: None,
             })
         });
         draft.set(String::new());
@@ -132,6 +271,35 @@ fn chat() -> impl IntoElement {
         at_end.set(true);
         follow();
         let task = spawn(async move {
+            #[cfg(target_os = "linux")]
+            let page_text = if share_page {
+                let text = if let Target::Browser(Some(page)) = target {
+                    web.run(page, None).await.filter(|text| {
+                        !text.trim().is_empty()
+                            && browser.get_untracked()
+                            && web.page.get_untracked() == Some(page)
+                    })
+                } else {
+                    None
+                };
+                let Some(text) = text else {
+                    if draft.with_untracked(String::is_empty) {
+                        draft.set(prompt);
+                    }
+                    finish(Some("未读取到可见网页文字。请确认当前页已加载后重试。"));
+                    return;
+                };
+                turns.update(|turns| {
+                    let turn = turns.last_mut().unwrap();
+                    turn.shared_page = true;
+                    turn.status = Some("正在等待回复…");
+                });
+                Some(text)
+            } else {
+                None
+            };
+            #[cfg(not(target_os = "linux"))]
+            let page_text: Option<String> = None;
             let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(32);
             let network = crate::session::network(async move {
                 let mut messages = Vec::with_capacity(history.len() * 2 + 1);
@@ -149,7 +317,7 @@ fn chat() -> impl IntoElement {
                     role: "user",
                     content: &prompt,
                 });
-                Ok(assistant::stream(&messages, tx).await)
+                Ok(assistant::stream(tab, &messages, page_text.as_deref(), tx).await)
             });
             let receive = async {
                 let mut reply = String::new();
@@ -167,11 +335,25 @@ fn chat() -> impl IntoElement {
                 }
             };
             let (result, ()) = tokio::join!(network, receive);
-            let status = result
-                .unwrap_or(Err(assistant::Error::Network))
-                .err()
-                .map(assistant::Error::message);
-            finish(status);
+            match result.unwrap_or(Err(assistant::Error::Network)) {
+                Ok(action) => {
+                    if let Some(action) = action {
+                        let needs_confirmation = match action {
+                            Action::WriteNote { replace, .. } => replace,
+                            #[cfg(target_os = "linux")]
+                            Action::OpenPageLink { .. } => true,
+                            _ => false,
+                        };
+                        let index = turns.with_untracked(|turns| turns.len() - 1);
+                        turns.update(|turns| turns[index].proposal = Some((action, target)));
+                        if !needs_confirmation && active_tab() == tab {
+                            apply(index);
+                        }
+                    }
+                    finish(None);
+                }
+                Err(error) => finish(Some(error.message())),
+            }
         });
         request.replace(Some(task));
     };
@@ -219,6 +401,87 @@ fn chat() -> impl IntoElement {
                         turn.with(|turn| turn.as_ref().and_then(|t| t.status).unwrap_or_default())
                     })
                     .test_id("assistant-status")
+                    .text_size(zoom.size(13.0))
+                    .text_color(move || theme().muted_foreground)
+                },
+            ))
+            .child(when(
+                move || turn.with(|turn| turn.as_ref().is_some_and(|t| t.shared_page)),
+                move || {
+                    text("本条附带网页文字")
+                        .text_size(zoom.size(12.0))
+                        .text_color(move || theme().muted_foreground)
+                },
+            ))
+            .child(when(
+                move || turn.with(|turn| turn.as_ref().is_some_and(|t| t.proposal.is_some())),
+                move || {
+                    let proposal = turn.get_untracked().and_then(|t| t.proposal);
+                    let Some((action, target)) = proposal else {
+                        return view().into_element();
+                    };
+                    let (label, detail) = match action {
+                        Action::WriteNote {
+                            markdown, replace, ..
+                        } => (
+                            if replace {
+                                "替换笔记正文"
+                            } else {
+                                "追加到笔记"
+                            },
+                            markdown,
+                        ),
+                        Action::RenderNote {} => ("打开笔记预览", String::new()),
+                        #[cfg(target_os = "linux")]
+                        Action::ScrollPage { down } => {
+                            (if down { "向下滚动" } else { "向上滚动" }, String::new())
+                        }
+                        #[cfg(target_os = "linux")]
+                        Action::FindOnPage { text } => ("在网页中查找", text),
+                        #[cfg(target_os = "linux")]
+                        Action::OpenPageLink { label } => ("打开同站链接", label),
+                    };
+                    view()
+                        .gap(zoom.size(8.0))
+                        .p(zoom.size(8.0))
+                        .border_1()
+                        .border_color(move || theme().border)
+                        .rounded(move || px(theme().radius.0 * zoom.factor()))
+                        .child(
+                            (!detail.is_empty())
+                                .then(|| text(detail).selectable(true).text_size(zoom.size(13.0))),
+                        )
+                        .child(view().items_start().child(action_button(
+                            "assistant-apply",
+                            move || label,
+                            false,
+                            move || {
+                                busy.get()
+                                    || match target {
+                                        Target::Notes(_) => active_tab() != Tab::Notes,
+                                        #[cfg(target_os = "linux")]
+                                        Target::Browser(page) => {
+                                            !browser.get()
+                                                || page.is_none()
+                                                || web.page.get() != page
+                                        }
+                                    }
+                            },
+                            move || apply(at.index()),
+                        )))
+                        .into_element()
+                },
+            ))
+            .child(when(
+                move || turn.with(|turn| turn.as_ref().is_some_and(|t| t.applied.is_some())),
+                move || {
+                    text(move || {
+                        turn.with(|turn| {
+                            turn.as_ref()
+                                .and_then(|t| t.applied.clone())
+                                .unwrap_or_default()
+                        })
+                    })
                     .text_size(zoom.size(13.0))
                     .text_color(move || theme().muted_foreground)
                 },
@@ -281,29 +544,61 @@ fn chat() -> impl IntoElement {
                         .on_change(move |value: &str| draft.set(value.to_owned()))
                         .multiline(true)
                         .submit_behavior(SubmitBehavior::Submit)
-                        .on_submit(move |_: &str| send())
+                        .on_submit(move |_: &str| send(false))
                         .max_length(assistant::PROMPT_LIMIT)
                         .bg(move || theme().background)
                         .p(zoom.size(8.0))
                         .h(zoom.size(56.0))
                         .text_size(zoom.size(14.0)),
                 )
-                .child(view().items_end().child(action_button(
-                    "assistant-send",
-                    move || if busy.get() { "停止" } else { "发送" },
-                    true,
-                    move || !busy.get() && draft.with(|value| value.trim().is_empty()),
-                    move || {
-                        if busy.get_untracked() {
-                            if let Some(task) = request.replace(None) {
-                                task.cancel();
-                            }
-                            finish(Some("已停止生成。"));
-                        } else {
-                            send();
-                        }
-                        input.focus();
-                    },
-                ))),
+                .child(
+                    view()
+                        .flex_row()
+                        .justify_end()
+                        .gap(zoom.size(4.0))
+                        .child({
+                            #[cfg(target_os = "linux")]
+                            let attach = Some(when(
+                                move || browser.get(),
+                                move || {
+                                    action_button(
+                                        "assistant-share-page",
+                                        || "共享网页并发送",
+                                        false,
+                                        move || {
+                                            busy.get()
+                                                || web.page.get().is_none()
+                                                || draft.with(|value| value.trim().is_empty())
+                                        },
+                                        move || {
+                                            send(true);
+                                            input.focus();
+                                        },
+                                    )
+                                    .px(zoom.size(6.0))
+                                },
+                            ));
+                            #[cfg(not(target_os = "linux"))]
+                            let attach = None::<nsh_core::element::View>;
+                            attach
+                        })
+                        .child(action_button(
+                            "assistant-send",
+                            move || if busy.get() { "停止" } else { "发送" },
+                            true,
+                            move || !busy.get() && draft.with(|value| value.trim().is_empty()),
+                            move || {
+                                if busy.get_untracked() {
+                                    if let Some(task) = request.replace(None) {
+                                        task.cancel();
+                                    }
+                                    finish(Some("已停止生成。"));
+                                } else {
+                                    send(false);
+                                }
+                                input.focus();
+                            },
+                        )),
+                ),
         )
 }

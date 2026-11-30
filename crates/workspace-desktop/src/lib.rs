@@ -54,7 +54,8 @@ fn workspace(persist_scale: bool) -> impl IntoElement {
     let browser_mode = signal(false);
     let (account, account_status, account_state) = account::account_control();
     #[cfg(target_os = "linux")]
-    let (browser, sites_menu, browser_status) = browser::browser_view(browser_mode);
+    let (browser, sites_menu, browser_status, browser_assistant) =
+        browser::browser_view(browser_mode);
     #[cfg(not(target_os = "linux"))]
     let browser_status = ui::Feedback::default;
     #[cfg(target_os = "linux")]
@@ -66,7 +67,8 @@ fn workspace(persist_scale: bool) -> impl IntoElement {
         on_key_with("alt+1", options, move |_| browser_mode.set(false));
         on_key_with("alt+2", options, move |_| browser_mode.set(true));
     }
-    let (editor, note_actions, title, notes_status) = ui::notes(draft, browser_mode, account_state);
+    let (editor, note_actions, title, notes_status, note_assistant) =
+        ui::notes(draft, browser_mode, account_state);
     // GTK can still hit a native input at its last size after its page leaves the layout.
     let hide = |style: StyleRefinement| style.hidden().pointer_events(PointerEvents::None);
     let left = view()
@@ -98,28 +100,30 @@ fn workspace(persist_scale: bool) -> impl IntoElement {
                 .child(navigation)
                 .child(view().flex_1().min_w_0().items_end().child(account)),
         );
-    let notes = view()
-        .flex_1()
-        .min_h_0()
-        .p(zoom.size(16.0))
-        .child(ui::assistant::split(editor, browser_mode));
+    let page = || view().flex_1().min_h_0().min_w_0().p(zoom.size(16.0));
+    let content = view().flex_1().min_h_0().min_w_0().child(
+        page()
+            .child(editor)
+            .style_when(move || browser_mode.get(), hide),
+    );
     #[cfg(target_os = "linux")]
-    let shell = shell
-        .child(notes.style_when(move || browser_mode.get(), hide))
-        .child(
-            view()
-                .flex_1()
-                .min_h_0()
-                .p(zoom.size(16.0))
-                .child(browser)
-                .style_when(move || !browser_mode.get(), hide),
-        );
-    #[cfg(not(target_os = "linux"))]
-    let shell = shell.child(notes);
-    shell.child(ui::status_bar(
-        browser_mode,
-        account_status,
-        browser_status,
-        notes_status,
-    ))
+    let content = content.child(
+        page()
+            .child(browser)
+            .style_when(move || !browser_mode.get(), hide),
+    );
+    shell
+        .child(ui::assistant::split(
+            content,
+            browser_mode,
+            note_assistant,
+            #[cfg(target_os = "linux")]
+            browser_assistant,
+        ))
+        .child(ui::status_bar(
+            browser_mode,
+            account_status,
+            browser_status,
+            notes_status,
+        ))
 }

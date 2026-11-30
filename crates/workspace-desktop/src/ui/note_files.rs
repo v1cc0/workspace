@@ -32,6 +32,7 @@ pub(super) struct NoteFiles {
     pub draft: Signal<String>,
     pub title: Signal<String>,
     pub revision: Signal<u64>,
+    pub edit_revision: Signal<u64>,
     pub busy: Signal<bool>,
     path: Signal<Option<PathBuf>>,
     saved: Signal<String>,
@@ -56,6 +57,7 @@ impl NoteFiles {
             draft,
             title: signal(String::new()),
             revision: signal(0),
+            edit_revision: signal(0),
             busy: signal(false),
             path: signal(None),
             saved: signal(draft.get_untracked()),
@@ -151,6 +153,7 @@ impl NoteFiles {
     }
 
     fn edited(self) {
+        self.edit_revision.update(|revision| *revision += 1);
         self.notice.set(None);
         if self.note_owner.get_untracked().is_none() {
             self.note_owner.set(self.account.local_user());

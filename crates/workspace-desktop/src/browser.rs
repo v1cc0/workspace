@@ -14,8 +14,10 @@ use webkit6::{
     PolicyDecisionType, WebView, prelude::*,
 };
 
+mod assistant;
 mod remote;
 mod view;
+pub(crate) use assistant::BrowserAssistant;
 pub use remote::initialize;
 pub(crate) use remote::initialized;
 pub(crate) use remote::{connect, connected, install};
@@ -72,6 +74,7 @@ struct Browser {
     pending: Rc<RefCell<Option<String>>>,
     commands: [i64; 3],
     generation: Option<u64>,
+    assistant_page: Rc<Cell<Option<u64>>>,
 }
 
 impl Browser {
@@ -138,14 +141,24 @@ impl Browser {
             }
         });
         let failed = Rc::new(Cell::new(false));
+        let assistant_page = Rc::new(Cell::new(None));
+        web.connect_uri_notify({
+            let context = context.clone();
+            let assistant_page = assistant_page.clone();
+            move |web| assistant::set_page(web, &context, &assistant_page)
+        });
         web.connect_load_changed({
             let context = context.clone();
             let failed = failed.clone();
+            let assistant_page = assistant_page.clone();
             move |web, event| {
                 if event == LoadEvent::Started {
                     failed.set(false);
+                    assistant_page.set(None);
+                    context.emit("assistantPage", JsonValue::Null);
                     context.emit("loading", JsonValue::Null);
                 } else if event == LoadEvent::Finished && !failed.get() {
+                    assistant::set_page(web, &context, &assistant_page);
                     context.emit("historyChanged", serde_json::json!({"back": web.can_go_back(), "forward": web.can_go_forward()}));
                     context.emit("loaded", JsonValue::from(web.uri().map(|uri| uri.to_string())));
                     if let Some(response) = web.main_resource().and_then(|resource| resource.response()) {
@@ -160,8 +173,11 @@ impl Browser {
         web.connect_load_failed({
             let context = context.clone();
             let failed = failed.clone();
+            let assistant_page = assistant_page.clone();
             move |_, event, _, error| {
                 failed.set(true);
+                assistant_page.set(None);
+                context.emit("assistantPage", JsonValue::Null);
                 if navigation_interrupted(error) {
                     context.emit("interrupted", JsonValue::Null);
                     return true;
@@ -193,6 +209,7 @@ impl Browser {
             pending,
             commands: [0; 3],
             generation,
+            assistant_page,
         }
     }
 }
@@ -233,6 +250,10 @@ impl NativeComponent for Browser {
 
     fn set_prop(&mut self, name: &str, value: Option<&JsonValue>) {
         let Some(value) = value else { return };
+        if name == "assistant" {
+            assistant::execute(&self.web, &self.context, &self.assistant_page, value);
+            return;
+        }
         if name == "zoom" {
             if let Some(factor) = value.as_f64() {
                 self.web.set_zoom_level(factor.clamp(0.8, 1.6));

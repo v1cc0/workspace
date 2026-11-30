@@ -5,21 +5,23 @@ const title = "id:note-title";
 const status = (texts: string[], value: string) => texts.some((text) => text.includes(value));
 const content = "# 新笔记\n\n中文实时预览\n\n| 列名 |\n| --- |\n| 内容 |\n\n~~已删除~~\n\n```rust\nlet value = 1;\n```\n\n```mermaid\nflowchart LR\n  A[Start] --> B[Done]\n```\n\n~~~mermaid\nsequenceDiagram\n  Alice->>Bob: Hello\n~~~\n\n```mermaid\ninvalid diagram\n```\n\n![封面](https://example.com/cover.png)\n";
 
-test("assistant resizes without moving the composer and keeps its draft across tabs", async () => {
+test("assistant collapses to the right edge and restores its width and draft across tabs", async () => {
   const app = await open(".", { width: 800, height: 600, platform: "linux", reducedMotion: true });
   const composer = "id:assistant-composer";
   const field = "id:assistant-input";
   const assistant = "id:assistant-panel";
+  const toggle = "id:assistant-toggle";
+  const handle = "role:adjustable[调整工作区和助手的宽度]";
   const bottom = () => {
     const frame = app.layout(composer)!;
-    return frame.y + frame.height;
+    return frame.y + frame.height - app.layout("id:workspace-status")!.y;
   };
   const start = bottom();
   const width = () => app.layout(assistant)!.width;
   const initialWidth = width();
   expect(app.enabled("id:assistant-send")).toBe(false);
-  await app.waitFor("role:adjustable[调整笔记和助手的宽度]");
-  await app.drag("role:adjustable[调整笔记和助手的宽度]", { x: -64, y: 0 });
+  await app.waitFor(handle);
+  await app.drag(handle, { x: -64, y: 0 });
   await app.waitUntil(() => width() > initialWidth + 40);
   const draggedWidth = width();
   expect(Math.abs(bottom() - start)).toBeLessThan(2);
@@ -28,11 +30,26 @@ test("assistant resizes without moving the composer and keeps its draft across t
   expect(Math.abs(bottom() - start)).toBeLessThan(2);
   await app.type(field, "只保留在聊天框");
   expect(app.enabled("id:assistant-send")).toBe(true);
+  const resizedWidth = width();
+  const editorWidth = app.layout(editor)!.width;
+  await app.press(toggle);
+  await app.waitUntil(() => !app.shows(assistant) && !app.shows(handle));
+  const arrow = app.layout(toggle)!;
+  const frame = app.layout("id:workspace-status")!;
+  expect(Math.abs(arrow.x + arrow.width - frame.x - frame.width)).toBeLessThan(2);
+  expect(app.layout(editor)!.width).toBeGreaterThan(editorWidth + 200);
   await app.keyboard.press("alt+2");
   await app.waitFor("id:browser-address");
   expect(app.shows(assistant)).toBe(false);
-  await app.keyboard.press("alt+1");
+  await app.press(toggle);
   await app.waitFor(field);
+  await app.waitUntil(() => Math.abs(width() - resizedWidth) < 2);
+  await app.waitFor("id:assistant-share-page");
+  expect(app.enabled("id:assistant-share-page")).toBe(false);
+  expect(app.value(field)).toBe("只保留在聊天框");
+  await app.keyboard.press("alt+1");
+  await app.waitFor(editor);
+  expect(app.shows("id:assistant-share-page")).toBe(false);
   expect(app.value(field)).toBe("只保留在聊天框");
   expect(app.value(editor)?.startsWith("# 中文笔记")).toBe(true);
 });

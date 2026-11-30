@@ -16,7 +16,65 @@ use super::{
     Feedback, Zoom, menu_action, note_field, note_files::NoteFiles, note_picker, status_text,
     title_field, vim,
 };
-use crate::account::Account;
+use crate::{account::Account, assistant::Action};
+
+#[derive(Clone, Copy)]
+pub(crate) struct NoteAssistant {
+    files: NoteFiles,
+    rendered: Signal<bool>,
+}
+
+impl NoteAssistant {
+    pub fn target(self) -> (u64, u64) {
+        (self.files.revision.get(), self.files.edit_revision.get())
+    }
+
+    pub fn apply(self, target: (u64, u64), action: Action) -> &'static str {
+        if self.target() != target || self.files.busy.get_untracked() {
+            return "笔记已更改或仍在处理。请在当前笔记中重新请求。";
+        }
+        match action {
+            Action::WriteNote {
+                markdown,
+                replace,
+                preview,
+            } => {
+                let mut body = if replace {
+                    String::new()
+                } else {
+                    self.files.draft.get_untracked()
+                };
+                let separator = if body.is_empty() || body.ends_with("\n\n") {
+                    ""
+                } else if body.ends_with('\n') {
+                    "\n"
+                } else {
+                    "\n\n"
+                };
+                if body.len() + separator.len() + markdown.len()
+                    > workspace_protocol::NOTE_MARKDOWN_LIMIT
+                {
+                    return "笔记超过大小上限。请缩短这次内容后重试。";
+                }
+                body.push_str(separator);
+                body.push_str(&markdown);
+                self.files.change_draft(&body);
+                self.rendered.set(preview);
+                if preview {
+                    "已写入笔记并打开预览。"
+                } else {
+                    "已写入笔记。"
+                }
+            }
+            Action::RenderNote {} => {
+                self.rendered.set(true);
+                "已打开笔记预览。"
+            }
+            #[cfg(target_os = "linux")]
+            _ => "此操作只能在浏览页使用。",
+        }
+    }
+}
 
 pub(crate) fn notes(
     draft: Signal<String>,
@@ -27,6 +85,7 @@ pub(crate) fn notes(
     impl IntoIterator<Item = impl IntoElement>,
     nsh_core::element::Input,
     impl Fn() -> Feedback + Copy,
+    NoteAssistant,
 ) {
     let zoom = Zoom::current();
     let files = NoteFiles::new(draft, account);
@@ -229,7 +288,6 @@ pub(crate) fn notes(
         .child(when(
             move || rendered.get(),
             move || {
-                let markdown = draft.get_untracked();
                 scroll()
                     .test_id("markdown-document")
                     .label("Markdown 预览")
@@ -238,10 +296,11 @@ pub(crate) fn notes(
                     .flex_1()
                     .min_h_0()
                     .p(zoom.size(8.0))
-                    .child(preview(markdown))
+                    .child(dynamic(move || preview(draft.get())))
             },
         ));
-    (page, actions, title, move || files.feedback())
+    let assistant = NoteAssistant { files, rendered };
+    (page, actions, title, move || files.feedback(), assistant)
 }
 
 fn preview(markdown: String) -> impl IntoElement {

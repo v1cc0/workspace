@@ -19,8 +19,10 @@ pub(crate) fn browser_view(
     impl IntoElement,
     impl IntoIterator<Item = impl IntoElement>,
     impl Fn() -> Feedback + Copy,
+    super::BrowserAssistant,
 ) {
     let zoom = Zoom::current();
+    let assistant = super::BrowserAssistant::new();
     let field = element_ref();
     effect(move || {
         if selected.get() {
@@ -53,6 +55,7 @@ pub(crate) fn browser_view(
             history.set((false, false));
             page.set(PageStatus::Idle);
             generation.set(current);
+            assistant.page.set(None);
         }
         status.set(super::status());
     });
@@ -192,11 +195,14 @@ pub(crate) fn browser_view(
                     .prop("back", move || JsonValue::from(back.get()))
                     .prop("forward", move || JsonValue::from(forward.get()))
                     .prop("reload", move || JsonValue::from(reload.get()))
+                    .prop("assistant", move || assistant.props())
                     .on_native_event(move |event: &NativeEvent| {
                         if generation.get_untracked() != Some(id) {
                             return;
                         }
                         match event.name.as_ref() {
+                            "assistantPage" => assistant.page.set(event.data.as_u64()),
+                            "assistantResult" => assistant.result(&event.data),
                             "historyChanged" => {
                                 history.set((
                                     event.data["back"].as_bool().unwrap_or(false),
@@ -232,7 +238,7 @@ pub(crate) fn browser_view(
                     })
             },
         ));
-    (content, sites, feedback)
+    (content, sites, feedback, assistant)
 }
 
 fn http_diagnostic(status: u64) -> Diagnostic {

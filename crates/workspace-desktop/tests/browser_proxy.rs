@@ -25,15 +25,21 @@ const PASSWORD: &str = "fixture-only";
 
 static SOURCE: Mutex<String> = Mutex::new(String::new());
 static EVENTS: Mutex<Vec<(String, JsonValue)>> = Mutex::new(Vec::new());
+static ASSISTANT_COMMAND: Mutex<JsonValue> = Mutex::new(JsonValue::Null);
 
 #[component]
 fn BrowserFixture() -> impl IntoElement {
     let src = SOURCE.lock().unwrap().clone();
+    let command = signal(JsonValue::Null);
+    set_interval(Duration::from_millis(20), move || {
+        command.set(ASSISTANT_COMMAND.lock().unwrap().clone());
+    });
     view().flex_1().child(
         native("workspace.browser")
             .flex_1()
             .prop("src", JsonValue::from(src))
             .prop("zoom", JsonValue::from(1.25))
+            .prop("assistant", move || command.get())
             .on_native_event(|event: &NativeEvent| {
                 EVENTS
                     .lock()
@@ -153,6 +159,18 @@ async fn origin(
                 r#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"><rect width="1" height="1"/></svg>"#,
             ),
             "/resource" => ("200 OK", "Content-Type: text/plain\r\n", "ok"),
+            "/inbox" => (
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                r#"<!doctype html><title>Fixture inbox</title>
+<p>Visible fixture message</p>
+<div hidden>Hidden fixture content</div>
+<div contenteditable>Editable fixture content</div>
+<textarea>Fixture field value</textarea>
+<div style="height: 20px; overflow: hidden"><div style="height: 50px"></div><p>Clipped fixture content</p></div>
+<a href="/loopback">Open fixture thread</a>
+<div style="height: 140vh"></div><p>Below fold message</p>"#,
+            ),
             "/blocked-frame" => (
                 "200 OK",
                 "Content-Type: text/html\r\n",
@@ -450,6 +468,78 @@ fn native_browser_uses_quic_for_http_https_and_fails_closed() -> anyhow::Result<
         network.errors.lock().unwrap()
     );
 
+    load(&app, format!("http://{}/inbox", network.http));
+    let current_page = || {
+        EVENTS
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|(name, _)| name == "assistantPage")
+            .and_then(|(_, data)| data.as_u64())
+    };
+    wait_for("assistant page ready", || current_page().is_some());
+    let page = current_page().unwrap();
+    let operation = |serial, action| {
+        *ASSISTANT_COMMAND.lock().unwrap() =
+            serde_json::json!({"serial": serial, "page": page, "action": action});
+        let result = || {
+            EVENTS
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|(name, data)| name == "assistantResult" && data[0] == serial)
+                .map(|(_, data)| data[1].clone())
+        };
+        wait_for("assistant browser operation", || result().is_some());
+        result().unwrap()
+    };
+    let excerpt = operation(1, JsonValue::Null);
+    let excerpt = excerpt.as_str().expect("viewport text");
+    assert!(excerpt.contains("Visible fixture message"), "{excerpt:?}");
+    for excluded in [
+        "Hidden fixture content",
+        "Editable fixture content",
+        "Fixture field value",
+        "Clipped fixture content",
+        "Below fold message",
+    ] {
+        assert!(!excerpt.contains(excluded), "{excerpt:?}");
+    }
+    assert!(
+        operation(
+            2,
+            serde_json::json!({"name":"scroll_page", "arguments":{"down":true}})
+        )
+        .is_string()
+    );
+    assert!(
+        operation(3, JsonValue::Null)
+            .as_str()
+            .unwrap()
+            .contains("Below fold message")
+    );
+    assert!(
+        operation(
+            4,
+            serde_json::json!({"name":"scroll_page", "arguments":{"down":false}})
+        )
+        .is_string()
+    );
+    assert!(operation(5, serde_json::json!({"name":"open_page_link", "arguments":{"label":"Open fixture thread"}})).is_string());
+    wait_for("linked fixture thread", || {
+        EVENTS
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, data)| data.as_str() == Some("loopback-ready"))
+    });
+    wait_for("new assistant page", || {
+        current_page().is_some_and(|id| id != page)
+    });
+    assert!(operation(6, JsonValue::Null).is_null());
+    *ASSISTANT_COMMAND.lock().unwrap() = JsonValue::Null;
+
     load(&app, format!("http://{}/blocked-frame", network.http));
     wait_for("the page and its delayed frame navigation", || {
         let events = EVENTS.lock().unwrap();
@@ -529,7 +619,7 @@ fn native_browser_uses_quic_for_http_https_and_fails_closed() -> anyhow::Result<
     window.close();
     network.client.close(0_u32.into(), b"P0 done");
     println!(
-        "HTTP, HTTPS, redirects, CSS, images, script, fetch and WS/WSS traversed QUIC; invalid URL, loopback and strict failure checks passed"
+        "Browser routes, assistant viewport and actions, and strict proxy failure checks passed"
     );
     Ok(())
 }
