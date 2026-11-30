@@ -73,9 +73,24 @@ test("notes render on demand and return to the unchanged Markdown source", async
   await app.waitFor("[图片预览已关闭]");
   expect(app.shows(editor)).toBe(false);
   await app.press("id:tab-notes");
+  await app.waitFor("text:返回编辑原文");
   await app.press("id:note-render");
   expect(app.shows("id:markdown-document")).toBe(false);
   expect(app.value(editor)).toBe(content);
+});
+
+test("the preview scales ordinary Markdown text with the interface", async () => {
+  const app = await open(".", { width: 800, height: 600, platform: "linux", reducedMotion: true });
+  const line = "id:markdown-document >> text:测试字号";
+  await app.clear(editor);
+  await app.type(editor, "测试字号");
+  await app.press("id:tab-notes");
+  await app.press("id:note-render");
+  await app.waitFor(line);
+  const initial = app.layout(line)!.height;
+  for (let i = 0; i < 10; i++) await app.keyboard.press("ctrl+=");
+  await app.waitFor("text:缩放 200%");
+  expect(app.layout(line)!.height).toBeGreaterThan(initial * 1.8);
 });
 
 test("long drafts remain editable with reduced motion in a small dark window", async () => {
@@ -188,8 +203,8 @@ test("Ctrl zoom is bounded and resets while the editor has focus", async () => {
   await app.type("id:markdown-editor", "缩放时保留这段文字");
   await app.keyboard.press("ctrl+=");
   await app.waitFor("text:缩放 110%");
-  for (let i = 0; i < 6; i++) await app.keyboard.press("ctrl+=");
-  await app.waitFor("text:缩放 160%");
+  for (let i = 0; i < 10; i++) await app.keyboard.press("ctrl+=");
+  await app.waitFor("text:缩放 200%");
   const titleField = app.layout(title)!;
   const notes = app.layout("id:tab-notes")!;
   const browse = app.layout("id:tab-browser")!;
@@ -201,8 +216,26 @@ test("Ctrl zoom is bounded and resets while the editor has focus", async () => {
   expect(underline.y).toBeGreaterThan(notes.y + notes.height);
   expect(underline.height).toBe(2);
   expect(account.x + account.width).toBeLessThan(windowWidth);
+  const composer = app.layout("id:assistant-composer")!;
+  const statusY = app.layout("id:workspace-status")!.y;
+  const thread = app.layout("id:assistant-thread")!;
+  expect(thread.height).toBeGreaterThan(0);
+  expect(composer.y + composer.height).toBeLessThan(statusY);
+  for (const id of ["assistant-attach-pdf", "assistant-generate-image", "assistant-send"]) {
+    const action = app.layout("id:" + id)!;
+    expect(action.x).toBeGreaterThanOrEqual(composer.x);
+    expect(action.x + action.width).toBeLessThanOrEqual(composer.x + composer.width);
+  }
+  await app.keyboard.press("alt+2");
+  const addressField = "id:browser-address";
+  await app.waitFor(addressField);
+  expect(app.layout(addressField)!.width).toBeGreaterThan(100);
+  const openButton = app.layout("id:browser-open")!;
+  expect(openButton.x + openButton.width).toBeLessThan(composer.x);
+  await app.keyboard.press("alt+1");
+  await app.waitFor(editor);
   await app.keyboard.press("ctrl+-");
-  await app.waitFor("text:缩放 150%");
+  await app.waitFor("text:缩放 190%");
   await app.keyboard.press("ctrl+0");
   await app.waitFor("text:缩放 100%");
   for (let i = 0; i < 3; i++) await app.keyboard.press("ctrl+-");

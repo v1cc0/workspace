@@ -135,6 +135,7 @@ pub(crate) fn browser_view(
         .child(
             view()
                 .flex_row()
+                .flex_wrap()
                 .items_center()
                 .gap(zoom.size(6.0))
                 .child(action_button(
@@ -158,19 +159,28 @@ pub(crate) fn browser_view(
                     move || !ready() || navigation.get().0.is_empty(),
                     move || reload.update(|value| *value += 1),
                 ))
-                .child(browser_address(
-                    field,
-                    move || address.get(),
-                    move |value| address.set(value.to_owned()),
-                    navigate,
-                ))
-                .child(action_button(
-                    "browser-open",
-                    || "打开",
-                    true,
-                    move || !ready(),
-                    move || navigate(&address.get_untracked()),
-                )),
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(zoom.size(6.0))
+                        .flex_1()
+                        .basis(zoom.size(120.0))
+                        .min_w_0()
+                        .child(browser_address(
+                            field,
+                            move || address.get(),
+                            move |value| address.set(value.to_owned()),
+                            navigate,
+                        ))
+                        .child(action_button(
+                            "browser-open",
+                            || "打开",
+                            true,
+                            move || !ready(),
+                            move || navigate(&address.get_untracked()),
+                        )),
+                ),
         )
         .child(each(
             move || {

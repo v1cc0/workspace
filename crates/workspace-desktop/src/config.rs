@@ -15,7 +15,7 @@ const CONFIG_NAME: &str = "config.toml";
 const EXAMPLE: &str = include_str!("../config.toml.example");
 const DEFAULT_ORIGIN: &str = "http://127.0.0.1:8789";
 pub(crate) const DEFAULT_WINDOW_SCALE: i32 = 100;
-pub(crate) const WINDOW_SCALE_RANGE: RangeInclusive<i32> = 80..=160;
+pub(crate) const WINDOW_SCALE_RANGE: RangeInclusive<i32> = 80..=200;
 
 pub(crate) fn config_dir() -> Option<PathBuf> {
     env::var_os("XDG_CONFIG_HOME")
@@ -197,10 +197,10 @@ mod tests {
         let config = "# My settings\npublic_origin = \"http://127.0.0.1:8790\" # login\nwindow_scale  = 130 # zoom\n\n[other]\nlegacy = true\n";
         let without_scale = config.replace("window_scale  = 130 # zoom\n", "");
         fs::write(&path, &without_scale)?;
-        save_window_scale_in(&dir, 160)?;
-        assert_eq!(read_window_scale(&dir), 160);
+        save_window_scale_in(&dir, 200)?;
+        assert_eq!(read_window_scale(&dir), 200);
         assert_eq!(
-            fs::read_to_string(&path)?.replace("window_scale = 160\n", ""),
+            fs::read_to_string(&path)?.replace("window_scale = 200\n", ""),
             without_scale
         );
 
@@ -217,7 +217,7 @@ mod tests {
         let temp = tempfile::tempdir()?;
         let dir = temp.path();
         let path = dir.join(CONFIG_NAME);
-        for value in ["\"130\"", "130.0", "79", "161", "9223372036854775807"] {
+        for value in ["\"130\"", "130.0", "79", "201", "9223372036854775807"] {
             fs::write(&path, format!("window_scale = {value}\n"))?;
             assert_eq!(read_window_scale(dir), 100);
             assert_eq!(read_origin(dir).unwrap(), DEFAULT_ORIGIN);

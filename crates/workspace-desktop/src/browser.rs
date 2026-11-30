@@ -246,7 +246,11 @@ impl NativeComponent for Browser {
         }
         if name == "zoom" {
             if let Some(factor) = value.as_f64() {
-                self.web.set_zoom_level(factor.clamp(0.8, 1.6));
+                let range = crate::config::WINDOW_SCALE_RANGE;
+                self.web.set_zoom_level(factor.clamp(
+                    f64::from(*range.start()) / 100.0,
+                    f64::from(*range.end()) / 100.0,
+                ));
             }
             return;
         }

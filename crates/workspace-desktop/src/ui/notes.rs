@@ -2,11 +2,11 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use mermaid_rs_renderer::{RenderOptions, Theme};
 use nsh_base::{
     text_view,
-    text_view::{CustomNode, MarkdownExtension, TextViewPart as Part, TextViewParts},
+    text_view::{CustomNode, MarkdownExtension, PartStyle, TextViewStyles},
     theme,
 };
 use nsh_core::{
-    element::{ImageSrc, Selection, blocking},
+    element::{ImageSrc, Selection, StyleRefinement, blocking},
     geometry::{Points, Size},
     keymap::When,
     prelude::*,
@@ -17,6 +17,8 @@ use super::{
     title_field, vim,
 };
 use crate::{account::Account, assistant::Action};
+
+const NOTE_TEXT_SIZE: f32 = 15.0;
 
 #[derive(Clone, Copy)]
 pub(crate) struct NoteAssistant {
@@ -39,6 +41,9 @@ impl NoteAssistant {
                 replace,
                 preview,
             } => {
+                if markdown.trim().is_empty() || markdown.contains('\0') {
+                    return "助手返回的 Markdown 无法写入笔记。";
+                }
                 let mut body = if replace {
                     String::new()
                 } else {
@@ -143,7 +148,7 @@ pub(crate) fn notes(
             "note-render",
             move || {
                 if rendered.get() {
-                    "返回源码"
+                    "返回编辑原文"
                 } else {
                     "渲染笔记"
                 }
@@ -280,9 +285,12 @@ pub(crate) fn notes(
                     .flex_1()
                     .min_h_0()
                     .p(zoom.size(8.0))
-                    .text_size(zoom.size(15.0))
+                    .text_size(zoom.size(NOTE_TEXT_SIZE))
                     .font_family(nsh_core::element::FONT_MONO)
-                    .style_when(move || rendered.get(), |s| s.hidden())
+                    .style_when(
+                        move || rendered.get(),
+                        |s| s.hidden().pointer_events(PointerEvents::None),
+                    )
             },
         ))
         .child(when(
@@ -305,25 +313,31 @@ pub(crate) fn notes(
 
 fn preview(markdown: String) -> impl IntoElement {
     let zoom = Zoom::current();
-    let mut parts = TextViewParts::new();
-    for (part, size, leading) in [
-        (Part::Root, 15.0, 1.7),
-        (Part::Heading1, 27.0, 1.25),
-        (Part::Heading2, 20.0, 1.35),
-        (Part::Heading3, 17.0, 1.35),
-        (Part::Heading4, 15.0, 1.35),
-        (Part::Heading5, 15.0, 1.35),
-        (Part::Heading6, 15.0, 1.35),
-        (Part::CodeBlockCode, 13.0, 1.6),
-        (Part::Table, 14.0, 1.55),
-    ] {
-        parts = parts.part(part, move |s| {
-            s.text_size(zoom.size(size))
-                .line_height(move || nsh_core::LineHeight::from(px(size * leading * zoom.factor())))
-        });
-    }
-    provide_context(parts);
     text_view()
+        .styles(move || {
+            let part = |size: f32, leading: f32| {
+                let scaled = size * zoom.factor();
+                Some(PartStyle(
+                    StyleRefinement::default()
+                        .text_size(px(scaled))
+                        .line_height(nsh_core::LineHeight::from(px(scaled * leading)))
+                        .into(),
+                ))
+            };
+            TextViewStyles {
+                root: part(NOTE_TEXT_SIZE, 1.7),
+                heading1: part(27.0, 1.25),
+                heading2: part(20.0, 1.35),
+                heading3: part(17.0, 1.35),
+                heading4: part(NOTE_TEXT_SIZE, 1.35),
+                heading5: part(NOTE_TEXT_SIZE, 1.35),
+                heading6: part(NOTE_TEXT_SIZE, 1.35),
+                code_block_code: part(NOTE_TEXT_SIZE, 1.6),
+                code: part(NOTE_TEXT_SIZE, 1.6),
+                table: part(NOTE_TEXT_SIZE, 1.55),
+                ..Default::default()
+            }
+        })
         .markdown(markdown)
         .extensions(vec![MarkdownExtension::language("mermaid", "mermaid")])
         .render_custom(|node: &CustomNode| mermaid_preview(node.text.clone()))

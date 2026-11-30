@@ -1,13 +1,20 @@
+use std::io::Write;
+
+use base64::{Engine, engine::general_purpose::STANDARD};
 use nsh_base::{h_resizable, resizable_panel, text_view, text_view::MarkdownOptions, theme};
 use nsh_core::{
-    element::{ScrollEvent, Spawned, SubmitBehavior, after_render, announce_for_accessibility},
-    geometry::{Bounds, Points},
+    element::{
+        ImageSrc, ScrollEvent, Spawned, SubmitBehavior, after_render, announce_for_accessibility,
+        blocking,
+    },
+    file_dialog::{FileFilter, OpenDialog, SaveDialog},
+    geometry::{Bounds, Points, Size},
     keymap::When,
     prelude::*,
 };
 
 use super::{Zoom, action_button, duration, notes::NoteAssistant, text_input};
-use crate::assistant::{self, Action, Message, Tab};
+use crate::assistant::{self, Action, GeneratedImage, Message, Pdf, Tab};
 #[cfg(target_os = "linux")]
 use crate::browser::BrowserAssistant;
 
@@ -153,6 +160,8 @@ struct Turn {
     status: Option<&'static str>,
     tab: Tab,
     shared_page: bool,
+    pdf_name: Option<SharedString>,
+    image: Option<GeneratedImage>,
     proposal: Option<(Action, Target)>,
     applied: Option<String>,
 }
@@ -162,6 +171,14 @@ enum Target {
     Notes((u64, u64)),
     #[cfg(target_os = "linux")]
     Browser(Option<u64>),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum SendMode {
+    Chat,
+    #[cfg(target_os = "linux")]
+    Page,
+    Image,
 }
 
 fn chat(
@@ -174,10 +191,12 @@ fn chat(
         true => Tab::Browser,
         _ => Tab::Notes,
     };
-    #[cfg(target_os = "linux")]
     let chat_owner = Owner::current();
     let zoom = Zoom::current();
     let draft = signal(String::new());
+    let pdf = signal(None::<Pdf>);
+    let picking = signal(false);
+    let attachment_error = signal(None::<&'static str>);
     let turns = signal(Vec::<Turn>::new());
     let busy = signal(false);
     let request = stored(None::<Spawned<()>>);
@@ -221,15 +240,26 @@ fn chat(
             }),
         }
     };
-    let send = move |share_page: bool| {
-        if busy.get_untracked() {
-            return;
-        }
-        let prompt = draft.with_untracked(|value| value.trim().to_owned());
-        if prompt.is_empty() {
+    let send = move |mode: SendMode| {
+        if busy.get_untracked() || picking.get_untracked() {
             return;
         }
         let tab = active_tab();
+        let attachment = pdf.get_untracked();
+        if attachment.is_some() && (mode != SendMode::Chat || tab != Tab::Notes) {
+            return;
+        }
+        let mut prompt = draft.with_untracked(|value| value.trim().to_owned());
+        if prompt.is_empty() {
+            if attachment.is_none() {
+                return;
+            }
+            prompt = "请用 Markdown 总结这份 PDF。".into();
+        }
+        #[cfg(target_os = "linux")]
+        let share_page = mode == SendMode::Page;
+        #[cfg(not(target_os = "linux"))]
+        let share_page = false;
         let target = match tab {
             Tab::Notes => Target::Notes(notes.target()),
             #[cfg(target_os = "linux")]
@@ -243,6 +273,7 @@ fn chat(
                     turn.tab == tab
                         && turn.status.is_none()
                         && !turn.shared_page
+                        && turn.pdf_name.is_none()
                         && !turn.reply.is_empty()
                 })
                 .take(CONTEXT_TURNS)
@@ -255,22 +286,50 @@ fn chat(
             turns.push(Turn {
                 prompt: prompt.clone().into(),
                 reply: SharedString::default(),
-                status: Some(if share_page {
+                status: Some(if mode == SendMode::Image {
+                    "正在生成图片…"
+                } else if attachment.is_some() {
+                    "正在总结 PDF…"
+                } else if share_page {
                     "正在读取网页…"
                 } else {
                     "正在等待回复…"
                 }),
                 tab,
                 shared_page: false,
+                pdf_name: attachment.as_ref().map(|pdf| pdf.name.clone().into()),
+                image: None,
                 proposal: None,
                 applied: None,
             })
         });
         draft.set(String::new());
+        attachment_error.set(None);
         busy.set(true);
         at_end.set(true);
         follow();
         let task = spawn(async move {
+            if mode == SendMode::Image {
+                let request_prompt = prompt.clone();
+                let result = crate::session::network(async move {
+                    Ok(assistant::generate(&request_prompt).await)
+                })
+                .await
+                .unwrap_or(Err(assistant::Error::Network));
+                match result {
+                    Ok(image) => {
+                        turns.update(|turns| turns.last_mut().unwrap().image = Some(image));
+                        finish(None);
+                    }
+                    Err(error) => {
+                        if draft.with_untracked(String::is_empty) {
+                            draft.set(prompt);
+                        }
+                        finish(Some(error.message()));
+                    }
+                }
+                return;
+            }
             #[cfg(target_os = "linux")]
             let page_text = if share_page {
                 let text = if let Target::Browser(Some(page)) = target {
@@ -301,6 +360,8 @@ fn chat(
             #[cfg(not(target_os = "linux"))]
             let page_text: Option<String> = None;
             let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(32);
+            let is_pdf = attachment.is_some();
+            let request_prompt = prompt.clone();
             let network = crate::session::network(async move {
                 let mut messages = Vec::with_capacity(history.len() * 2 + 1);
                 for turn in &history {
@@ -315,9 +376,16 @@ fn chat(
                 }
                 messages.push(Message {
                     role: "user",
-                    content: &prompt,
+                    content: &request_prompt,
                 });
-                Ok(assistant::stream(tab, &messages, page_text.as_deref(), tx).await)
+                Ok(assistant::stream(
+                    tab,
+                    &messages,
+                    page_text.as_deref(),
+                    attachment.as_ref(),
+                    tx,
+                )
+                .await)
             });
             let receive = async {
                 let mut reply = String::new();
@@ -337,14 +405,27 @@ fn chat(
             let (result, ()) = tokio::join!(network, receive);
             match result.unwrap_or(Err(assistant::Error::Network)) {
                 Ok(action) => {
-                    if let Some(action) = action {
+                    let index = turns.with_untracked(|turns| turns.len() - 1);
+                    if is_pdf {
+                        pdf.set(None);
+                        turns.update(|turns| {
+                            let turn = &mut turns[index];
+                            turn.proposal = Some((
+                                Action::WriteNote {
+                                    markdown: turn.reply.to_string(),
+                                    replace: false,
+                                    preview: false,
+                                },
+                                target,
+                            ));
+                        });
+                    } else if let Some(action) = action {
                         let needs_confirmation = match action {
                             Action::WriteNote { replace, .. } => replace,
                             #[cfg(target_os = "linux")]
                             Action::OpenPageLink { .. } => true,
                             _ => false,
                         };
-                        let index = turns.with_untracked(|turns| turns.len() - 1);
                         turns.update(|turns| turns[index].proposal = Some((action, target)));
                         if !needs_confirmation && active_tab() == tab {
                             apply(index);
@@ -352,7 +433,12 @@ fn chat(
                     }
                     finish(None);
                 }
-                Err(error) => finish(Some(error.message())),
+                Err(error) => {
+                    if is_pdf && draft.with_untracked(String::is_empty) {
+                        draft.set(prompt);
+                    }
+                    finish(Some(error.message()));
+                }
             }
         });
         request.replace(Some(task));
@@ -406,6 +492,28 @@ fn chat(
                 },
             ))
             .child(when(
+                move || turn.with(|turn| turn.as_ref().is_some_and(|t| t.pdf_name.is_some())),
+                move || {
+                    text(move || {
+                        turn.with(|turn| {
+                            turn.as_ref()
+                                .and_then(|t| t.pdf_name.clone())
+                                .unwrap_or_default()
+                        })
+                    })
+                    .text_size(zoom.size(12.0))
+                    .text_color(move || theme().muted_foreground)
+                },
+            ))
+            .child(when(
+                move || turn.with(|turn| turn.as_ref().is_some_and(|t| t.image.is_some())),
+                move || {
+                    turn.get_untracked()
+                        .and_then(|t| t.image)
+                        .map(|result| generated_image(result, zoom, chat_owner))
+                },
+            ))
+            .child(when(
                 move || turn.with(|turn| turn.as_ref().is_some_and(|t| t.shared_page)),
                 move || {
                     text("本条附带网页文字")
@@ -441,6 +549,8 @@ fn chat(
                         #[cfg(target_os = "linux")]
                         Action::OpenPageLink { label } => ("打开同站链接", label),
                     };
+                    let show_detail =
+                        turn.with_untracked(|t| t.as_ref().is_some_and(|t| t.pdf_name.is_none()));
                     view()
                         .gap(zoom.size(8.0))
                         .p(zoom.size(8.0))
@@ -448,7 +558,7 @@ fn chat(
                         .border_color(move || theme().border)
                         .rounded(move || px(theme().radius.0 * zoom.factor()))
                         .child(
-                            (!detail.is_empty())
+                            (show_detail && !detail.is_empty())
                                 .then(|| text(detail).selectable(true).text_size(zoom.size(13.0))),
                         )
                         .child(view().items_start().child(action_button(
@@ -534,17 +644,46 @@ fn chat(
                 .duration(duration)
                 .ease_out()
                 .p(zoom.size(4.0))
+                .child(when(
+                    move || pdf.with(Option::is_some),
+                    move || {
+                        view().flex_row().items_center().gap(zoom.size(4.0))
+                            .child(text(move || pdf.with(|file| {
+                                file.as_ref().map(|file| file.name.clone()).unwrap_or_default()
+                            })).test_id("assistant-pdf-name").truncate().min_w_0().flex_1().text_size(zoom.size(12.0)))
+                            .child(action_button(
+                                "assistant-remove-pdf",
+                                || "移除 PDF",
+                                false,
+                                move || busy.get() || picking.get(),
+                                move || {
+                                    pdf.set(None);
+                                    attachment_error.set(None);
+                                    input.focus();
+                                },
+                            ))
+                    },
+                ))
+                .child(when(
+                    move || attachment_error.get().is_some() || (browser.get() && pdf.with(Option::is_some)),
+                    move || {
+                        text(move || attachment_error.get().unwrap_or("请切回笔记后发送 PDF。"))
+                            .test_id("assistant-attachment-status")
+                            .text_size(zoom.size(12.0))
+                            .text_color(move || theme().muted_foreground)
+                    },
+                ))
                 .child(
                     text_input()
                         .element_ref(&input)
                         .test_id("assistant-input")
                         .label("给助手发消息")
-                        .placeholder("给助手发消息…")
+                        .placeholder(move || if pdf.with(Option::is_some) { "输入摘要要求，或直接发送…" } else { "给助手发消息…" })
                         .value(draft)
                         .on_change(move |value: &str| draft.set(value.to_owned()))
                         .multiline(true)
                         .submit_behavior(SubmitBehavior::Submit)
-                        .on_submit(move |_: &str| send(false))
+                        .on_submit(move |_: &str| send(SendMode::Chat))
                         .max_length(assistant::PROMPT_LIMIT)
                         .bg(move || theme().background)
                         .p(zoom.size(8.0))
@@ -554,8 +693,54 @@ fn chat(
                 .child(
                     view()
                         .flex_row()
+                        .flex_wrap()
                         .justify_end()
                         .gap(zoom.size(4.0))
+                        .child(when(
+                            move || active_tab() == Tab::Notes && pdf.with(Option::is_none),
+                            move || action_button(
+                                "assistant-attach-pdf",
+                                || "添加 PDF",
+                                false,
+                                move || busy.get() || picking.get(),
+                                move || {
+                                    if picking.get_untracked() { return; }
+                                    picking.set(true);
+                                    attachment_error.set(None);
+                                    chat_owner.run(move || {
+                                        spawn(async move {
+                                            let dialog = OpenDialog::files()
+                                                .title("选择 PDF（最多 20 MiB）")
+                                                .button_label("添加到消息")
+                                                .filter(FileFilter::new("PDF", ["pdf"]));
+                                            let error = match pick_paths(dialog).await {
+                                                Ok(Some(paths)) => {
+                                                    if let Some(path) = paths.into_iter().next() {
+                                                        match blocking(move || Pdf::read(&path)).await {
+                                                            Ok(Ok(file)) => { pdf.set(Some(file)); None }
+                                                            _ => Some("无法读取 PDF。请选择不超过 20 MiB 的 PDF 文件。"),
+                                                        }
+                                                    } else { None }
+                                                }
+                                                Ok(None) => None,
+                                                Err(_) => Some("无法打开 PDF 文件选择器。"),
+                                            };
+                                            attachment_error.set(error);
+                                            picking.set(false);
+                                            input.focus();
+                                            if let Some(message) = error { announce_for_accessibility(message); }
+                                        });
+                                    });
+                                },
+                            ).px(zoom.size(6.0)),
+                        ))
+                        .child(action_button(
+                            "assistant-generate-image",
+                            || "生成图片",
+                            false,
+                            move || busy.get() || picking.get() || pdf.with(Option::is_some) || draft.with(|value| value.trim().is_empty()),
+                            move || { send(SendMode::Image); input.focus(); },
+                        ).px(zoom.size(6.0)))
                         .child({
                             #[cfg(target_os = "linux")]
                             let attach = Some(when(
@@ -566,12 +751,12 @@ fn chat(
                                         || "共享网页并发送",
                                         false,
                                         move || {
-                                            busy.get()
+                                            busy.get() || picking.get() || pdf.with(Option::is_some)
                                                 || web.page.get().is_none()
                                                 || draft.with(|value| value.trim().is_empty())
                                         },
                                         move || {
-                                            send(true);
+                                            send(SendMode::Page);
                                             input.focus();
                                         },
                                     )
@@ -586,19 +771,97 @@ fn chat(
                             "assistant-send",
                             move || if busy.get() { "停止" } else { "发送" },
                             true,
-                            move || !busy.get() && draft.with(|value| value.trim().is_empty()),
+                            move || !busy.get() && (picking.get() || if pdf.with(Option::is_some) {
+                                active_tab() != Tab::Notes
+                            } else { draft.with(|value| value.trim().is_empty()) }),
                             move || {
                                 if busy.get_untracked() {
                                     if let Some(task) = request.replace(None) {
                                         task.cancel();
                                     }
+                                    if pdf.with_untracked(Option::is_some) && draft.with_untracked(String::is_empty) {
+                                        draft.set(turns.with_untracked(|turns| turns.last().unwrap().prompt.to_string()));
+                                    }
                                     finish(Some("已停止生成。"));
                                 } else {
-                                    send(false);
+                                    send(SendMode::Chat);
                                 }
                                 input.focus();
                             },
                         )),
                 ),
         )
+}
+
+fn generated_image(result: GeneratedImage, zoom: Zoom, owner: Owner) -> impl IntoElement {
+    let size = Size::new(px(result.width as f32), px(result.height as f32));
+    let src = ImageSrc::from(format!(
+        "data:image/png;base64,{}",
+        STANDARD.encode(&result.bytes)
+    ))
+    .size(size);
+    let saved = signal(None::<&'static str>);
+    let saving = signal(false);
+    view()
+        .items_start()
+        .gap(zoom.size(8.0))
+        .child(
+            image(src)
+                .test_id("assistant-generated-image")
+                .label("助手生成的图片")
+                .w_full()
+                .max_w(zoom.size(480.0))
+                .aspect_ratio(size.width.0 / size.height.0),
+        )
+        .child(action_button(
+            "assistant-save-image",
+            || "保存 PNG",
+            false,
+            move || saving.get(),
+            move || {
+                let bytes = result.bytes.clone();
+                saving.set(true);
+                owner.run(move || {
+                    spawn(async move {
+                        let dialog = SaveDialog::new()
+                            .file_name("生成图片.png")
+                            .filter(FileFilter::new("PNG", ["png"]));
+                        let message = match pick_save_path(dialog).await {
+                            Ok(Some(path)) => {
+                                let result = blocking(move || -> std::io::Result<()> {
+                                    let dir =
+                                        path.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
+                                    let mut file = tempfile::NamedTempFile::new_in(dir)?;
+                                    file.write_all(&bytes)?;
+                                    file.as_file().sync_all()?;
+                                    file.persist_noclobber(path).map_err(|error| error.error)?;
+                                    Ok(())
+                                })
+                                .await;
+                                match result {
+                                    Ok(Ok(())) => Some("已保存 PNG。"),
+                                    Ok(Err(error))
+                                        if error.kind() == std::io::ErrorKind::AlreadyExists =>
+                                    {
+                                        Some("文件已存在。请另选文件名。")
+                                    }
+                                    _ => Some("无法保存 PNG。"),
+                                }
+                            }
+                            Ok(None) => None,
+                            Err(_) => Some("无法打开保存对话框。"),
+                        };
+                        saved.try_set(message);
+                        saving.try_set(false);
+                        if let Some(message) = message {
+                            announce_for_accessibility(message);
+                        }
+                    });
+                });
+            },
+        ))
+        .child(when(
+            move || saved.get().is_some(),
+            move || text(move || saved.get().unwrap_or_default()).text_size(zoom.size(12.0)),
+        ))
 }
