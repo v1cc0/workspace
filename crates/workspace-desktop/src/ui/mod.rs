@@ -1,3 +1,4 @@
+pub(crate) mod assistant;
 mod note_files;
 mod note_picker;
 mod notes;

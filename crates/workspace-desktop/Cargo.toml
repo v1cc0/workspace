@@ -15,15 +15,18 @@ markdown2pdf = { version = "1.6.2", default-features = false }
 mermaid-rs-renderer = { version = "0.3.1", default-features = false }
 env_logger = "0.11"
 base64 = "0.23.1"
+dotenvy = "0.15.7"
+eventsource-stream2 = "0.4.0"
+futures-util = { version = "0.3.34", default-features = false }
 getrandom = "0.4.3"
 keyring = "4.2.0"
-reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls", "stream"] }
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11.1"
 tempfile = "3.27.0"
-tokio = { version = "1.54.1", features = ["io-util", "net", "rt-multi-thread", "sync", "time"] }
+tokio = { version = "1.54.1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 toml = { version = "1.2.1", default-features = false, features = ["std", "serde", "parse"] }
 toml_edit = "0.25.21"
 url = "2.5"

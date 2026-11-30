@@ -52,6 +52,12 @@ GTK_IM_MODULE=fcitx cargo test --locked --test browser_proxy native_browser -- -
 
 根目录的 `cargo build --release` 生成 `workspace`（NSH 桌面）和 `workspace-server`（登录服务）。二进制位于 Cargo 构建目录的 `release/` 下，本项目默认路径为 `target/release/`。如果 Cargo 配置了自定义构建目录，运行 `cargo metadata --no-deps --format-version 1` 查看 `target_directory`。要直接输入 `workspace` 启动，请将对应的 `release/` 目录加入 `PATH`。
 
+### GPT-6.2 Sol 助手
+
+从仓库根目录（或其子目录）运行 `workspace`。右侧助手读取最近一层的 `.env.local`，使用 `OPENAI_API_URL` 和 `OPENAI_API_KEY`。地址可填 Responses API 的基础地址（例如 `https://api.openai.com/v1`）或完整的 `/responses` 地址。此文件不应提交；建议权限为 `0600`。修改配置后，下次发送即生效。
+
+拖动分隔线调整宽度，或按 `Alt+Shift+←/→`。消息在右侧独立滚动，输入框固定在底部。`Enter` 发送，`Shift+Enter` 换行，回复时可点「停止」。对话只保留在当前窗口；每次发送新消息和最近 12 轮成功对话，请求中关闭 Responses 对象存储。工作区不会自动发送笔记、附件、浏览记录或本机文件。API 使用量由配置的服务商计费。
+
 ### 在另一台 Linux 机器构建
 
 从仓库根目录运行 `./build-remote.sh dev`，通过 SSH 在 `dev` 上构建桌面和服务端 Release 版。也可以运行 `./build-remote.sh`，使用本地 `.cargo-remote.toml` 中第一个 `[[remote]]` 的 `host`（需 Python 3.11 或更新版本）。脚本同步 Git 已跟踪的源码及其未提交修改。新文件需先 `git add`。

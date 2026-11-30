@@ -35,6 +35,18 @@ Linux GTK captures at 800×600 show the editable title, cloud picker and pink ta
 
 Linux GTK captures in `.nsh/mermaid-{title,editor,preview}-{light,dark}.png` show square field edges, bold italic titles, aligned insets and readable diagrams. Pixel checks confirmed the two-point pink underline spans the focused field in both appearances. Native input tests covered editing, opening the preview and returning to the same source. The compositor supplied a 1920×2120 viewport. The related menu hover and pressed styles were not re-tested, and complete screen-reader navigation remains open.
 
+## AI assistant
+
+The Notes page keeps its editor or preview on the left. A native, resizable divider separates it from the right-hand conversation. The panel uses NSH's shadcn theme tokens and the [AI Elements Chat](https://ui.shadcn.com/docs/ai-elements/base/chat) and [Prompt Input](https://ui.shadcn.com/docs/ai-elements/base/prompt-input) patterns: muted user bubbles, unframed model replies and a fixed multiline composer below an independent scroller. Only the chat text is sent. The panel owns the unsaved conversation and composer for the window. The desktop targets use the same composition, with Linux as the initial verification target.
+
+| State change | Motion | Reduced motion |
+| --- | --- | --- |
+| Splitter drag and keyboard resize | The native splitter follows the pointer; the keyboard moves it one step. No spring on release | Same |
+| Composer focus, send and stop controls | Inherited 120 ms color transition, ease-out; immediate focus ring | Immediate |
+| Sending, streamed reply, stop and error | Stream text in place. Follow the latest text only while at the end. Keep the composer and scroll position stable while reading earlier text. Announce completion or failure once | Same |
+
+Linux GTK captures in `.nsh/assistant-{light,dark}.png` show the theme radius, readable type, aligned composer and native grip, and distinct disabled Send. In the native window, the initial 48% width, pointer drag, keyboard sizing, live Sol reply and Stop all passed. The composer stayed at the same bottom coordinate. Headless tests preserve the chat draft across tabs with reduced motion. The Wayland test driver inserts a newline directly instead of dispatching a real Return to the native input. Physical Return and IME composition, exact hover and press timing, long-thread scroll behavior, and full screen-reader and non-Linux verification remain open.
+
 ## Earlier NSH 0.6 baseline
 
 ### Scope and foundations

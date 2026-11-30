@@ -5,6 +5,38 @@ const title = "id:note-title";
 const status = (texts: string[], value: string) => texts.some((text) => text.includes(value));
 const content = "# 新笔记\n\n中文实时预览\n\n| 列名 |\n| --- |\n| 内容 |\n\n~~已删除~~\n\n```rust\nlet value = 1;\n```\n\n```mermaid\nflowchart LR\n  A[Start] --> B[Done]\n```\n\n~~~mermaid\nsequenceDiagram\n  Alice->>Bob: Hello\n~~~\n\n```mermaid\ninvalid diagram\n```\n\n![封面](https://example.com/cover.png)\n";
 
+test("assistant resizes without moving the composer and keeps its draft across tabs", async () => {
+  const app = await open(".", { width: 800, height: 600, platform: "linux", reducedMotion: true });
+  const composer = "id:assistant-composer";
+  const field = "id:assistant-input";
+  const assistant = "id:assistant-panel";
+  const bottom = () => {
+    const frame = app.layout(composer)!;
+    return frame.y + frame.height;
+  };
+  const start = bottom();
+  const width = () => app.layout(assistant)!.width;
+  const initialWidth = width();
+  expect(app.enabled("id:assistant-send")).toBe(false);
+  await app.waitFor("role:adjustable[调整笔记和助手的宽度]");
+  await app.drag("role:adjustable[调整笔记和助手的宽度]", { x: -64, y: 0 });
+  await app.waitUntil(() => width() > initialWidth + 40);
+  const draggedWidth = width();
+  expect(Math.abs(bottom() - start)).toBeLessThan(2);
+  await app.keyboard.press("alt+shift+right");
+  await app.waitUntil(() => width() < draggedWidth - 20);
+  expect(Math.abs(bottom() - start)).toBeLessThan(2);
+  await app.type(field, "只保留在聊天框");
+  expect(app.enabled("id:assistant-send")).toBe(true);
+  await app.keyboard.press("alt+2");
+  await app.waitFor("id:browser-address");
+  expect(app.shows(assistant)).toBe(false);
+  await app.keyboard.press("alt+1");
+  await app.waitFor(field);
+  expect(app.value(field)).toBe("只保留在聊天框");
+  expect(app.value(editor)?.startsWith("# 中文笔记")).toBe(true);
+});
+
 test("notes render on demand and return to the unchanged Markdown source", async () => {
   const app = await open(".", { width: 1100, height: 760, platform: "linux", reducedMotion: true });
   expect(app.value(editor)?.startsWith("# 中文笔记\n\n")).toBe(true);

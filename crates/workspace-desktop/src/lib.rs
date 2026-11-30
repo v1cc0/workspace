@@ -1,6 +1,7 @@
 //! Workspace's Rust NSH desktop entry.
 
 mod account;
+mod assistant;
 mod atomic_file;
 #[cfg(target_os = "linux")]
 pub mod browser;
@@ -33,7 +34,7 @@ pub struct AppProps {
     pub persist_scale: bool,
 }
 
-/// The Workspace window hosts local notes and the Linux remote browser.
+/// The Workspace window hosts notes, the assistant and the Linux remote browser.
 #[component]
 pub fn App(props: AppProps) -> impl IntoElement {
     let persist_scale = props.persist_scale;
@@ -97,7 +98,11 @@ fn workspace(persist_scale: bool) -> impl IntoElement {
                 .child(navigation)
                 .child(view().flex_1().min_w_0().items_end().child(account)),
         );
-    let notes = view().flex_1().min_h_0().p(zoom.size(16.0)).child(editor);
+    let notes = view()
+        .flex_1()
+        .min_h_0()
+        .p(zoom.size(16.0))
+        .child(ui::assistant::split(editor, browser_mode));
     #[cfg(target_os = "linux")]
     let shell = shell
         .child(notes.style_when(move || browser_mode.get(), hide))
