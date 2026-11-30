@@ -12,6 +12,14 @@ cargo run --release --locked -p workspace-server -- serve
 
 登录后的桌面可通过 `/v1/notes` 查询笔记标题，通过 `/v1/notes/{id}` 读写标题和正文。服务根据登录会话识别笔记所属的 GitHub 账户。保存要求版本匹配，以防较旧的草稿覆盖新版本。每篇笔记的标题最多 120 字，Markdown 正文最多 1 MiB。
 
+## 微信登录的接入前置（待实现）
+
+Workspace 桌面端可使用微信开放平台的「网站应用」扫码授权。先完成开发者资质认证、网站应用审核和微信登录权限申请。准备可访问的产品官网、应用名称和图标、用户协议及审核资料。官网、申请主体和备案资料须满足平台审核规范。个人类目、境外主体和备案材料以申请后台的适用要求为准。[应用审核规范](https://developers.weixin.qq.com/doc/oplatform/Website_App/operation.html) · [网站应用授权登录](https://developers.weixin.qq.com/doc/oplatform/developers/dev/auth/web)
+
+获批后准备 `AppID`、`AppSecret` 和公开可达的 HTTPS 回调。在平台登记回调域或精确地址。先复用系统浏览器与桌面轮询。服务端校验一次性 `state`，用授权码向微信换取账号标识，再签发 Workspace 会话。`AppSecret` 留在服务端。后续可在受控登录页使用官方 `WxLogin` 组件显示扫码入口。登录页须在建立 QUIC 隧道之前可达。[网站应用开发配置](https://developers.weixin.qq.com/doc/oplatform/developers/product/webapp/)
+
+接入时需要将外部身份与 Workspace 账户分开。保留既有账户及其笔记和本机加密库归属，另存 GitHub 与微信的身份映射。微信身份用网站应用 `AppID` 下的 `openid`。同一个人用两种方式访问原笔记时，绑定须由用户确认并证明对两边账号的控制。登录后的远程浏览继续使用 Workspace 会话。
+
 ## 笔记数据库
 
 - `GET /v1/notes?q=关键词` 搜索标题和正文。省略 `q` 时，列表返回由 Turso 物化视图增量更新的账户笔记总数。
