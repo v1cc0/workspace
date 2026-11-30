@@ -26,3 +26,18 @@ CloakBrowser 156 的下载 API 要求密钥。本轮查询返回 HTTP 401。按�
 3. **用真实授权的指定版本做决策。** 对用户实际使用的页面和任务，重新量下载、解压、空闲与一页/五页 PSS、冷暖启动，以及关闭后的回收。记录页面成功率、登录状态和错误。若站点兼容性或 Playwright 接入确有收益，且安全与性能验收通过，再切默认入口。确认无其它消费者后才能移除 WebKitGTK 依赖。若必须保留同窗呈现，先确定可以接受的嵌入方案及成本。现有地址栏、历史和页面事件依赖 NSH 的 GTK 原生组件。保留同窗浏览需要实现可嵌入的渲染区及事件桥接。[GTK 原生组件](crates/workspace-desktop/src/browser/view.rs)
 
 本地评估的 CloakBrowser 快照为 `8a5dafd`。封装代码采用 MIT，修改版 Chromium 引擎由 CloakHQ 许可分发。文档要求每次启动提供密钥。若要随 Workspace 打包或为第三方提供浏览功能，先向供应商确认对应授权。[二进制许可条款](https://github.com/CloakHQ/CloakBrowser/blob/main/BINARY-LICENSE.md)
+
+## Amazon 卖家工作流
+
+如果首版面向卖家手动操作，先用现有 Linux WebView 验收目标站点。商品与公开评论是起点，登录、编辑上传和消息回读决定能否作为日常工作入口。
+
+| 操作 | 当前基础 | 发布前验收 |
+| --- | --- | --- |
+| 看商品及评论 | 代理测试覆盖 HTTPS、脚本、图片和动态请求。 | 打开目标站点商品，切换类目或变体，筛选评论。品牌后台的 Customer Reviews 需专业卖家账号与品牌代表权限。 |
+| 进 Seller Central | WebView 使用临时会话。隧道代次改变时重建浏览页。 | 验证账号登录、两步验证、登录跳转和新窗口。检查断线重连后的重新登录提示。 |
+| 编辑商品 | WebKitGTK 提供默认文件选择器。Workspace 尚无卖家发布回归覆盖。 | 编辑授权测试商品，上传图片，保存并重开确认。需要批量操作时补测表格下载与上传。 |
+| 回买家询问 | 买卖家消息可在后台处理。附件须符合 Amazon 消息规则。 | 用获准的测试流程打开会话、上传允许的附件并确认发送记录。若断线时提交结果不明，先查记录再重试。 |
+
+用目标用户的网络和一份全新 Workspace 配置测试首次启动。Workspace 先在系统浏览器走 GitHub 登录，再建立基于 UDP 的 QUIC 隧道。若登录链路或 UDP 不通，应用内浏览无法启动。隧道已连通时，用同一部署出口逐项验收 Amazon。若确认为浏览器兼容问题，再验证替代引擎。当前浏览入口只构建在 Linux 上。
+
+来源：[GitHub 登录入口](crates/workspace-desktop/src/account.rs#L285) · [QUIC 客户端](crates/workspace-desktop/src/browser/remote.rs#L99) · [WebView 生命周期](crates/workspace-desktop/src/browser/view.rs#L40) · [代理测试](crates/workspace-desktop/tests/browser_proxy.rs#L393) · [Seller Central](https://sell.amazon.com/tools/seller-central) · [两步验证](https://sellercentral.amazon.com/seller-forums/discussions/t/ea9e275d-0806-4f1e-8c76-c0fc39fb08c6) · [Customer Reviews](https://sell.amazon.com/tools/customer-reviews) · [买卖家消息](https://sellercentral.amazon.com/seller-forums/discussions/t/a414d05b-7c77-4a57-adcd-c63c8459e25a) · [GTK 文件选择器](https://webkitgtk.org/reference/webkitgtk/stable/signal.WebView.run-file-chooser.html)。
