@@ -2,11 +2,10 @@ use std::time::{Duration, Instant};
 
 use nsh_core::prelude::*;
 
-#[cfg(target_os = "linux")]
-use crate::browser::{self, TunnelStatus};
 use crate::{
     config,
     session::{Api, Error, Profile, VaultError, network},
+    tunnel::{self, TunnelStatus},
     ui,
 };
 
@@ -111,7 +110,6 @@ pub(crate) struct Account {
     saving: Signal<bool>,
     credential: Stored<Option<Credential>>,
     login_task: Stored<Option<Spawned<()>>>,
-    #[cfg(target_os = "linux")]
     tunnel_task: Stored<Option<Spawned<()>>>,
 }
 
@@ -128,7 +126,6 @@ pub(crate) fn account_control() -> (impl IntoElement, impl Fn() -> ui::Feedback 
         saving: signal(false),
         credential: stored(None),
         login_task: stored(None),
-        #[cfg(target_os = "linux")]
         tunnel_task: stored(None),
     };
     if let Ok(api) = account.api.get() {
@@ -167,8 +164,10 @@ pub(crate) fn account_control() -> (impl IntoElement, impl Fn() -> ui::Feedback 
         });
     }
 
-    #[cfg(target_os = "linux")]
-    cleanup(|| browser::install(None));
+    cleanup(|| {
+        tunnel::install(None);
+        tunnel::set_status(TunnelStatus::SignedOut);
+    });
     effect(move || announce_for_accessibility(status.get().text()));
 
     let control = view()
@@ -272,7 +271,6 @@ impl Account {
             }
             Status::SignedIn(..) | Status::Unverified(_) | Status::RetryLogout => {
                 if let Some(credential) = self.credential.replace(None) {
-                    #[cfg(target_os = "linux")]
                     self.close_tunnel();
                     self.status.set(Status::Busy("正在退出登录…"));
                     spawn(self.logout(api, credential));
@@ -311,7 +309,6 @@ impl Account {
         let save_result = api.save(token.clone()).await;
         let saved = save_result.is_ok();
         self.vault_error.set(save_result.err());
-        #[cfg(target_os = "linux")]
         self.open_tunnel(api, token.clone());
         self.credential.replace(Some(Credential { token, saved }));
         self.status.set(Status::SignedIn(profile, saved));
@@ -359,12 +356,10 @@ impl Account {
         match result {
             Ok(profile) => {
                 self.status.set(Status::SignedIn(profile, credential.saved));
-                #[cfg(target_os = "linux")]
                 self.open_tunnel(api, credential.token);
             }
             Err(Error::Unauthorized) => {
                 self.credential.replace(None);
-                #[cfg(target_os = "linux")]
                 self.close_tunnel();
                 self.status.set(Status::Busy("正在清理过期会话…"));
                 let result = if credential.saved {
@@ -380,7 +375,6 @@ impl Account {
                 }));
             }
             Err(_) => {
-                #[cfg(target_os = "linux")]
                 self.close_tunnel();
                 let profile = match self.status.get_untracked() {
                     Status::SignedIn(profile, _) => Some(profile),
@@ -392,23 +386,19 @@ impl Account {
         }
     }
 
-    #[cfg(target_os = "linux")]
     fn open_tunnel(self, api: Api, token: String) {
-        if !browser::initialized()
-            || browser::connected()
-            || self.tunnel_task.with(|task| task.is_some())
-        {
+        if tunnel::connected() || self.tunnel_task.with(|task| task.is_some()) {
             return;
         }
-        browser::set_status(TunnelStatus::Connecting);
+        tunnel::set_status(TunnelStatus::Connecting);
         let task = spawn(async move {
-            match network(async move { browser::connect(api, token).await }).await {
+            match network(async move { tunnel::connect(api, token).await }).await {
                 Ok(connection) => {
-                    browser::install(Some(connection));
-                    browser::set_status(TunnelStatus::Connected);
+                    tunnel::install(Some(connection));
+                    tunnel::set_status(TunnelStatus::Connected);
                 }
-                Err(error) => browser::set_status(TunnelStatus::Failed(match error {
-                    Error::TunnelUnavailable => "服务器尚未启用远程浏览。",
+                Err(error) => tunnel::set_status(TunnelStatus::Failed(match error {
+                    Error::TunnelUnavailable => error.message(),
                     Error::Unauthorized => "服务器拒绝了会话，请重新登录。",
                     _ => "无法连接服务器。",
                 })),
@@ -418,13 +408,12 @@ impl Account {
         self.tunnel_task.replace(Some(task));
     }
 
-    #[cfg(target_os = "linux")]
     fn close_tunnel(self) {
         if let Some(task) = self.tunnel_task.replace(None) {
             task.cancel();
         }
-        browser::install(None);
-        browser::set_status(TunnelStatus::SignedOut);
+        tunnel::install(None);
+        tunnel::set_status(TunnelStatus::SignedOut);
     }
 
     async fn logout(self, api: Api, credential: Credential) {

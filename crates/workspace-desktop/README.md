@@ -54,7 +54,9 @@ GTK_IM_MODULE=fcitx cargo test --locked --test browser_proxy native_browser -- -
 
 ### GPT-6.2 Sol 助手
 
-从仓库根目录（或其子目录）运行 `workspace`。右侧助手读取最近一层的 `.env.local`，使用 `OPENAI_API_URL` 和 `OPENAI_API_KEY`。地址可填 Responses API 的基础地址（例如 `https://api.openai.com/v1`）或完整的 `/responses` 地址。此文件不应提交；建议权限为 `0600`。修改配置后，下次发送即生效。
+从仓库根目录（或其子目录）运行 `workspace`。右侧助手读取最近一层的 `.env.local`，使用 `OPENAI_API_URL` 和 `OPENAI_API_KEY`。地址使用公网 HTTPS 的 443 端口，可填 Responses API 的基础地址（例如 `https://api.openai.com/v1`）或完整的 `/responses` 地址。建议把 `.env.local` 的权限设为 `0600`，并留在本机。修改配置后，下次发送即生效。
+
+通过 GitHub 登录 Workspace 后，助手的 HTTPS 请求经已认证的 QUIC 隧道发出，与 Linux 内置浏览器共用隧道。隧道未连接时，发送会失败。Workspace 服务器需要启用 `[tunnel]` 并能访问模型 API。
 
 拖动分隔线或按 `Alt+Shift+←/→` 调整助手宽度。点分隔线旁的 `›` 收起右栏，点窗口右缘的 `‹` 恢复原来的宽度。笔记和浏览共用对话与输入草稿。`Enter` 发送，`Shift+Enter` 换行，生成时可点「停止」。
 

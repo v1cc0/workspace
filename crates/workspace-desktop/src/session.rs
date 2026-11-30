@@ -31,7 +31,6 @@ pub enum Error {
     NoteTooLarge,
     NoteDirectory,
     LocalNotes,
-    #[cfg(target_os = "linux")]
     TunnelUnavailable,
 }
 
@@ -48,13 +47,11 @@ impl Error {
             Self::NoteTooLarge => "标题最多 120 字，正文最多 1 MiB。",
             Self::NoteDirectory => "无法读取所选目录。",
             Self::LocalNotes => "无法访问本地加密笔记库。",
-            #[cfg(target_os = "linux")]
-            Self::TunnelUnavailable => "服务器尚未启用远程浏览。",
+            Self::TunnelUnavailable => "服务器尚未启用 QUIC 隧道。",
         }
     }
 }
 
-#[cfg(target_os = "linux")]
 pub(crate) fn start_proxy(
     task: impl Future<Output = std::io::Result<()>> + Send + 'static,
 ) -> std::io::Result<()> {
@@ -63,7 +60,7 @@ pub(crate) fn start_proxy(
         .map_err(|error| std::io::Error::other(error.to_string()))?;
     runtime.spawn(async move {
         if let Err(error) = task.await {
-            log::error!("Local browser proxy stopped: {error}");
+            log::error!("Local QUIC proxy stopped: {error}");
         }
     });
     Ok(())
@@ -382,7 +379,6 @@ impl Api {
         Ok(())
     }
 
-    #[cfg(target_os = "linux")]
     pub async fn tunnel(&self, token: &str) -> Result<workspace_protocol::TunnelConfig, Error> {
         let response = self
             .client

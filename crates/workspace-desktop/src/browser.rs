@@ -4,7 +4,6 @@ use std::{
     cell::{Cell, RefCell},
     net::SocketAddr,
     rc::Rc,
-    sync::Mutex,
 };
 
 use nsh_core::JsonValue;
@@ -15,35 +14,26 @@ use webkit6::{
 };
 
 mod assistant;
-mod remote;
 mod view;
 pub(crate) use assistant::BrowserAssistant;
-pub use remote::initialize;
-pub(crate) use remote::initialized;
-pub(crate) use remote::{connect, connected, install};
 pub(crate) use view::browser_view;
 
-#[derive(Clone, Copy, PartialEq)]
-pub(crate) enum TunnelStatus {
-    SignedOut,
-    Connecting,
-    Connected,
-    Failed(&'static str),
-}
-
-static STATUS: Mutex<TunnelStatus> = Mutex::new(TunnelStatus::SignedOut);
-
-pub(crate) fn set_status(status: TunnelStatus) {
-    *STATUS.lock().unwrap() = status;
-}
-
-fn status() -> TunnelStatus {
-    let status = *STATUS.lock().unwrap();
-    if status == TunnelStatus::Connected && !connected() {
-        TunnelStatus::Failed("与服务器的连接已断开。")
-    } else {
-        status
-    }
+pub fn initialize(components: &Components) -> std::io::Result<()> {
+    let tunnel = crate::tunnel::local()?;
+    components.register(
+        "workspace.browser",
+        Rc::new(move |context| {
+            let (generation, address, password) = tunnel.browser_proxy();
+            Box::new(Browser::new(
+                &session(address),
+                context,
+                address,
+                &password,
+                Some(generation),
+            ))
+        }),
+    );
+    Ok(())
 }
 
 /// Creates an ephemeral session whose requests use the local HTTP/CONNECT proxy.

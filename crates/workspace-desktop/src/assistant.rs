@@ -2,10 +2,12 @@ use std::{fs::File, io::ErrorKind, path::Path, time::Duration};
 
 use eventsource_stream2::Eventsource;
 use futures_util::StreamExt;
-use reqwest::{Client, StatusCode, Url, redirect::Policy};
+use reqwest::{Client, ClientBuilder, StatusCode, Url, redirect::Policy};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
+
+use crate::tunnel::{self, TunnelStatus};
 
 pub(crate) const MODEL: &str = "gpt-6.2-sol";
 pub(crate) const PROMPT_LIMIT: u32 = 12_000;
@@ -152,6 +154,7 @@ pub(crate) enum Error {
     Unauthorized,
     RateLimit,
     Network,
+    Tunnel(TunnelStatus),
     InvalidResponse,
     Incomplete,
     Rejected,
@@ -160,10 +163,16 @@ pub(crate) enum Error {
 impl Error {
     pub(crate) fn message(self) -> &'static str {
         match self {
-            Self::Configuration => "请在项目的 .env.local 中配置 OpenAI 地址和密钥。",
+            Self::Configuration => {
+                "请在项目的 .env.local 中配置公网 HTTPS API 地址（443 端口）和密钥。"
+            }
             Self::Unauthorized => "密钥未获授权，请检查密钥和模型权限。",
             Self::RateLimit => "请求达到用量或频率限制，请稍后重试。",
-            Self::Network => "无法连接 OpenAI，请检查网络后重试。",
+            Self::Network => "无法连接模型 API，请检查服务器网络后重试。",
+            Self::Tunnel(TunnelStatus::SignedOut) => "请先通过 GitHub 登录 Workspace，再使用助手。",
+            Self::Tunnel(TunnelStatus::Connecting) => "正在连接 QUIC 隧道，请稍后重试。",
+            Self::Tunnel(TunnelStatus::Failed(message)) => message,
+            Self::Tunnel(TunnelStatus::Connected) => "QUIC 隧道不可用，请稍后重试。",
             Self::InvalidResponse => "API 返回了无效数据，请确认地址支持 Responses API。",
             Self::Incomplete => "回复未完成，已保留收到的内容。",
             Self::Rejected => "API 未能完成请求，请检查模型权限或稍后重试。",
@@ -210,13 +219,8 @@ impl Credentials {
 
 fn endpoint(raw: &str) -> Result<Url, Error> {
     let mut url = Url::parse(raw.trim()).map_err(|_| Error::Configuration)?;
-    let loopback = match url.host() {
-        Some(url::Host::Ipv4(host)) => host.is_loopback(),
-        Some(url::Host::Ipv6(host)) => host.is_loopback(),
-        Some(url::Host::Domain(host)) => host == "localhost",
-        None => false,
-    };
-    if !(url.scheme() == "https" || url.scheme() == "http" && loopback)
+    if url.scheme() != "https"
+        || url.port_or_known_default() != Some(443)
         || url.host().is_none()
         || !url.username().is_empty()
         || url.password().is_some()
@@ -287,10 +291,26 @@ pub(crate) async fn stream(
     output: mpsc::Sender<String>,
 ) -> Result<Option<Action>, Error> {
     let cwd = std::env::current_dir().map_err(|_| Error::Configuration)?;
-    request(Credentials::load(&cwd)?, tab, history, page_text, output).await
+    let credentials = Credentials::load(&cwd)?;
+    let client = tunneled_client()?.build().map_err(|_| Error::Network)?;
+    request(&client, credentials, tab, history, page_text, output).await
+}
+
+fn tunneled_client() -> Result<ClientBuilder, Error> {
+    let proxy = tunnel::local()
+        .ok()
+        .and_then(tunnel::LocalTunnel::http_proxy)
+        .ok_or_else(|| Error::Tunnel(tunnel::status()))?;
+    Ok(Client::builder()
+        .proxy(proxy)
+        .redirect(Policy::none())
+        .connect_timeout(Duration::from_secs(10))
+        .read_timeout(Duration::from_secs(90))
+        .timeout(Duration::from_secs(300)))
 }
 
 async fn request(
+    client: &Client,
     credentials: Credentials,
     tab: Tab,
     history: &[Message<'_>],
@@ -307,13 +327,6 @@ async fn request(
     }
     #[cfg(not(target_os = "linux"))]
     let _ = page_text;
-    let client = Client::builder()
-        .redirect(Policy::none())
-        .connect_timeout(Duration::from_secs(10))
-        .read_timeout(Duration::from_secs(90))
-        .timeout(Duration::from_secs(300))
-        .build()
-        .map_err(|_| Error::Network)?;
     let response = client
         .post(credentials.url)
         .bearer_auth(credentials.key)
@@ -403,12 +416,8 @@ mod tests {
             endpoint("https://example.test").unwrap().path(),
             "/v1/responses"
         );
-        assert_eq!(
-            endpoint("http://127.0.0.1:5000/v1/responses")
-                .unwrap()
-                .path(),
-            "/v1/responses"
-        );
+        assert!(endpoint("http://127.0.0.1:5000/v1/responses").is_err());
+        assert!(endpoint("https://api.example.test:8443/v1").is_err());
         assert!(endpoint("http://api.example.test/v1").is_err());
         assert!(endpoint("https://user@example.test/v1").is_err());
     }
@@ -456,7 +465,12 @@ mod tests {
             ([("content-type", "text/event-stream")], format!("{text}{complete}")).into_response()
         }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = endpoint(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let url = Url::parse(&format!(
+            "http://{}/v1/responses",
+            listener.local_addr().unwrap()
+        ))
+        .unwrap();
+        let client = Client::builder().no_proxy().build().unwrap();
         let server = tokio::spawn(async move { axum::serve(listener, fixture).await.unwrap() });
         let cases = [
             (Tab::Notes, "请回复", None, Ok(None)),
@@ -489,6 +503,7 @@ mod tests {
             };
             assert_eq!(
                 request(
+                    &client,
                     credentials,
                     tab,
                     &[Message {
@@ -507,6 +522,124 @@ mod tests {
             );
         }
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn https_stream_uses_quic_and_fails_closed_on_disconnect() -> anyhow::Result<()> {
+        use std::sync::Arc;
+        use tokio::{
+            io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+            net::TcpListener,
+            time::timeout,
+        };
+
+        let deadline = Duration::from_secs(5);
+        let name = "model.fixture.invalid";
+        let direct = TcpListener::bind("127.0.0.1:0").await?;
+        let direct_address = direct.local_addr()?;
+        let target = format!("{name}:{}", direct_address.port());
+        let url = Url::parse(&format!("https://{target}/v1/responses"))?;
+        let cert = rcgen::generate_simple_self_signed(vec![name.into()])?;
+        let key = rustls::pki_types::PrivateKeyDer::Pkcs8(cert.signing_key.serialize_der().into());
+        let server = quinn::Endpoint::server(
+            quinn::ServerConfig::with_single_cert(vec![cert.cert.der().clone()], key.clone_key())?,
+            "127.0.0.1:0".parse()?,
+        )?;
+        let tls = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()?
+        .with_no_client_auth()
+        .with_single_cert(vec![cert.cert.der().clone()], key)?;
+        let relay = tokio::spawn({
+            let server = server.clone();
+            async move {
+                let connection = server.accept().await.unwrap().await?;
+                let (mut send, mut recv) = connection.accept_bi().await?;
+                let mut size = [0; 2];
+                recv.read_exact(&mut size).await?;
+                let mut data = vec![0; u16::from_be_bytes(size).into()];
+                recv.read_exact(&mut data).await?;
+                assert_eq!(data, target.as_bytes());
+                send.write_all(&[workspace_protocol::OK]).await?;
+
+                let socket = tokio_rustls::TlsAcceptor::from(Arc::new(tls))
+                    .accept(tokio::io::join(recv, send))
+                    .await?;
+                let mut socket = BufReader::new(socket);
+                let mut head = String::new();
+                while socket.read_line(&mut head).await? > 0 && !head.ends_with("\r\n\r\n") {}
+                let head = head.to_ascii_lowercase();
+                assert!(head.starts_with("post /v1/responses http/1.1\r\n"));
+                assert!(head.contains("\r\nauthorization: bearer fixture-key\r\n"));
+                assert!(!head.contains("proxy-authorization:"));
+                let size: usize = head
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length: "))
+                    .unwrap()
+                    .parse()?;
+                let mut body = vec![0; size];
+                socket.read_exact(&mut body).await?;
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&body)?["input"][0]["content"],
+                    "fixture prompt"
+                );
+                let sse = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"via QUIC\"}\n\ndata: {\"type\":\"response.completed\"}\n\n";
+                socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{sse}", sse.len()).as_bytes()).await?;
+                socket.shutdown().await?;
+                Ok::<_, anyhow::Error>(connection)
+            }
+        });
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert.cert.der().clone())?;
+        let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse()?)?;
+        endpoint.set_default_client_config(quinn::ClientConfig::with_root_certificates(Arc::new(
+            roots,
+        ))?);
+        assert!(matches!(
+            tunneled_client(),
+            Err(Error::Tunnel(TunnelStatus::SignedOut))
+        ));
+        let connection = timeout(deadline, endpoint.connect(server.local_addr()?, name)?).await??;
+        tunnel::install(Some(connection.clone()));
+        let client = tunneled_client()
+            .unwrap()
+            .resolve(name, direct_address)
+            .tls_certs_only([reqwest::Certificate::from_der(cert.cert.der())?])
+            .build()?;
+        let send = |tx| {
+            request(
+                &client,
+                Credentials {
+                    url: url.clone(),
+                    key: "fixture-key".into(),
+                },
+                Tab::Notes,
+                &[Message {
+                    role: "user",
+                    content: "fixture prompt",
+                }],
+                None,
+                tx,
+            )
+        };
+        let (tx, mut rx) = mpsc::channel(1);
+        assert_eq!(timeout(deadline, send(tx)).await?, Ok(None));
+        assert_eq!(rx.recv().await.as_deref(), Some("via QUIC"));
+        let relay_connection = timeout(deadline, relay).await???;
+        relay_connection.close(0_u32.into(), b"fixture disconnected");
+        timeout(deadline, connection.closed()).await?;
+
+        assert!(matches!(tunneled_client(), Err(Error::Tunnel(_))));
+        let (tx, _) = mpsc::channel(1);
+        assert_eq!(timeout(deadline, send(tx)).await?, Err(Error::Network));
+        assert!(
+            timeout(Duration::from_millis(100), direct.accept())
+                .await
+                .is_err()
+        );
+        tunnel::install(None);
+        Ok(())
     }
 
     #[test]

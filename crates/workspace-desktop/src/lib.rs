@@ -9,10 +9,10 @@ mod config;
 mod note_file;
 mod note_outbox;
 mod note_pdf;
-#[cfg(target_os = "linux")]
 #[doc(hidden)]
 pub mod proxy;
 mod session;
+mod tunnel;
 mod ui;
 
 use nsh_base::theme;

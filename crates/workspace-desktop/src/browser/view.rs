@@ -2,9 +2,12 @@ use std::time::Duration;
 
 use nsh_core::{JsonValue, prelude::*};
 
-use crate::ui::{Diagnostic, Feedback, Zoom, action_button, browser_address, menu_action};
+use url::Url;
 
-use super::TunnelStatus;
+use crate::{
+    tunnel::{self, TunnelStatus},
+    ui::{Diagnostic, Feedback, Zoom, action_button, browser_address, menu_action},
+};
 
 #[derive(Clone, PartialEq)]
 enum PageStatus {
@@ -39,16 +42,16 @@ pub(crate) fn browser_view(
     let address = signal(String::new());
     let navigation = signal((String::new(), 0_u64));
     let page = signal(PageStatus::Idle);
-    let generation = signal(super::remote::generation());
+    let generation = signal(tunnel::generation());
     let ready = move || generation.get().is_some();
-    let status = signal(super::status());
+    let status = signal(tunnel::status());
     let history = signal((false, false));
     let back = signal(0_i64);
     let forward = signal(0_i64);
     let reload = signal(0_i64);
 
     set_interval(Duration::from_millis(500), move || {
-        let current = super::remote::generation();
+        let current = tunnel::generation();
         if generation.get_untracked() != current {
             address.set(String::new());
             navigation.set((String::new(), 0));
@@ -57,7 +60,7 @@ pub(crate) fn browser_view(
             generation.set(current);
             assistant.page.set(None);
         }
-        status.set(super::status());
+        status.set(tunnel::status());
     });
     let feedback = move || {
         let tunnel = status.get();
@@ -99,10 +102,10 @@ pub(crate) fn browser_view(
         let Some(current) = generation.get_untracked() else {
             return;
         };
-        if super::remote::generation() != Some(current) {
+        if tunnel::generation() != Some(current) {
             return;
         }
-        if let Some(url) = super::remote::normalize_url(value) {
+        if let Some(url) = normalize_url(value) {
             address.set(url.clone());
             navigation.update(|entry| *entry = (url, entry.1.wrapping_add(1)));
             page.set(PageStatus::Loading);
@@ -239,6 +242,48 @@ pub(crate) fn browser_view(
             },
         ));
     (content, sites, feedback, assistant)
+}
+
+fn normalize_url(value: &str) -> Option<String> {
+    let value = value.trim();
+    if value.is_empty() || value.chars().any(|c| c.is_control() || c == '\\') {
+        return None;
+    }
+    let value = if value.contains("://") {
+        value.to_owned()
+    } else {
+        format!("https://{value}")
+    };
+    let url = Url::parse(&value).ok()?;
+    (matches!(url.scheme(), "http" | "https")
+        && url.host().is_some()
+        && url.username().is_empty()
+        && url.password().is_none())
+    .then_some(url.into())
+}
+
+#[cfg(test)]
+#[test]
+fn normalizes_browser_address() {
+    assert_eq!(
+        normalize_url("example.com"),
+        Some("https://example.com/".into())
+    );
+    assert_eq!(
+        normalize_url("http://example.com/a?b=1"),
+        Some("http://example.com/a?b=1".into())
+    );
+    for value in [
+        "",
+        "javascript:alert(1)",
+        "file:///etc/passwd",
+        "ftp://example.com",
+        "user:secret@example.com",
+        "https://",
+        "https://example.com\\@evil.com",
+    ] {
+        assert!(normalize_url(value).is_none());
+    }
 }
 
 fn http_diagnostic(status: u64) -> Diagnostic {

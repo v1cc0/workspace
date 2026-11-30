@@ -1,19 +1,21 @@
+//! The authenticated QUIC connection and its loopback proxy for desktop clients.
+
 use std::{
     net::SocketAddr,
     path::Path,
-    sync::{Arc, OnceLock},
+    sync::{Arc, LazyLock, Mutex},
     time::Duration,
 };
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use nsh_platform_linux::Components;
 use quinn::{Connection, Endpoint};
+use reqwest::Proxy;
 use rustls::{
     RootCertStore,
     pki_types::{CertificateDer, pem::PemObject},
 };
 use tokio::{net::TcpListener, time::timeout};
-use url::{Host, Url};
+use url::Host;
 use workspace_protocol::{self as wire, TunnelConfig};
 
 use crate::{
@@ -21,63 +23,98 @@ use crate::{
     session::{self, Api, Error},
 };
 
-static TUNNEL: OnceLock<TunnelState> = OnceLock::new();
-
-pub fn initialize(components: &Components) -> std::io::Result<()> {
-    if initialized() {
-        return Err(std::io::Error::other("browser already initialized"));
-    }
+static LOCAL: LazyLock<std::io::Result<LocalTunnel>> = LazyLock::new(|| {
     let mut random = [0; 32];
     getrandom::fill(&mut random).map_err(std::io::Error::other)?;
     let secret = URL_SAFE_NO_PAD.encode(random);
     let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
     listener.set_nonblocking(true)?;
     let address = listener.local_addr()?;
-    let tunnel = TunnelState::default();
-    let proxy = LocalProxy::new(tunnel.clone(), &secret);
+    let state = TunnelState::default();
+    let proxy = LocalProxy::new(state.clone(), &secret);
     session::start_proxy(async move { proxy.serve(TcpListener::from_std(listener)?).await })?;
-    TUNNEL
-        .set(tunnel.clone())
-        .map_err(|_| std::io::Error::other("browser already initialized"))?;
-    components.register(
-        "workspace.browser",
-        std::rc::Rc::new(move |context| {
-            let (generation, _) = tunnel.snapshot();
-            let password = crate::proxy::session_password(&secret, generation);
-            Box::new(super::Browser::new(
-                &super::session(address),
-                context,
-                address,
-                &password,
-                Some(generation),
-            ))
-        }),
-    );
-    Ok(())
+    Ok(LocalTunnel {
+        state,
+        address,
+        secret,
+    })
+});
+
+pub(crate) struct LocalTunnel {
+    state: TunnelState,
+    address: SocketAddr,
+    secret: String,
 }
 
-pub(crate) fn initialized() -> bool {
-    TUNNEL.get().is_some()
+impl LocalTunnel {
+    #[cfg(target_os = "linux")]
+    pub fn browser_proxy(&self) -> (u64, SocketAddr, String) {
+        let (generation, _) = self.state.snapshot();
+        (
+            generation,
+            self.address,
+            crate::proxy::session_password(&self.secret, generation),
+        )
+    }
+
+    pub fn http_proxy(&self) -> Option<Proxy> {
+        let (generation, connection) = self.state.snapshot();
+        if connection?.close_reason().is_some() {
+            return None;
+        }
+        let password = crate::proxy::session_password(&self.secret, generation);
+        Proxy::all(format!("http://{}", self.address))
+            .ok()
+            .map(|proxy| proxy.basic_auth(crate::proxy::USER, &password))
+    }
+}
+
+pub(crate) fn local() -> std::io::Result<&'static LocalTunnel> {
+    LOCAL.as_ref().map_err(std::io::Error::other)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum TunnelStatus {
+    SignedOut,
+    Connecting,
+    Connected,
+    Failed(&'static str),
+}
+
+static STATUS: Mutex<TunnelStatus> = Mutex::new(TunnelStatus::SignedOut);
+
+pub(crate) fn set_status(status: TunnelStatus) {
+    *STATUS.lock().unwrap() = status;
+}
+
+pub(crate) fn status() -> TunnelStatus {
+    let status = *STATUS.lock().unwrap();
+    if status == TunnelStatus::Connected && !connected() {
+        TunnelStatus::Failed("与服务器的连接已断开。")
+    } else {
+        status
+    }
 }
 
 pub(crate) fn connected() -> bool {
     generation().is_some()
 }
 
-pub(super) fn generation() -> Option<u64> {
-    let (generation, connection) = TUNNEL.get()?.snapshot();
+pub(crate) fn generation() -> Option<u64> {
+    let (generation, connection) = local().ok()?.state.snapshot();
     connection
         .filter(|conn| conn.close_reason().is_none())
         .map(|_| generation)
 }
 
 pub(crate) fn install(connection: Option<Connection>) {
-    if let Some(tunnel) = TUNNEL.get() {
-        tunnel.set(connection);
+    if let Ok(tunnel) = local() {
+        tunnel.state.set(connection);
     }
 }
 
 pub(crate) async fn connect(api: Api, token: String) -> Result<Connection, Error> {
+    local().map_err(|_| Error::Unavailable)?;
     let config = api.tunnel(&token).await?;
     let certificate = crate::config::tunnel_certificate()?;
     let tls = client_tls(certificate.as_deref())?;
@@ -155,24 +192,6 @@ async fn dial(
     }
 }
 
-pub(super) fn normalize_url(value: &str) -> Option<String> {
-    let value = value.trim();
-    if value.is_empty() || value.chars().any(|c| c.is_control() || c == '\\') {
-        return None;
-    }
-    let value = if value.contains("://") {
-        value.to_owned()
-    } else {
-        format!("https://{value}")
-    };
-    let url = Url::parse(&value).ok()?;
-    (matches!(url.scheme(), "http" | "https")
-        && url.host().is_some()
-        && url.username().is_empty()
-        && url.password().is_none())
-    .then_some(url.into())
-}
-
 #[cfg(test)]
 #[tokio::test]
 async fn quic_trusts_configured_certificate_and_checks_server_name() -> anyhow::Result<()> {
@@ -207,28 +226,4 @@ async fn quic_trusts_configured_certificate_and_checks_server_name() -> anyhow::
         Some(Error::Configuration)
     );
     Ok(())
-}
-
-#[cfg(test)]
-#[test]
-fn normalizes_browser_address() {
-    assert_eq!(
-        normalize_url("example.com"),
-        Some("https://example.com/".into())
-    );
-    assert_eq!(
-        normalize_url("http://example.com/a?b=1"),
-        Some("http://example.com/a?b=1".into())
-    );
-    for value in [
-        "",
-        "javascript:alert(1)",
-        "file:///etc/passwd",
-        "ftp://example.com",
-        "user:secret@example.com",
-        "https://",
-        "https://example.com\\@evil.com",
-    ] {
-        assert!(normalize_url(value).is_none());
-    }
 }
