@@ -132,6 +132,69 @@ impl Browser {
         });
         let failed = Rc::new(Cell::new(false));
         let assistant_page = Rc::new(Cell::new(None));
+        let selection_action =
+            gtk::gio::SimpleAction::new("workspace-send-selection-to-note", None);
+        selection_action.connect_activate({
+            let web = web.downgrade();
+            let context = context.clone();
+            let assistant_page = assistant_page.clone();
+            move |_, _| {
+                let Some(web) = web.upgrade() else { return };
+                let Some(page) = assistant_page.get() else { return };
+                let context = context.clone();
+                let assistant_page = assistant_page.clone();
+                web.evaluate_javascript(
+                    r#"(() => {
+                        let visited = 0;
+                        const selected = (win, depth) => {
+                            if (++visited > 128) return '';
+                            try {
+                                const doc = win.document;
+                                const el = doc.activeElement;
+                                if (el?.type === 'password') return '';
+                                if (typeof el?.selectionStart === 'number') {
+                                    const value = el.value.slice(el.selectionStart, el.selectionEnd);
+                                    if (value) return value;
+                                }
+                                const text = String(win.getSelection() || '');
+                                if (text || depth >= 8) return text;
+                                for (let i = 0; i < Math.min(win.frames.length, 32) && visited < 128; i++) {
+                                    const nested = selected(win.frames[i], depth + 1);
+                                    if (nested) return nested;
+                                }
+                            } catch {}
+                            return '';
+                        };
+                        const text = selected(window, 0);
+                        return text.length <= 24000 ? text : '';
+                    })()"#,
+                    Some("workspace-selection-to-note"),
+                    None,
+                    gtk::gio::Cancellable::NONE,
+                    move |result| {
+                        if assistant_page.get() == Some(page)
+                            && let Ok(value) = result
+                            && value.is_string()
+                        {
+                            context.emit("selectionForNote", JsonValue::from(value.to_str().to_string()));
+                        }
+                    },
+                );
+            }
+        });
+        web.connect_context_menu({
+            let selection_action = selection_action.clone();
+            move |_, menu, hit| {
+                if hit.context_is_selection() || hit.context_is_editable() {
+                    menu.append(&webkit6::ContextMenuItem::from_gaction(
+                        &selection_action,
+                        "加入当前笔记",
+                        None,
+                    ));
+                }
+                false
+            }
+        });
         web.connect_uri_notify({
             let context = context.clone();
             let assistant_page = assistant_page.clone();

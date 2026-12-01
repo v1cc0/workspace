@@ -13,8 +13,8 @@ use nsh_core::{
 };
 
 use super::{
-    Feedback, Zoom, menu_action, note_field, note_files::NoteFiles, note_picker, status_text,
-    title_field, vim,
+    Feedback, Zoom, input_selection_menu, menu_action, note_field, note_files::NoteFiles,
+    note_picker, selection_menu, status_text, title_field, vim,
 };
 use crate::{account::Account, assistant::Action};
 
@@ -29,6 +29,27 @@ pub(crate) struct NoteAssistant {
 impl NoteAssistant {
     pub fn target(self) -> (u64, u64) {
         (self.files.revision.get(), self.files.edit_revision.get())
+    }
+
+    pub fn append_selection(self, selected: &str) -> &'static str {
+        let result = match selection_markdown(selected) {
+            Some(markdown) => self.apply(
+                self.target(),
+                Action::WriteNote {
+                    markdown,
+                    replace: false,
+                    preview: self.rendered.get_untracked(),
+                },
+            ),
+            None => "无法加入选中文本。请选择 12000 字符以内的非空文本。",
+        };
+        self.files.report_notice(result);
+        result
+    }
+
+    pub fn append_budget(self) -> usize {
+        workspace_protocol::NOTE_MARKDOWN_LIMIT
+            .saturating_sub(self.files.draft.with_untracked(String::len) + 2)
     }
 
     pub fn apply(self, target: (u64, u64), action: Action) -> &'static str {
@@ -81,6 +102,27 @@ impl NoteAssistant {
     }
 }
 
+fn selection_markdown(selected: &str) -> Option<String> {
+    if selected.trim().is_empty() || selected.contains('\0') || selected.chars().count() > 12_000 {
+        return None;
+    }
+    let markdown = selected
+        .lines()
+        .map(|line| {
+            let mut quoted = String::from("> ");
+            for c in line.chars() {
+                if c.is_ascii_punctuation() {
+                    quoted.push('\\');
+                }
+                quoted.push(c);
+            }
+            quoted
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    (markdown.len() <= workspace_protocol::NOTE_MARKDOWN_LIMIT).then_some(markdown)
+}
+
 pub(crate) fn notes(
     draft: Signal<String>,
     browser: Signal<bool>,
@@ -88,7 +130,7 @@ pub(crate) fn notes(
 ) -> (
     impl IntoElement,
     impl IntoIterator<Item = impl IntoElement>,
-    nsh_core::element::Input,
+    impl IntoElement,
     impl Fn() -> Feedback + Copy,
     NoteAssistant,
 ) {
@@ -137,6 +179,7 @@ pub(crate) fn notes(
         }
     });
     let rendered = signal(false);
+    let assistant = NoteAssistant { files, rendered };
     let mode = signal(vim::Mode::Off);
     let editor = element_ref();
     effect(move || {
@@ -231,9 +274,22 @@ pub(crate) fn notes(
             },
         ),
     ];
-    let title = title_field()
-        .value(move || files.title.get())
-        .on_change(move |value: &str| files.change_title(value));
+    let title_ref = element_ref();
+    let title_selection = stored(Selection::default());
+    let title = input_selection_menu(
+        title_field()
+            .element_ref(&title_ref)
+            .value(move || files.title.get())
+            .on_change(move |value: &str| files.change_title(value))
+            .on_selection_change(move |range: &Selection| {
+                title_selection.replace(*range);
+            }),
+        title_ref,
+        move || files.title.get_untracked(),
+        title_selection,
+        || false,
+        assistant,
+    );
 
     let page = view()
         .flex_1()
@@ -268,7 +324,7 @@ pub(crate) fn notes(
                     draft,
                     editor,
                 );
-                note_field()
+                let field = note_field()
                     .element_ref(&editor)
                     .value(move || draft.get())
                     .on_change(move |value: &str| files.change_draft(value))
@@ -286,11 +342,21 @@ pub(crate) fn notes(
                     .min_h_0()
                     .p(zoom.size(8.0))
                     .text_size(zoom.size(NOTE_TEXT_SIZE))
-                    .font_family(nsh_core::element::FONT_MONO)
-                    .style_when(
-                        move || rendered.get(),
-                        |s| s.hidden().pointer_events(PointerEvents::None),
-                    )
+                    .font_family(nsh_core::element::FONT_MONO);
+                input_selection_menu(
+                    field,
+                    editor,
+                    move || draft.get_untracked(),
+                    selection,
+                    move || mode.get() == vim::Mode::Normal,
+                    assistant,
+                )
+                .flex_1()
+                .min_h_0()
+                .style_when(
+                    move || rendered.get(),
+                    |s| s.hidden().pointer_events(PointerEvents::None),
+                )
             },
         ))
         .child(when(
@@ -304,16 +370,20 @@ pub(crate) fn notes(
                     .flex_1()
                     .min_h_0()
                     .p(zoom.size(8.0))
-                    .child(dynamic(move || preview(draft.get())))
+                    .child(dynamic(move || preview(draft.get(), assistant)))
             },
         ));
-    let assistant = NoteAssistant { files, rendered };
     (page, actions, title, move || files.feedback(), assistant)
 }
 
-fn preview(markdown: String) -> impl IntoElement {
+fn preview(markdown: String, notes: NoteAssistant) -> impl IntoElement {
     let zoom = Zoom::current();
-    text_view()
+    let selection = signal(SharedString::default());
+    let document = text_view()
+        .selectable(true)
+        .on_selection_change(move |event: &nsh_base::text_view::TextViewSelectionEvent| {
+            selection.set(event.text.clone())
+        })
         .styles(move || {
             let part = |size: f32, leading: f32| {
                 let scaled = size * zoom.factor();
@@ -341,11 +411,57 @@ fn preview(markdown: String) -> impl IntoElement {
         .markdown(markdown)
         .extensions(vec![MarkdownExtension::language("mermaid", "mermaid")])
         .render_custom(|node: &CustomNode| mermaid_preview(node.text.clone()))
-        .render_image(|_: &nsh_base::text_view::Image| {
-            text("[图片预览已关闭]").text_color(move || theme().muted_foreground)
+        .render_image(render_note_image)
+        .w_full()
+        .text_color(move || theme().foreground);
+    selection_menu(
+        document,
+        move || selection.get_untracked().to_string(),
+        notes,
+    )
+}
+
+fn render_note_image(source: &nsh_base::text_view::Image) -> AnyElement {
+    let Some(encoded) = source.src.strip_prefix("data:image/png;base64,") else {
+        return text("[图片预览已关闭]")
+            .text_color(move || theme().muted_foreground)
+            .into_element();
+    };
+    if encoded.len() > workspace_protocol::NOTE_MARKDOWN_LIMIT * 4 / 3 + 4 {
+        return text("[图片超过笔记预览上限]")
+            .text_color(move || theme().muted_foreground)
+            .into_element();
+    }
+    let Ok(bytes) = STANDARD.decode(encoded) else {
+        return text("[PNG 无法预览]")
+            .text_color(move || theme().muted_foreground)
+            .into_element();
+    };
+    let Some(size) = nsh_core::picker::image_size(&bytes) else {
+        return text("[PNG 无法预览]")
+            .text_color(move || theme().muted_foreground)
+            .into_element();
+    };
+    let (width, height) = (size.width.0, size.height.0);
+    if !bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+        || !(1..=4096).contains(&width)
+        || !(1..=4096).contains(&height)
+        || i64::from(width) * i64::from(height) > 16_777_216
+    {
+        return text("[PNG 无法预览]")
+            .text_color(move || theme().muted_foreground)
+            .into_element();
+    }
+    image(ImageSrc::from(source.src.clone()).size(Size::new(px(width as f32), px(height as f32))))
+        .test_id("note-inline-png")
+        .label(if source.alt.is_empty() {
+            "笔记中的 PNG".into()
+        } else {
+            source.alt.clone()
         })
         .w_full()
-        .text_color(move || theme().foreground)
+        .max_h(px(600.0))
+        .into_element()
 }
 
 fn mermaid_preview(source: String) -> impl IntoElement {
@@ -407,4 +523,20 @@ fn render_mermaid(source: &str, dark: bool) -> Option<(ImageSrc, Size<Points>)> 
     let size = nsh_core::svg::size(svg.as_bytes()).ok()?;
     let uri = format!("data:image/svg+xml;base64,{}", STANDARD.encode(svg));
     Some((ImageSrc::from(uri).size(size), size))
+}
+
+#[cfg(test)]
+mod selection_tests {
+    use super::selection_markdown;
+
+    #[test]
+    fn selected_page_text_is_appended_as_a_bounded_quote() {
+        assert_eq!(
+            selection_markdown("first\n\nthird").as_deref(),
+            Some("> first\n> \n> third")
+        );
+        assert!(selection_markdown("  \n").is_none());
+        assert!(selection_markdown(&"x".repeat(12_001)).is_none());
+        assert!(selection_markdown("not\0text").is_none());
+    }
 }

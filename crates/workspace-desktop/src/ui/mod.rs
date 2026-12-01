@@ -4,10 +4,10 @@ mod note_picker;
 mod notes;
 mod vim;
 
-use nsh_base::{button, input, menu, menu_item, menu_separator, popover, theme};
+use nsh_base::{button, context_menu, input, menu, menu_item, menu_separator, popover, theme};
 use nsh_core::{
     LayoutTransition,
-    element::{AdaptiveColor, ElementRef, SharedString, Spring},
+    element::{AdaptiveColor, ClipboardWrite, ElementRef, Selection, SharedString, Spring},
     geometry::Axis,
     keymap::When,
     platform::Appearance,
@@ -708,6 +708,128 @@ fn menu_chevron() -> nsh_core::element::View {
         .border_r_1()
         .border_color(move || theme().foreground)
         .rotate(Radians(std::f32::consts::FRAC_PI_4))
+}
+
+pub(crate) fn selection_menu(
+    trigger: impl IntoElement + 'static,
+    selected: impl Fn() -> String + Copy + 'static,
+    notes: notes::NoteAssistant,
+) -> nsh_base::ContextMenuElement {
+    let snapshot = signal(String::new());
+    let owner = Owner::current();
+    context_menu()
+        .trigger(trigger)
+        .margin(px(8.0))
+        .popup_style(|s| {
+            s.p_1()
+                .rounded(px(8.0))
+                .bg(move || theme().popover)
+                .border_1()
+                .border_color(move || theme().border)
+                .shadow_md()
+        })
+        .on_open_change(move |event: &nsh_base::ContextMenuEvents| {
+            if let nsh_base::ContextMenuEvents::OpenChange(true, _) = event {
+                snapshot.set(selected());
+            }
+        })
+        .child(menu_action(
+            "copy-selection",
+            || "复制",
+            move || snapshot.with(|s| s.is_empty()),
+            move || {
+                let text = snapshot.get_untracked();
+                owner.run(move || {
+                    spawn(async move {
+                        let _ = set_clipboard(text).await;
+                    })
+                });
+            },
+        ))
+        .child(menu_action(
+            "selection-to-note",
+            || "加入当前笔记",
+            move || snapshot.with(|s| s.trim().is_empty()),
+            move || {
+                notes.append_selection(&snapshot.get_untracked());
+            },
+        ))
+}
+
+fn selection_range(value: &str, selection: Selection) -> std::ops::Range<usize> {
+    use nsh_core::text_edit::utf16_to_byte;
+    let start = utf16_to_byte(value, selection.start.min(selection.end));
+    let end = utf16_to_byte(value, selection.start.max(selection.end));
+    start..end
+}
+
+fn input_selection_menu(
+    input: nsh_core::element::Input,
+    handle: ElementRef,
+    value: impl Fn() -> String + Copy + 'static,
+    selection: Stored<Selection>,
+    readonly: impl Fn() -> bool + Copy + 'static,
+    notes: notes::NoteAssistant,
+) -> nsh_base::ContextMenuElement {
+    let owner = Owner::current();
+    let selected = move || {
+        let value = value();
+        value[selection_range(&value, selection.get())].to_owned()
+    };
+    selection_menu(input, selected, notes)
+        .child(menu_action(
+            "cut-selection",
+            || "剪切",
+            move || readonly() || selected().is_empty(),
+            move || {
+                let original = value();
+                let range = selection.get();
+                let text = original[selection_range(&original, range)].to_owned();
+                let write = set_clipboard(text);
+                owner.run(move || {
+                    spawn(async move {
+                        if write.await != ClipboardWrite::Failed
+                            && value() == original
+                            && !readonly()
+                        {
+                            handle.focus();
+                            handle.set_selection(range.start, range.end);
+                            handle.insert_text("");
+                        }
+                    })
+                });
+            },
+        ))
+        .child(menu_action(
+            "paste-selection",
+            || "粘贴",
+            readonly,
+            move || {
+                let original = value();
+                let range = selection.get();
+                owner.run(move || {
+                    spawn(async move {
+                        let pasted = clipboard_string().await;
+                        if !pasted.is_empty() && value() == original && !readonly() {
+                            handle.focus();
+                            handle.set_selection(range.start, range.end);
+                            handle.insert_text(pasted);
+                        }
+                    })
+                });
+            },
+        ))
+        .child(menu_action(
+            "select-all-text",
+            || "全选",
+            move || value().is_empty(),
+            move || {
+                let end = value().encode_utf16().count() as u32;
+                handle.focus();
+                handle.set_selection(0, end);
+                selection.replace(Selection { start: 0, end });
+            },
+        ))
 }
 
 fn styled_menu(align: Align) -> nsh_base::MenuElement {

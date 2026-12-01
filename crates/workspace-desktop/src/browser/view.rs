@@ -18,6 +18,7 @@ enum PageStatus {
 
 pub(crate) fn browser_view(
     selected: Signal<bool>,
+    insert_selection: impl Fn(&str) -> &'static str + Copy + 'static,
 ) -> (
     impl IntoElement,
     impl IntoIterator<Item = impl IntoElement>,
@@ -42,6 +43,7 @@ pub(crate) fn browser_view(
     let address = signal(String::new());
     let navigation = signal((String::new(), 0_u64));
     let page = signal(PageStatus::Idle);
+    let selection_feedback = signal(None::<&'static str>);
     let generation = signal(tunnel::generation());
     let ready = move || generation.get().is_some();
     let status = signal(tunnel::status());
@@ -71,7 +73,7 @@ pub(crate) fn browser_view(
             TunnelStatus::Connected if page == PageStatus::Loading => {
                 "服务器已连接 · 正在加载网页…"
             }
-            TunnelStatus::Connected => "服务器已连接",
+            TunnelStatus::Connected => selection_feedback.get().unwrap_or("服务器已连接"),
             TunnelStatus::Failed(_) => "",
         };
         let error = match (tunnel, page) {
@@ -216,6 +218,13 @@ pub(crate) fn browser_view(
                         match event.name.as_ref() {
                             "assistantPage" => assistant.page.set(event.data.as_u64()),
                             "assistantResult" => assistant.result(&event.data),
+                            "selectionForNote" => {
+                                if selected.get_untracked()
+                                    && let Some(text) = event.data.as_str()
+                                {
+                                    selection_feedback.set(Some(insert_selection(text)));
+                                }
+                            }
                             "historyChanged" => {
                                 history.set((
                                     event.data["back"].as_bool().unwrap_or(false),
@@ -228,7 +237,10 @@ pub(crate) fn browser_view(
                                     address.set(uri.to_owned());
                                 }
                             }
-                            "loading" => page.set(PageStatus::Loading),
+                            "loading" => {
+                                selection_feedback.set(None);
+                                page.set(PageStatus::Loading);
+                            }
                             "interrupted" if page.get_untracked() == PageStatus::Loading => {
                                 page.set(PageStatus::Idle);
                             }

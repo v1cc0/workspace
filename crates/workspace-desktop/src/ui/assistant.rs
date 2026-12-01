@@ -1,6 +1,5 @@
 use std::io::Write;
 
-use base64::{Engine, engine::general_purpose::STANDARD};
 use nsh_base::{h_resizable, resizable_panel, text_view, text_view::MarkdownOptions, theme};
 use nsh_core::{
     element::{
@@ -13,8 +12,11 @@ use nsh_core::{
     prelude::*,
 };
 
-use super::{Zoom, action_button, duration, notes::NoteAssistant, text_input};
-use crate::assistant::{self, Action, GeneratedImage, Message, Pdf, Tab};
+use super::{
+    Zoom, action_button, duration, input_selection_menu, menu_action, notes::NoteAssistant,
+    selection_menu, styled_menu, text_input,
+};
+use crate::assistant::{self, Action, GeneratedImage, ImageRatio, Message, Pdf, Tab};
 #[cfg(target_os = "linux")]
 use crate::browser::BrowserAssistant;
 
@@ -161,6 +163,7 @@ struct Turn {
     tab: Tab,
     shared_page: bool,
     pdf_name: Option<SharedString>,
+    prompt_image: Option<GeneratedImage>,
     image: Option<GeneratedImage>,
     proposal: Option<(Action, Target)>,
     applied: Option<String>,
@@ -178,7 +181,7 @@ enum SendMode {
     Chat,
     #[cfg(target_os = "linux")]
     Page,
-    Image,
+    Image(ImageRatio),
 }
 
 fn chat(
@@ -195,13 +198,28 @@ fn chat(
     let zoom = Zoom::current();
     let draft = signal(String::new());
     let pdf = signal(None::<Pdf>);
+    let pending_image = signal(None::<GeneratedImage>);
     let picking = signal(false);
     let attachment_error = signal(None::<&'static str>);
     let turns = signal(Vec::<Turn>::new());
     let busy = signal(false);
     let request = stored(None::<Spawned<()>>);
+    let restore_attachment = move || {
+        let Some(turn) = turns.with_untracked(|turns| turns.last().cloned()) else {
+            return;
+        };
+        if let Some(image) = turn.prompt_image {
+            pending_image.set(Some(image));
+        } else if turn.pdf_name.is_none() {
+            return;
+        }
+        if draft.with_untracked(String::is_empty) {
+            draft.set(turn.prompt.to_string());
+        }
+    };
     let list = element_ref();
     let input = element_ref();
+    let input_selection = stored(nsh_core::element::Selection::default());
     let at_end = signal(true);
     let follow = move || {
         if at_end.get_untracked() {
@@ -246,15 +264,26 @@ fn chat(
         }
         let tab = active_tab();
         let attachment = pdf.get_untracked();
-        if attachment.is_some() && (mode != SendMode::Chat || tab != Tab::Notes) {
+        let prompt_image = if mode == SendMode::Chat {
+            pending_image.get_untracked()
+        } else {
+            None
+        };
+        if attachment.is_some()
+            && (mode != SendMode::Chat || tab != Tab::Notes || prompt_image.is_some())
+        {
             return;
         }
         let mut prompt = draft.with_untracked(|value| value.trim().to_owned());
         if prompt.is_empty() {
-            if attachment.is_none() {
+            if attachment.is_none() && prompt_image.is_none() {
                 return;
             }
-            prompt = "请用 Markdown 总结这份 PDF。".into();
+            prompt = if prompt_image.is_some() {
+                "请查看这张图片。".into()
+            } else {
+                "请用 Markdown 总结这份 PDF。".into()
+            };
         }
         #[cfg(target_os = "linux")]
         let share_page = mode == SendMode::Page;
@@ -274,6 +303,7 @@ fn chat(
                         && turn.status.is_none()
                         && !turn.shared_page
                         && turn.pdf_name.is_none()
+                        && turn.prompt_image.is_none()
                         && !turn.reply.is_empty()
                 })
                 .take(CONTEXT_TURNS)
@@ -286,7 +316,7 @@ fn chat(
             turns.push(Turn {
                 prompt: prompt.clone().into(),
                 reply: SharedString::default(),
-                status: Some(if mode == SendMode::Image {
+                status: Some(if matches!(mode, SendMode::Image(_)) {
                     "正在生成图片…"
                 } else if attachment.is_some() {
                     "正在总结 PDF…"
@@ -299,20 +329,24 @@ fn chat(
                 shared_page: false,
                 pdf_name: attachment.as_ref().map(|pdf| pdf.name.clone().into()),
                 image: None,
+                prompt_image: prompt_image.clone(),
                 proposal: None,
                 applied: None,
             })
         });
         draft.set(String::new());
+        if prompt_image.is_some() {
+            pending_image.set(None);
+        }
         attachment_error.set(None);
         busy.set(true);
         at_end.set(true);
         follow();
-        let task = spawn(async move {
-            if mode == SendMode::Image {
+        let task = async move {
+            if let SendMode::Image(ratio) = mode {
                 let request_prompt = prompt.clone();
                 let result = crate::session::network(async move {
-                    Ok(assistant::generate(&request_prompt).await)
+                    Ok(assistant::generate(&request_prompt, ratio).await)
                 })
                 .await
                 .unwrap_or(Err(assistant::Error::Network));
@@ -368,15 +402,18 @@ fn chat(
                     messages.push(Message {
                         role: "user",
                         content: &turn.prompt,
+                        image: None,
                     });
                     messages.push(Message {
                         role: "assistant",
                         content: turn.reply.as_ref(),
+                        image: None,
                     });
                 }
                 messages.push(Message {
                     role: "user",
                     content: &request_prompt,
+                    image: prompt_image.as_ref(),
                 });
                 Ok(assistant::stream(
                     tab,
@@ -434,52 +471,75 @@ fn chat(
                     finish(None);
                 }
                 Err(error) => {
-                    if is_pdf && draft.with_untracked(String::is_empty) {
-                        draft.set(prompt);
-                    }
+                    restore_attachment();
                     finish(Some(error.message()));
                 }
             }
-        });
-        request.replace(Some(task));
+        };
+        request.replace(Some(chat_owner.run(move || spawn(task))));
     };
     let row = move |at: Position| {
         let turn = computed(move || turns.with(|turns| turns.get(at.index()).cloned()));
+        let question_selection = signal(String::new());
+        let response_selection = signal(SharedString::default());
         view()
-            .gap(zoom.size(12.0))
-            .p(zoom.size(12.0))
+            .gap(zoom.size(8.0))
+            .p(zoom.size(8.0))
             .child(
                 view().items_end().child(
-                    text(move || {
-                        turn.with(|turn| {
-                            turn.as_ref().map(|t| t.prompt.clone()).unwrap_or_default()
+                    selection_menu(
+                        text(move || {
+                            turn.with(|turn| {
+                                turn.as_ref().map(|t| t.prompt.clone()).unwrap_or_default()
+                            })
                         })
-                    })
-                    .test_id("assistant-question")
-                    .label("你的消息")
-                    .selectable(true)
-                    .text_size(zoom.size(14.0))
-                    .max_w(relative(0.9))
-                    .bg(move || theme().muted)
-                    .rounded(move || px(theme().radius.0 * zoom.factor()))
-                    .px(zoom.size(12.0))
-                    .py(zoom.size(8.0)),
+                        .test_id("assistant-question")
+                        .label("你的消息")
+                        .selectable(true)
+                        .on_text_selection_change(
+                            move |event: &nsh_core::element::TextSelectionEvent| {
+                                question_selection.set(event.text.clone())
+                            },
+                        )
+                        .text_size(zoom.size(14.0))
+                        .bg(move || theme().muted)
+                        .rounded(move || px(theme().radius.0 * zoom.factor()))
+                        .px(zoom.size(12.0))
+                        .py(zoom.size(8.0)),
+                        move || question_selection.get_untracked(),
+                        notes,
+                    )
+                    .max_w(relative(0.9)),
                 ),
             )
-            .child(
-                text_view()
-                    .test_id("assistant-response")
-                    .markdown(move || turn.with(|turn| turn.as_ref().map(|t| t.reply.clone())))
-                    .options(MarkdownOptions {
-                        streaming: true,
-                        ..Default::default()
-                    })
-                    .selectable(true)
-                    .render_image(|_: &nsh_base::text_view::Image| text("[图片未加载]"))
-                    .w_full()
-                    .text_size(zoom.size(14.0))
-                    .text_color(move || theme().foreground),
-            )
+            .child(when(
+                move || turn.with(|turn| turn.as_ref().is_some_and(|t| !t.reply.is_empty())),
+                move || {
+                    selection_menu(
+                        text_view()
+                            .test_id("assistant-response")
+                            .markdown(move || {
+                                turn.with(|turn| turn.as_ref().map(|t| t.reply.clone()))
+                            })
+                            .options(MarkdownOptions {
+                                streaming: true,
+                                ..Default::default()
+                            })
+                            .selectable(true)
+                            .on_selection_change(
+                                move |event: &nsh_base::text_view::TextViewSelectionEvent| {
+                                    response_selection.set(event.text.clone())
+                                },
+                            )
+                            .render_image(|_: &nsh_base::text_view::Image| text("[图片未加载]"))
+                            .w_full()
+                            .text_size(zoom.size(14.0))
+                            .text_color(move || theme().foreground),
+                        move || response_selection.get_untracked().to_string(),
+                        notes,
+                    )
+                },
+            ))
             .child(when(
                 move || turn.with(|turn| turn.as_ref().is_some_and(|t| t.status.is_some())),
                 move || {
@@ -508,9 +568,17 @@ fn chat(
             .child(when(
                 move || turn.with(|turn| turn.as_ref().is_some_and(|t| t.image.is_some())),
                 move || {
-                    turn.get_untracked()
-                        .and_then(|t| t.image)
-                        .map(|result| generated_image(result, zoom, chat_owner))
+                    turn.get_untracked().and_then(|t| t.image).map(|result| {
+                        generated_image(
+                            result,
+                            zoom,
+                            chat_owner,
+                            notes,
+                            pending_image,
+                            input,
+                            move || busy.get() || picking.get() || pdf.with(Option::is_some),
+                        )
+                    })
                 },
             ))
             .child(when(
@@ -618,6 +686,8 @@ fn chat(
         .child(
             virtual_list(move || turns.with(Vec::len), row)
                 .estimated_item_size(px(124.0))
+                .alignment(nsh_core::ListAlignment::Bottom)
+                .follow_end(px(32.0))
                 .test_id("assistant-thread")
                 .label("助手对话")
                 .focusable(true)
@@ -644,6 +714,28 @@ fn chat(
                 .duration(duration)
                 .ease_out()
                 .p(zoom.size(4.0))
+                .child(when(
+                    move || pending_image.with(Option::is_some),
+                    move || {
+                        pending_image.get().map(|pending| {
+                            let src = ImageSrc::from(pending.data_uri());
+                            view()
+                                .test_id("assistant-image-attachment")
+                                .flex_row()
+                                .items_center()
+                                .gap(zoom.size(8.0))
+                                .child(image(src).label("待发送图片").w(zoom.size(40.0)).h(zoom.size(40.0)))
+                                .child(text("已附加生成图片").min_w_0().flex_1().text_size(zoom.size(12.0)))
+                                .child(action_button(
+                                    "assistant-remove-image",
+                                    || "移除图片",
+                                    false,
+                                    move || busy.get(),
+                                    move || { pending_image.set(None); input.focus(); },
+                                ))
+                        }).unwrap_or_else(view)
+                    },
+                ))
                 .child(when(
                     move || pdf.with(Option::is_some),
                     move || {
@@ -674,8 +766,9 @@ fn chat(
                     },
                 ))
                 .child(
-                    text_input()
+                    input_selection_menu(text_input()
                         .element_ref(&input)
+                        .on_selection_change(move |range: &nsh_core::element::Selection| { input_selection.replace(*range); })
                         .test_id("assistant-input")
                         .label("给助手发消息")
                         .placeholder(move || if pdf.with(Option::is_some) { "输入摘要要求，或直接发送…" } else { "给助手发消息…" })
@@ -689,6 +782,7 @@ fn chat(
                         .p(zoom.size(8.0))
                         .h(zoom.size(56.0))
                         .text_size(zoom.size(14.0)),
+                        input, move || draft.get_untracked(), input_selection, || false, notes),
                 )
                 .child(
                     view()
@@ -702,7 +796,7 @@ fn chat(
                                 "assistant-attach-pdf",
                                 || "添加 PDF",
                                 false,
-                                move || busy.get() || picking.get(),
+                                move || busy.get() || picking.get() || pending_image.with(Option::is_some),
                                 move || {
                                     if picking.get_untracked() { return; }
                                     picking.set(true);
@@ -734,13 +828,18 @@ fn chat(
                                 },
                             ).px(zoom.size(6.0)),
                         ))
-                        .child(action_button(
-                            "assistant-generate-image",
-                            || "生成图片",
-                            false,
-                            move || busy.get() || picking.get() || pdf.with(Option::is_some) || draft.with(|value| value.trim().is_empty()),
-                            move || { send(SendMode::Image); input.focus(); },
-                        ).px(zoom.size(6.0)))
+                        .child({
+                            let disabled = move || busy.get() || picking.get() || pdf.with(Option::is_some) || pending_image.with(Option::is_some) || draft.with(|value| value.trim().is_empty());
+                            styled_menu(Align::End)
+                                .placement(Placement::Top)
+                                .trigger(action_button("assistant-generate-image", || "生成图片", false, disabled, || {}).px(zoom.size(6.0)))
+                                .children(ImageRatio::ALL.into_iter().map(|ratio| {
+                                    menu_action(image_ratio_id(ratio), move || ratio.label(), disabled, move || {
+                                        send(SendMode::Image(ratio));
+                                        input.focus();
+                                    })
+                                }))
+                        })
                         .child({
                             #[cfg(target_os = "linux")]
                             let attach = Some(when(
@@ -752,6 +851,7 @@ fn chat(
                                         false,
                                         move || {
                                             busy.get() || picking.get() || pdf.with(Option::is_some)
+                                                || pending_image.with(Option::is_some)
                                                 || web.page.get().is_none()
                                                 || draft.with(|value| value.trim().is_empty())
                                         },
@@ -772,16 +872,16 @@ fn chat(
                             move || if busy.get() { "停止" } else { "发送" },
                             true,
                             move || !busy.get() && (picking.get() || if pdf.with(Option::is_some) {
-                                active_tab() != Tab::Notes
-                            } else { draft.with(|value| value.trim().is_empty()) }),
+                                active_tab() != Tab::Notes || pending_image.with(Option::is_some)
+                            } else {
+                                draft.with(|value| value.trim().is_empty()) && pending_image.with(Option::is_none)
+                            }),
                             move || {
                                 if busy.get_untracked() {
                                     if let Some(task) = request.replace(None) {
                                         task.cancel();
                                     }
-                                    if pdf.with_untracked(Option::is_some) && draft.with_untracked(String::is_empty) {
-                                        draft.set(turns.with_untracked(|turns| turns.last().unwrap().prompt.to_string()));
-                                    }
+                                    restore_attachment();
                                     finish(Some("已停止生成。"));
                                 } else {
                                     send(SendMode::Chat);
@@ -793,26 +893,93 @@ fn chat(
         )
 }
 
-fn generated_image(result: GeneratedImage, zoom: Zoom, owner: Owner) -> impl IntoElement {
+fn image_ratio_id(ratio: ImageRatio) -> &'static str {
+    match ratio {
+        ImageRatio::LandscapeFourThree => "assistant-image-ratio-4-3",
+        ImageRatio::LandscapeSixteenNine => "assistant-image-ratio-16-9",
+        ImageRatio::LandscapeSixteenTen => "assistant-image-ratio-16-10",
+        ImageRatio::PortraitThreeFour => "assistant-image-ratio-3-4",
+        ImageRatio::PortraitNineSixteen => "assistant-image-ratio-9-16",
+        ImageRatio::PortraitTenSixteen => "assistant-image-ratio-10-16",
+    }
+}
+
+fn generated_image(
+    result: GeneratedImage,
+    zoom: Zoom,
+    owner: Owner,
+    notes: NoteAssistant,
+    pending_image: Signal<Option<GeneratedImage>>,
+    input: ElementRef,
+    attachment_disabled: impl Fn() -> bool + Copy + 'static,
+) -> impl IntoElement {
     let size = Size::new(px(result.width as f32), px(result.height as f32));
-    let src = ImageSrc::from(format!(
-        "data:image/png;base64,{}",
-        STANDARD.encode(&result.bytes)
-    ))
-    .size(size);
+    let src = ImageSrc::from(result.data_uri()).size(size);
     let saved = signal(None::<&'static str>);
     let saving = signal(false);
-    view()
-        .items_start()
-        .gap(zoom.size(8.0))
-        .child(
-            image(src)
-                .test_id("assistant-generated-image")
-                .label("助手生成的图片")
-                .w_full()
-                .max_w(zoom.size(480.0))
-                .aspect_ratio(size.width.0 / size.height.0),
-        )
+    let note_image = result.clone();
+    let chat_image = result.clone();
+    let image_for_open = result.clone();
+    let open_image = result.clone();
+    let actions = view().flex_row().flex_wrap().gap(zoom.size(4.0));
+    let preview = image(src)
+        .test_id("assistant-generated-image")
+        .label("助手生成的图片")
+        .w_full()
+        .max_w(zoom.size(480.0))
+        .aspect_ratio(size.width.0 / size.height.0)
+        .on_press(move |event: &PressEvent| {
+            if event.clicks >= 2 {
+                open_system_image(image_for_open.clone(), owner, saved);
+            }
+        });
+    let actions = actions
+        .child(action_button(
+            "assistant-open-image",
+            || "打开图片",
+            false,
+            || false,
+            move || open_system_image(open_image.clone(), owner, saved),
+        ))
+        .child(action_button(
+            "assistant-image-to-note",
+            || "追加到笔记",
+            false,
+            || false,
+            move || {
+                let image = note_image.clone();
+                let target = notes.target();
+                let budget = notes.append_budget();
+                owner.run(move || {
+                    spawn(async move {
+                        let message = match blocking(move || image.note_markdown(budget)).await {
+                            Ok(Some(markdown)) => notes.apply(
+                                target,
+                                Action::WriteNote {
+                                    markdown,
+                                    replace: false,
+                                    preview: true,
+                                },
+                            ),
+                            _ => "图片无法嵌入笔记。请检查剩余空间，或保存 PNG。",
+                        };
+                        saved.try_set(Some(message));
+                        announce_for_accessibility(message);
+                    });
+                });
+            },
+        ))
+        .child(action_button(
+            "assistant-image-to-chat",
+            || "插入到聊天",
+            false,
+            move || attachment_disabled() || pending_image.with(Option::is_some),
+            move || {
+                pending_image.set(Some(chat_image.clone()));
+                input.focus();
+                saved.set(Some("图片已加入聊天草稿；点击发送后才会上传。"));
+            },
+        ))
         .child(action_button(
             "assistant-save-image",
             || "保存 PNG",
@@ -859,9 +1026,33 @@ fn generated_image(result: GeneratedImage, zoom: Zoom, owner: Owner) -> impl Int
                     });
                 });
             },
-        ))
+        ));
+    view()
+        .items_start()
+        .gap(zoom.size(8.0))
+        .child(preview)
+        .child(actions)
         .child(when(
             move || saved.get().is_some(),
             move || text(move || saved.get().unwrap_or_default()).text_size(zoom.size(12.0)),
         ))
+}
+
+fn open_system_image(image: GeneratedImage, owner: Owner, status: Signal<Option<&'static str>>) {
+    owner.run(move || {
+        spawn(async move {
+            let retained = image.clone();
+            let path = blocking(move || image.materialize()).await;
+            let message = match path {
+                Ok(Ok(path)) => match open_path(path).await {
+                    Ok(()) => "已在系统图片查看器中打开。",
+                    Err(_) => "无法打开图片查看器。",
+                },
+                _ => "无法准备图片文件。",
+            };
+            drop(retained);
+            status.try_set(Some(message));
+            announce_for_accessibility(message);
+        });
+    });
 }

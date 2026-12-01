@@ -1,6 +1,6 @@
 use std::{
     fs::File,
-    io::{ErrorKind, Read},
+    io::{ErrorKind, Read, Write},
     path::Path,
     sync::Arc,
     time::Duration,
@@ -150,10 +150,66 @@ fn tool(name: &str, description: &str, properties: Value, required: &[&str]) -> 
     })
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ImageRatio {
+    LandscapeFourThree,
+    LandscapeSixteenNine,
+    LandscapeSixteenTen,
+    PortraitThreeFour,
+    PortraitNineSixteen,
+    PortraitTenSixteen,
+}
+
+impl ImageRatio {
+    pub(crate) const ALL: [Self; 6] = [
+        Self::LandscapeFourThree,
+        Self::LandscapeSixteenNine,
+        Self::LandscapeSixteenTen,
+        Self::PortraitThreeFour,
+        Self::PortraitNineSixteen,
+        Self::PortraitTenSixteen,
+    ];
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::LandscapeFourThree => "4:3",
+            Self::LandscapeSixteenNine => "16:9",
+            Self::LandscapeSixteenTen => "16:10",
+            Self::PortraitThreeFour => "3:4",
+            Self::PortraitNineSixteen => "9:16",
+            Self::PortraitTenSixteen => "10:16",
+        }
+    }
+
+    fn size(self) -> &'static str {
+        match self {
+            Self::LandscapeFourThree => "1024x768",
+            Self::LandscapeSixteenNine => "1536x864",
+            Self::LandscapeSixteenTen => "1536x960",
+            Self::PortraitThreeFour => "768x1024",
+            Self::PortraitNineSixteen => "864x1536",
+            Self::PortraitTenSixteen => "960x1536",
+        }
+    }
+}
+
+#[derive(Clone)]
 pub(crate) struct Message<'a> {
     pub role: &'static str,
     pub content: &'a str,
+    pub image: Option<&'a GeneratedImage>,
+}
+
+impl Message<'_> {
+    fn input(&self) -> Value {
+        match self.image {
+            Some(image) => json!({"role": self.role, "content": [
+                {"type": "input_text", "text": self.content},
+                {"type": "input_image", "image_url": image.data_uri()}
+            ]}),
+            None => json!({"role": self.role, "content": self.content}),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -240,11 +296,81 @@ impl Pdf {
     }
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone)]
 pub(crate) struct GeneratedImage {
     pub bytes: Arc<[u8]>,
     pub width: i32,
     pub height: i32,
+    external_path: Arc<std::sync::Mutex<Option<tempfile::TempPath>>>,
+}
+
+impl PartialEq for GeneratedImage {
+    fn eq(&self, other: &Self) -> bool {
+        self.bytes == other.bytes && self.width == other.width && self.height == other.height
+    }
+}
+
+impl GeneratedImage {
+    pub(crate) fn materialize(&self) -> std::io::Result<std::path::PathBuf> {
+        let mut stored = self
+            .external_path
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(path) = stored.as_ref() {
+            return Ok(path.to_path_buf());
+        }
+        let mut file = tempfile::Builder::new()
+            .prefix("workspace-image-")
+            .suffix(".png")
+            .tempfile()?;
+        file.write_all(&self.bytes)?;
+        file.as_file().sync_all()?;
+        let path = file.into_temp_path();
+        let result = path.to_path_buf();
+        *stored = Some(path);
+        Ok(result)
+    }
+
+    pub(crate) fn data_uri(&self) -> String {
+        format!("data:image/png;base64,{}", STANDARD.encode(&self.bytes))
+    }
+
+    pub(crate) fn note_markdown(&self, budget: usize) -> Option<String> {
+        const PREFIX: &str = "![助手生成的图片](data:image/png;base64,";
+        let max_bytes = budget.checked_sub(PREFIX.len() + 1)? / 4 * 3;
+        let mut bytes = self.bytes.as_ref();
+        let mut resized = Vec::new();
+        if bytes.len() > max_bytes {
+            // Keep the original in chat. Fit a smaller PNG into the note's Markdown limit.
+            let pixels =
+                image::load_from_memory_with_format(bytes, image::ImageFormat::Png).ok()?;
+            let mut edge = ((max_bytes / 5) as f64).sqrt() as u32;
+            edge = edge.min(768);
+            if edge == 0 {
+                return None;
+            }
+            let mut scaled = pixels.thumbnail(edge, edge);
+            loop {
+                scaled
+                    .write_to(
+                        &mut std::io::Cursor::new(&mut resized),
+                        image::ImageFormat::Png,
+                    )
+                    .ok()?;
+                if resized.len() <= max_bytes {
+                    break;
+                }
+                if edge == 1 {
+                    return None;
+                }
+                resized.clear();
+                edge = (edge / 2).max(1);
+                scaled = scaled.thumbnail(edge, edge);
+            }
+            bytes = &resized;
+        }
+        (bytes.len() <= max_bytes).then(|| format!("{PREFIX}{})", STANDARD.encode(bytes)))
+    }
 }
 
 struct Credentials {
@@ -368,27 +494,28 @@ pub(crate) async fn stream(
     request(&client, credentials, tab, history, page_text, pdf, output).await
 }
 
-pub(crate) async fn generate(prompt: &str) -> Result<GeneratedImage, Error> {
+pub(crate) async fn generate(prompt: &str, ratio: ImageRatio) -> Result<GeneratedImage, Error> {
     let cwd = std::env::current_dir().map_err(|_| Error::ImageConfiguration)?;
     let credentials = Credentials::load(&cwd, true).map_err(|_| Error::ImageConfiguration)?;
     let client = tunneled_client()?
         .read_timeout(Duration::from_secs(240))
         .build()
         .map_err(|_| Error::Network)?;
-    request_image(&client, credentials, prompt).await
+    request_image(&client, credentials, prompt, ratio).await
 }
 
 async fn request_image(
     client: &Client,
     credentials: Credentials,
     prompt: &str,
+    ratio: ImageRatio,
 ) -> Result<GeneratedImage, Error> {
     const LIMIT: usize = 24 * 1024 * 1024;
     let response = client
         .post(credentials.url)
         .bearer_auth(credentials.key)
         .json(
-            &json!({"model": credentials.model, "prompt": prompt, "n": 1, "output_format": "png"}),
+            &json!({"model": credentials.model, "prompt": prompt, "n": 1, "size": ratio.size(), "output_format": "png"}),
         )
         .send()
         .await
@@ -421,6 +548,7 @@ async fn request_image(
         bytes: bytes.into(),
         width,
         height,
+        external_path: Arc::new(std::sync::Mutex::new(None)),
     })
 }
 
@@ -464,7 +592,7 @@ async fn request(
         )
     } else {
         (
-            history.iter().map(|message| json!(message)).collect(),
+            history.iter().map(Message::input).collect(),
             tab.instructions(),
             tab.tools(),
         )
@@ -549,6 +677,79 @@ async fn request(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn image_ratios_match_the_requested_dimensions() {
+        let dimensions = |value: &str, separator| {
+            let (width, height) = value.split_once(separator).unwrap();
+            (
+                width.parse::<u32>().unwrap(),
+                height.parse::<u32>().unwrap(),
+            )
+        };
+        for ratio in ImageRatio::ALL {
+            let (w, h) = dimensions(ratio.size(), 'x');
+            let (rw, rh) = dimensions(ratio.label(), ':');
+            assert_eq!(w * rh, h * rw);
+            assert_eq!((w % 16, h % 16), (0, 0));
+            assert!((655_360..=8_294_400).contains(&(w * h)));
+        }
+    }
+
+    #[test]
+    fn image_message_is_an_explicit_png_input() {
+        let image = GeneratedImage {
+            bytes: Arc::from(b"png".as_slice()),
+            width: 1,
+            height: 1,
+            external_path: Arc::new(std::sync::Mutex::new(None)),
+        };
+        assert_eq!(
+            Message {
+                role: "user",
+                content: "inspect this",
+                image: Some(&image)
+            }
+            .input(),
+            json!({"role":"user","content":[
+                {"type":"input_text","text":"inspect this"},
+                {"type":"input_image","image_url":"data:image/png;base64,cG5n"}
+            ]})
+        );
+    }
+
+    #[test]
+    fn oversized_chat_png_is_resized_to_fit_the_note_budget() {
+        let mut pixels = image::RgbaImage::new(256, 256);
+        let mut seed = 1_u32;
+        for pixel in pixels.pixels_mut() {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            *pixel = image::Rgba(seed.to_be_bytes());
+        }
+        let mut bytes = Vec::new();
+        image::DynamicImage::ImageRgba8(pixels)
+            .write_to(
+                &mut std::io::Cursor::new(&mut bytes),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+        assert!(bytes.len() > 12_000);
+        let image = GeneratedImage {
+            bytes: bytes.into(),
+            width: 256,
+            height: 256,
+            external_path: Arc::new(std::sync::Mutex::new(None)),
+        };
+        let markdown = image.note_markdown(12_000).unwrap();
+        assert!(markdown.len() <= 12_000);
+        let encoded = markdown
+            .strip_prefix("![助手生成的图片](data:image/png;base64,")
+            .unwrap();
+        let encoded = encoded.strip_suffix(')').unwrap();
+        let resized = STANDARD.decode(encoded).unwrap();
+        let size = nsh_core::picker::image_size(&resized).unwrap();
+        assert!(size.width.0 < 256 && size.height.0 < 256);
+    }
 
     #[test]
     fn uses_local_credentials_and_normalizes_responses_url() {
@@ -660,7 +861,8 @@ mod tests {
                     tab,
                     &[Message {
                         role: "user",
-                        content
+                        content,
+                        image: None,
                     }],
                     page_text,
                     None,
@@ -701,7 +903,10 @@ mod tests {
             }))
             .route("/custom/v1/images/generations", post(|headers: HeaderMap, Json(body): Json<Value>| async move {
                 assert_eq!(headers["authorization"], "Bearer image-key");
-                assert_eq!(body, json!({"model":"image-model", "prompt":"一只猫", "n":1, "output_format":"png"}));
+                assert_eq!(
+                    body,
+                    json!({"model":"image-model", "prompt":"一只猫", "n":1, "size":"1536x864", "output_format":"png"})
+                );
                 Json(json!({"data":[{"b64_json":PNG}]}))
             }));
         let dir = tempfile::tempdir()?;
@@ -729,10 +934,12 @@ mod tests {
             Message {
                 role: "user",
                 content: "unrelated past conversation",
+                image: None,
             },
             Message {
                 role: "user",
                 content: "总结 PDF",
+                image: None,
             },
         ];
         assert_eq!(
@@ -749,11 +956,22 @@ mod tests {
             Ok(None)
         );
         assert_eq!(rx.recv().await.as_deref(), Some("## 摘要"));
-        let image = request_image(&client, config(true)?, "一只猫")
-            .await
-            .unwrap();
+        let image = request_image(
+            &client,
+            config(true)?,
+            "一只猫",
+            ImageRatio::LandscapeSixteenNine,
+        )
+        .await
+        .unwrap();
         assert_eq!((image.width, image.height), (1, 1));
         assert_eq!(&*image.bytes, STANDARD.decode(PNG)?);
+        assert!(image.note_markdown(1024).is_some());
+        assert!(image.note_markdown(16).is_none());
+        let image_path = image.materialize()?;
+        assert_eq!(std::fs::read(&image_path)?, image.bytes.as_ref());
+        drop(image);
+        assert!(!image_path.exists());
         server.abort();
         Ok(())
     }
@@ -853,6 +1071,7 @@ mod tests {
                 &[Message {
                     role: "user",
                     content: "fixture prompt",
+                    image: None,
                 }],
                 None,
                 None,

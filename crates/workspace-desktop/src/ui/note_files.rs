@@ -147,6 +147,11 @@ impl NoteFiles {
         self.edited();
     }
 
+    pub fn report_notice(self, message: &str) {
+        self.notice.set(Some(message.to_owned()));
+        announce_for_accessibility(message);
+    }
+
     pub fn change_draft(self, text: &str) {
         self.draft.set(text.to_owned());
         self.edited();

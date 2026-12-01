@@ -54,6 +54,38 @@ test("assistant collapses to the right edge and restores its width and draft acr
   expect(app.value(editor)?.startsWith("# 中文笔记")).toBe(true);
 });
 
+test("selected editor text can be appended from its context menu", async () => {
+  const app = await open(".", { width: 800, height: 600, platform: "linux", reducedMotion: true });
+  await app.clear(editor);
+  await app.type(editor, "一段文字🙂");
+  await app.rightClick(editor);
+  await app.press("id:select-all-text");
+  await app.rightClick(editor);
+  await app.waitFor("id:selection-to-note");
+  await app.press("id:selection-to-note");
+  expect(app.value(editor)).toBe("一段文字🙂\n\n> 一段文字🙂");
+});
+
+test("image generation opens all six ratios without sending", async () => {
+  const app = await open(".", { width: 800, height: 600, platform: "linux", reducedMotion: true });
+  await app.type("id:assistant-input", "一只猫");
+  await app.press("id:assistant-generate-image");
+  for (const ratio of ["4-3", "16-9", "16-10", "3-4", "9-16", "10-16"]) {
+    await app.waitFor("id:assistant-image-ratio-" + ratio);
+  }
+  expect(app.value("id:assistant-input")).toBe("一只猫");
+  expect(app.shows("id:assistant-question")).toBe(false);
+});
+
+test("notes preview embedded PNG without loading external images", async () => {
+  const app = await open(".", { width: 800, height: 600, platform: "linux", reducedMotion: true });
+  await app.clear(editor);
+  await app.type(editor, "![图](data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+flfoAAAAASUVORK5CYII=)");
+  await app.press("id:tab-notes");
+  await app.press("id:note-render");
+  await app.waitFor("id:note-inline-png");
+});
+
 test("notes render on demand and return to the unchanged Markdown source", async () => {
   const app = await open(".", { width: 1100, height: 760, platform: "linux", reducedMotion: true });
   expect(app.value(editor)?.startsWith("# 中文笔记\n\n")).toBe(true);

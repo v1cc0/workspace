@@ -53,9 +53,13 @@ fn workspace(persist_scale: bool) -> impl IntoElement {
     let draft = signal(SAMPLE.to_owned());
     let browser_mode = signal(false);
     let (account, account_status, account_state) = account::account_control();
+    let (editor, note_actions, title, notes_status, note_assistant) =
+        ui::notes(draft, browser_mode, account_state);
     #[cfg(target_os = "linux")]
     let (browser, sites_menu, browser_status, browser_assistant) =
-        browser::browser_view(browser_mode);
+        browser::browser_view(browser_mode, move |selected| {
+            note_assistant.append_selection(selected)
+        });
     #[cfg(not(target_os = "linux"))]
     let browser_status = ui::Feedback::default;
     #[cfg(target_os = "linux")]
@@ -67,14 +71,14 @@ fn workspace(persist_scale: bool) -> impl IntoElement {
         on_key_with("alt+1", options, move |_| browser_mode.set(false));
         on_key_with("alt+2", options, move |_| browser_mode.set(true));
     }
-    let (editor, note_actions, title, notes_status, note_assistant) =
-        ui::notes(draft, browser_mode, account_state);
-    // GTK can still hit a native input at its last size after its page leaves the layout.
+
+    // Hidden GTK inputs can still receive clicks at their last size.
     let hide = |style: StyleRefinement| style.hidden().pointer_events(PointerEvents::None);
-    let left = view()
-        .flex_1()
-        .min_w_0()
-        .child(title.style_when(move || browser_mode.get(), hide));
+    let left = view().flex_1().min_w_0().child(
+        view()
+            .style_when(move || browser_mode.get(), hide)
+            .child(title),
+    );
     let navigation = ui::navigation_tabs(
         browser_mode,
         note_actions,
