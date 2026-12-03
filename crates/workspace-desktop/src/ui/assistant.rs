@@ -1,6 +1,9 @@
 use std::io::Write;
 
-use nsh_base::{h_resizable, resizable_panel, text_view, text_view::MarkdownOptions, theme};
+use nsh_base::{
+    h_resizable, resizable_panel, text_view, text_view::MarkdownOptions, theme, toolbar,
+    toolbar_group,
+};
 use nsh_core::{
     element::{
         ImageSrc, ScrollEvent, Spawned, SubmitBehavior, after_render, announce_for_accessibility,
@@ -13,8 +16,8 @@ use nsh_core::{
 };
 
 use super::{
-    Zoom, action_button, duration, input_selection_menu, menu_action, notes::NoteAssistant,
-    selection_menu, styled_menu, text_input,
+    Zoom, action_button, chevron, duration, input_selection_menu, menu_action,
+    notes::NoteAssistant, selection_menu, styled_menu, text_input,
 };
 use crate::assistant::{self, Action, GeneratedImage, ImageRatio, Message, Pdf, Tab};
 #[cfg(target_os = "linux")]
@@ -112,19 +115,33 @@ pub(crate) fn split(
                         )),
                 ),
         );
+    let toggle_label = move || {
+        if expanded.get() {
+            "收起助手"
+        } else {
+            "展开助手"
+        }
+    };
     view().relative().flex_1().min_h_0().child(split).child(
         nsh_base::button()
             .test_id("assistant-toggle")
-            .accessibility_label(move || {
-                Some(
-                    if expanded.get() {
-                        "收起助手"
-                    } else {
-                        "展开助手"
-                    }
-                    .into(),
-                )
-            })
+            .accessibility_label(move || Some(toggle_label().into()))
+            .tooltip(
+                nsh_base::tooltip()
+                    .placement(Placement::Left)
+                    .px(zoom.size(8.0))
+                    .py(zoom.size(4.0))
+                    .rounded(move || px(theme().radius.0 * zoom.factor()))
+                    .border_1()
+                    .border_color(move || theme().border)
+                    .bg(move || theme().popover)
+                    .shadow_md()
+                    .child(
+                        text(toggle_label)
+                            .text_size(zoom.size(13.0))
+                            .text_color(move || theme().popover_foreground),
+                    ),
+            )
             .on_press(move || expanded.update(|value| *value = !*value))
             .absolute()
             .right(move || {
@@ -147,11 +164,17 @@ pub(crate) fn split(
             .hover(|s| s.bg(move || theme().accent))
             .active(|s| s.bg(move || theme().input))
             .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
-            .child(
-                text(move || if expanded.get() { "›" } else { "‹" })
-                    .text_size(zoom.size(20.0))
-                    .text_color(move || theme().foreground),
-            ),
+            .transition_colors()
+            .duration(duration)
+            .ease_out()
+            .child(chevron(move || {
+                use std::f32::consts::FRAC_PI_4;
+                Radians(if expanded.get() {
+                    -FRAC_PI_4
+                } else {
+                    3.0 * FRAC_PI_4
+                })
+            })),
     )
 }
 
@@ -713,7 +736,8 @@ fn chat(
                 .transition_colors()
                 .duration(duration)
                 .ease_out()
-                .p(zoom.size(4.0))
+                .bg(move || theme().card)
+                .p(zoom.size(8.0))
                 .child(when(
                     move || pending_image.with(Option::is_some),
                     move || {
@@ -778,18 +802,21 @@ fn chat(
                         .submit_behavior(SubmitBehavior::Submit)
                         .on_submit(move |_: &str| send(SendMode::Chat))
                         .max_length(assistant::PROMPT_LIMIT)
-                        .bg(move || theme().background)
+                        .bg(move || theme().card)
                         .p(zoom.size(8.0))
                         .h(zoom.size(56.0))
                         .text_size(zoom.size(14.0)),
                         input, move || draft.get_untracked(), input_selection, || false, notes),
                 )
                 .child(
-                    view()
-                        .flex_row()
+                    toolbar()
+                        .accessibility_label("助手消息操作")
                         .flex_wrap()
-                        .justify_end()
+                        .items_center()
                         .gap(zoom.size(4.0))
+                        .border_t_1()
+                        .border_color(move || theme().border)
+                        .pt(zoom.size(8.0))
                         .child(when(
                             move || active_tab() == Tab::Notes && pdf.with(Option::is_none),
                             move || action_button(
@@ -830,15 +857,17 @@ fn chat(
                         ))
                         .child({
                             let disabled = move || busy.get() || picking.get() || pdf.with(Option::is_some) || pending_image.with(Option::is_some) || draft.with(|value| value.trim().is_empty());
-                            styled_menu(Align::End)
-                                .placement(Placement::Top)
-                                .trigger(action_button("assistant-generate-image", || "生成图片", false, disabled, || {}).px(zoom.size(6.0)))
-                                .children(ImageRatio::ALL.into_iter().map(|ratio| {
-                                    menu_action(image_ratio_id(ratio), move || ratio.label(), disabled, move || {
-                                        send(SendMode::Image(ratio));
-                                        input.focus();
-                                    })
-                                }))
+                            toolbar_group().disabled(disabled).flex_shrink_0().child(
+                                styled_menu(Align::Start)
+                                    .placement(Placement::Top)
+                                    .trigger(action_button("assistant-generate-image", || "生成图片", false, disabled, || {}).px(zoom.size(6.0)))
+                                    .children(ImageRatio::ALL.into_iter().map(|ratio| {
+                                        menu_action(image_ratio_id(ratio), move || ratio.label(), disabled, move || {
+                                            send(SendMode::Image(ratio));
+                                            input.focus();
+                                        })
+                                    })),
+                            )
                         })
                         .child({
                             #[cfg(target_os = "linux")]
@@ -888,7 +917,7 @@ fn chat(
                                 }
                                 input.focus();
                             },
-                        )),
+                        ).ml(Length::Auto)),
                 ),
         )
 }

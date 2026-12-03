@@ -25,7 +25,7 @@ fn workspace_module(registry: &mut Registry) {
     registry.register::<App>();
 }
 
-const SAMPLE: &str = "# 中文笔记\n\n在此编辑 Markdown。在「笔记」菜单选择「渲染笔记」查看预览。\n\n**加粗**、~~删除线~~与 [链接](https://example.com)。\n\n| 功能 | 状态 |\n| --- | --- |\n| 中文编辑 | 验证中 |\n| 原生预览 | 验证中 |\n\n```rust\nfn main() {\n    println!(\"你好，Workspace\");\n}\n```\n";
+const SAMPLE: &str = "# 中文笔记\n\n在此编辑 Markdown。在「笔记操作」中选择「渲染笔记」查看预览。\n\n**加粗**、~~删除线~~与 [链接](https://example.com)。\n\n| 功能 | 状态 |\n| --- | --- |\n| 中文编辑 | 验证中 |\n| 原生预览 | 验证中 |\n\n```rust\nfn main() {\n    println!(\"你好，Workspace\");\n}\n```\n";
 
 #[derive(Clone, PartialEq, Props)]
 pub struct AppProps {

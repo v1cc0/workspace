@@ -68,8 +68,12 @@ test("selected editor text can be appended from its context menu", async () => {
 
 test("image generation opens all six ratios without sending", async () => {
   const app = await open(".", { width: 800, height: 600, platform: "linux", reducedMotion: true });
+  await app.waitFor("role:toolbar[助手消息操作]");
+  expect(app.enabled("id:assistant-generate-image")).toBe(false);
   await app.type("id:assistant-input", "一只猫");
-  await app.press("id:assistant-generate-image");
+  await app.keyboard.press("tab");
+  await app.keyboard.press("right");
+  await app.keyboard.press("enter");
   for (const ratio of ["4-3", "16-9", "16-10", "3-4", "9-16", "10-16"]) {
     await app.waitFor("id:assistant-image-ratio-" + ratio);
   }
@@ -150,14 +154,13 @@ test("the account menu switches themes and dismisses on Escape", async () => {
   expect(app.texts()).not.toContain("跟随系统");
 });
 
-test("centered tabs switch pages on the first press and open the menu on the second", async () => {
+test("centered tabs switch pages and reveal the active page menu", async () => {
   const app = await open(".", { width: 1100, height: 760, platform: "linux" });
   await app.waitUntil(() => status(app.texts(), "草稿仅保留在此窗口"));
-  const notes = app.layout("id:tab-notes")!;
-  const browse = app.layout("id:tab-browser")!;
+  const navigation = app.layout("id:workspace-navigation")!;
   const width = app.layout("id:workspace-status")!.width;
-  expect(Math.abs((notes.x + browse.x + browse.width - width) / 2)).toBeLessThan(2);
-  await app.press("id:tab-notes");
+  expect(Math.abs(navigation.x + navigation.width / 2 - width / 2)).toBeLessThan(2);
+  await app.press("id:note-actions-menu");
   await app.waitFor("id:note-save-as");
   expect(app.enabled("id:note-save-as")).toBe(false);
   await app.keyboard.press("escape");
@@ -168,6 +171,8 @@ test("centered tabs switch pages on the first press and open the menu on the sec
   await app.waitFor("id:workspace-context");
   expect(status(app.texts(), "有未保存的修改")).toBe(false);
   expect(app.shows("id:Google")).toBe(false);
+  expect(app.shows("id:note-actions-menu")).toBe(false);
+  await app.waitFor("id:browser-sites-menu");
   await app.press("id:tab-browser");
   await app.waitFor("id:Google");
   expect(app.shows("id:Facebook")).toBe(true);
@@ -204,18 +209,23 @@ test("the title can be clicked and edited after switching back to notes", async 
   expect(app.value(title)).toBe(renamed);
 });
 
-test("arrow navigation switches tabs and Enter opens the selected menu", async () => {
+test("arrow keys switch tabs and the page menu has its own keyboard stop", async () => {
   const app = await open(".", { platform: "linux", reducedMotion: true });
   await app.keyboard.press("tab");
   await app.keyboard.press("tab");
-  await app.keyboard.press("enter");
-  await app.waitFor("id:note-render");
-  await app.keyboard.press("escape");
   await app.keyboard.press("right");
   await app.waitFor("id:browser-address");
   expect(app.shows("id:Google")).toBe(false);
+  await app.keyboard.press("tab");
   await app.keyboard.press("enter");
   await app.waitFor("id:Google");
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => !app.shows("id:Google"));
+  await app.keyboard.press("shift+tab");
+  await app.keyboard.press("home");
+  await app.waitFor(editor);
+  await app.keyboard.press("enter");
+  await app.waitFor("id:note-render");
 });
 
 test("cancelling a notes window close keeps the draft editable", async () => {
@@ -238,15 +248,13 @@ test("Ctrl zoom is bounded and resets while the editor has focus", async () => {
   for (let i = 0; i < 10; i++) await app.keyboard.press("ctrl+=");
   await app.waitFor("text:缩放 200%");
   const titleField = app.layout(title)!;
-  const notes = app.layout("id:tab-notes")!;
-  const browse = app.layout("id:tab-browser")!;
+  const navigation = app.layout("id:workspace-navigation")!;
+  const menu = app.layout("id:note-actions-menu")!;
   const account = app.layout("id:account-menu")!;
   const windowWidth = app.layout("id:workspace-status")!.width;
-  expect(Math.abs((notes.x + browse.x + browse.width - windowWidth) / 2)).toBeLessThan(2);
-  expect(titleField.x + titleField.width).toBeLessThan(notes.x);
-  const underline = app.layout("id:tab-underline")!;
-  expect(underline.y).toBeGreaterThan(notes.y + notes.height);
-  expect(underline.height).toBe(2);
+  expect(Math.abs(navigation.x + navigation.width / 2 - windowWidth / 2)).toBeLessThan(2);
+  expect(titleField.x + titleField.width).toBeLessThan(navigation.x);
+  expect(menu.x + menu.width).toBeLessThan(account.x);
   expect(account.x + account.width).toBeLessThan(windowWidth);
   const composer = app.layout("id:assistant-composer")!;
   const statusY = app.layout("id:workspace-status")!.y;
