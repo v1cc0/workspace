@@ -2,11 +2,13 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use mermaid_rs_renderer::{RenderOptions, Theme};
 use nsh_base::{
     text_view,
-    text_view::{CustomNode, MarkdownExtension, PartStyle, TextViewStyles},
+    text_view::{
+        CustomNode, Image, MarkdownExtension, PartStyle, TextViewImageContext, TextViewStyles,
+    },
     theme,
 };
 use nsh_core::{
-    element::{ImageSrc, Selection, StyleRefinement, blocking},
+    element::{ImageSrc, InContext, Selection, StyleRefinement, blocking},
     geometry::{Points, Size},
     keymap::When,
     prelude::*,
@@ -421,7 +423,7 @@ fn preview(markdown: String, notes: NoteAssistant) -> impl IntoElement {
     )
 }
 
-fn render_note_image(source: &nsh_base::text_view::Image) -> AnyElement {
+fn render_note_image(InContext(source, _): &InContext<Image, TextViewImageContext>) -> AnyElement {
     let Some(encoded) = source.src.strip_prefix("data:image/png;base64,") else {
         return text("[图片预览已关闭]")
             .text_color(move || theme().muted_foreground)

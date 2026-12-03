@@ -5,7 +5,7 @@ exclude = ["vendor/nsh-platform-linux"]
 
 [workspace.dependencies]
 workspace-protocol = { path = "crates/workspace-protocol" }
-turso = { version = "0.9.0-pre.6", default-features = false, features = ["pure-rust-crypto"] }
+turso = { version = "0.9.0-pre.8", default-features = false, features = ["pure-rust-crypto"] }
 quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 
 [patch.crates-io]

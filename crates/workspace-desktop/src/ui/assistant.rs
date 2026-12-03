@@ -531,7 +531,7 @@ fn chat(
                                     response_selection.set(event.text.clone())
                                 },
                             )
-                            .render_image(|_: &nsh_base::text_view::Image| text("[图片未加载]"))
+                            .render_image(|_: &_| text("[图片未加载]"))
                             .w_full()
                             .text_size(zoom.size(14.0))
                             .text_color(move || theme().foreground),
