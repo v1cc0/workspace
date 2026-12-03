@@ -8428,7 +8428,3 @@ dependencies = [
  "syn 3.0.10",
  "winnow 1.0.5",
 ]
-
-[[patch.unused]]
-name = "nsh-platform-linux"
-version = "0.7.1"
