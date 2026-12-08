@@ -1,3 +1,5 @@
+# reference
+./cloakbrowser/
 
 # packages
 node_modules/
@@ -11,8 +13,7 @@ config.toml
 
 # agent files
 AGENTS.md
-GEMINI.md
-CLAUDE.md
 PROGRESS.md
 PROGRESS.md.lastround
 INCIDENTS.md
+AI_EMBED_PLAN.md
