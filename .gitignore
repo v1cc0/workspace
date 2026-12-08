@@ -4,6 +4,9 @@
 # packages
 node_modules/
 
+# local build
+target/
+
 # local dev config
 .dev.vars
 .env
