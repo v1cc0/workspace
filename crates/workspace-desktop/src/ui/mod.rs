@@ -4,11 +4,10 @@ mod note_picker;
 mod notes;
 mod vim;
 
-use nsh_base::{
-    button, context_menu, input, menu, menu_item, menu_separator, popover, tab, tabs, theme,
-};
+use nsh_base::{button, context_menu, input, menu, menu_item, menu_separator, popover, theme};
 use nsh_core::{
-    element::{AdaptiveColor, ClipboardWrite, ElementRef, Selection, SharedString},
+    LayoutTransition,
+    element::{AdaptiveColor, ClipboardWrite, ElementRef, Selection, SharedString, Spring},
     geometry::Axis,
     keymap::When,
     platform::Appearance,
@@ -101,62 +100,34 @@ pub(crate) fn navigation_tabs(
     #[cfg(target_os = "linux")] sites: impl IntoIterator<Item = impl IntoElement>,
 ) -> impl IntoElement {
     let zoom = Zoom::current();
-    let notes_open = signal(false);
-    #[cfg(target_os = "linux")]
-    let sites_open = signal(false);
-    effect(move || {
-        if selected.get() {
-            notes_open.set(false);
-        } else {
-            #[cfg(target_os = "linux")]
-            sites_open.set(false);
-        }
-    });
-    let navigation = tabs()
-        .accessibility_label("Workspace 页面")
-        .orientation(Axis::Horizontal)
+    let refs = [element_ref(), element_ref()];
+    let navigation = view()
+        .role(AccessibilityRole::Tablist)
+        .accessibility_orientation(Some(Axis::Horizontal))
+        .label("Workspace 页面")
+        .flex_shrink_0()
         .flex_row()
         .gap(zoom.size(4.0))
         .pb(px(4.0))
-        .indicator_class("bottom-0 h-0.5")
-        .indicator_style(|style| style.bg(active_underline))
-        .child(nav_tab("tab-notes", "笔记", false, selected, notes_open));
+        .child(nav_tab("tab-notes", "笔记", false, selected, refs, notes));
     #[cfg(target_os = "linux")]
-    let navigation = navigation.child(nav_tab("tab-browser", "浏览", true, selected, sites_open));
-    let group = view()
-        .test_id("workspace-navigation")
-        .flex_shrink_0()
-        .flex_row()
-        .items_center()
-        .gap(zoom.size(8.0))
-        .child(navigation)
-        .child(
-            dropdown(
-                "note-actions-menu",
-                || "笔记操作".into(),
-                Align::End,
-                notes_open,
-            )
-            .style_when(selected, |style| {
-                style.hidden().pointer_events(PointerEvents::None)
-            })
-            .children(notes),
-        );
-    #[cfg(target_os = "linux")]
-    let group = group.child(
-        dropdown(
-            "browser-sites-menu",
-            || "常用网站".into(),
-            Align::End,
-            sites_open,
-        )
-        .style_when(
-            move || !selected.get(),
-            |style| style.hidden().pointer_events(PointerEvents::None),
-        )
-        .children(sites),
-    );
-    group
+    let navigation = navigation.child(nav_tab("tab-browser", "浏览", true, selected, refs, sites));
+    navigation.child(
+        view()
+            .absolute()
+            .bottom_0()
+            .h(px(2.0))
+            .test_id("tab-underline")
+            .bg(active_underline)
+            .pointer_events(PointerEvents::None)
+            .accessibility_elements_hidden(true)
+            .follow(move || Some(refs[usize::from(selected.get())]))
+            .follow_transition(move || {
+                (!reduce_motion()).then_some(LayoutTransition::spring(
+                    Spring::new(280.0).damping_ratio(0.85),
+                ))
+            }),
+    )
 }
 
 fn nav_tab(
@@ -164,45 +135,102 @@ fn nav_tab(
     label: &'static str,
     browser: bool,
     selected: Signal<bool>,
-    menu_open: Signal<bool>,
+    refs: [ElementRef; 2],
+    items: impl IntoIterator<Item = impl IntoElement>,
 ) -> impl IntoElement {
     let zoom = Zoom::current();
+    let open = signal(false);
+    let focused = signal(false);
     let current = move || selected.get() == browser;
-    tab()
-        .test_id(id)
-        .accessibility_label(label)
-        .accessibility_description("再次按下可打开此页菜单")
-        .selected(current)
-        .on_press(move || {
-            if selected.get_untracked() == browser {
-                menu_open.update(|open| *open = !*open);
-            } else {
-                selected.set(browser);
+    effect(move || {
+        if !current() {
+            open.set(false);
+        }
+    });
+    // A Tab in a Menu trigger slot does not join NSH's Tabs focus group.
+    if cfg!(target_os = "linux") {
+        effect(move || {
+            if !focused.get() || open.get() {
+                return;
+            }
+            let options = KeyOptions {
+                for_focus: true,
+                ..Default::default()
+            };
+            for (key, target) in [
+                ("left", !browser),
+                ("right", !browser),
+                ("home", false),
+                ("end", true),
+            ] {
+                on_key_with(key, options, move |_| {
+                    selected.set(target);
+                    refs[usize::from(target)].focus();
+                });
+            }
+        });
+    }
+    styled_menu(Align::Center)
+        // Keep the menu shadow below the underline.
+        .offset(px(6.0))
+        .open(move || Some(current() && open.get()))
+        .on_open_change(move |event: &nsh_base::MenuEvent| {
+            if let nsh_base::MenuEvent::OpenChange(next, _) = event {
+                if *next && selected.get_untracked() != browser {
+                    selected.set(browser);
+                } else {
+                    open.set(*next);
+                }
             }
         })
-        .px(zoom.size(12.0))
-        .min_h(zoom.size(32.0))
-        .justify_center()
-        .rounded(move || px(theme().radius.0 * zoom.factor()))
-        .selected_style(|style| style.bg(move || theme().secondary))
-        .hover(|style| style.bg(move || theme().muted))
-        .active(|style| style.bg(move || theme().accent))
-        .focus_visible(|style| style.outline(px(2.0)).outline_color(move || theme().ring))
-        .transition_colors()
-        .duration(duration)
-        .ease_out()
-        .child(
-            text(label)
-                .text_size(zoom.size(14.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(move || {
-                    if current() {
-                        theme().foreground
-                    } else {
-                        theme().muted_foreground
-                    }
-                }),
+        .trigger(
+            view()
+                .role(AccessibilityRole::Tab)
+                .label(label)
+                .accessibility_state(move || AccessibilityState {
+                    selected: current(),
+                    ..AccessibilityState::default()
+                })
+                .accessibility_description("再次按下可打开此页菜单")
+                .test_id(id)
+                .focusable(current)
+                .element_ref(&refs[usize::from(browser)])
+                .on_focus(move || focused.set(true))
+                .on_blur(move || focused.set(false))
+                .px(zoom.size(12.0))
+                .min_h(zoom.size(32.0))
+                .justify_center()
+                .rounded(move || Length::from(px(theme().radius.0 * zoom.factor())))
+                .hover(|style| style.bg(move || theme().muted))
+                .active(|style| style.bg(move || theme().accent))
+                .style_when(move || open.get(), |style| style.bg(move || theme().accent))
+                .focus_visible(|style| style.outline(px(2.0)).outline_color(move || theme().ring))
+                .transition_colors()
+                .duration(duration)
+                .ease_out()
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(zoom.size(8.0))
+                        .child(
+                            text(label)
+                                .text_size(zoom.size(14.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(move || {
+                                    if current() {
+                                        theme().foreground
+                                    } else {
+                                        theme().muted_foreground
+                                    }
+                                }),
+                        )
+                        .child(
+                            menu_chevron().opacity(move || if current() { 1.0_f32 } else { 0.0 }),
+                        ),
+                ),
         )
+        .children(items)
 }
 
 pub(crate) fn action_button<L: Into<SharedString>>(
@@ -551,7 +579,7 @@ pub(crate) fn account_menu(
 ) -> impl IntoElement {
     let zoom = Zoom::current();
     let appearance = signal(Appearance::System);
-    dropdown("account-menu", label, Align::End, signal(false))
+    dropdown("account-menu", label, Align::End)
         .child(
             text("主题")
                 .px(zoom.size(8.0))
@@ -630,16 +658,15 @@ pub(crate) fn account_menu(
         }))
 }
 
-fn dropdown(
+pub(crate) fn dropdown(
     id: &'static str,
     label: impl Fn() -> String + 'static,
     align: Align,
-    open: Signal<bool>,
 ) -> nsh_base::MenuElement {
     let zoom = Zoom::current();
     let radius = move || Length::from(px(theme().radius.0 * zoom.factor()));
+    let open = signal(false);
     styled_menu(align)
-        .open(move || Some(open.get()))
         .on_open_change(move |event: &nsh_base::MenuEvent| {
             if let nsh_base::MenuEvent::OpenChange(is_open, _) = event {
                 open.set(*is_open);
@@ -668,11 +695,11 @@ fn dropdown(
                 .duration(duration)
                 .ease_out()
                 .child(text(label).text_size(zoom.size(13.0)))
-                .child(chevron(|| Radians(std::f32::consts::FRAC_PI_4))),
+                .child(menu_chevron()),
         )
 }
 
-fn chevron(angle: impl Fn() -> Radians + 'static) -> nsh_core::element::View {
+fn menu_chevron() -> nsh_core::element::View {
     let zoom = Zoom::current();
     view()
         .w(zoom.size(5.0))
@@ -680,7 +707,7 @@ fn chevron(angle: impl Fn() -> Radians + 'static) -> nsh_core::element::View {
         .border_b_1()
         .border_r_1()
         .border_color(move || theme().foreground)
-        .rotate(angle)
+        .rotate(Radians(std::f32::consts::FRAC_PI_4))
 }
 
 pub(crate) fn selection_menu(

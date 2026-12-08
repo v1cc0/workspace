@@ -2,18 +2,18 @@
 
 ## Scandinavian desktop
 
-A single top bar centers the page controls, with the editable note title on the left and account actions on the right. NSH Tabs owns the selected tab’s focus and keyboard navigation. The adjacent menu button shows «笔记操作» or «常用网站» for the active page. Activating the selected tab again is also a shortcut to its menu. The account menu controls light, dark and system appearance and keeps sign-out last. The bottom bar holds context on the left, scale in the center and errors on the right. The browser groups its address and history controls above its page. The embedded page owns its colors.
+A single top bar centers the page tabs, with the editable note title on the left and account actions on the right. Press an inactive tab to switch pages. Press the selected tab to open its actions. The account menu controls light, dark and system appearance and keeps sign-out last. The bottom bar holds context on the left, scale in the center and errors on the right. The browser groups address, history and bookmarks above its page. The embedded page owns its colors.
 
 Notes open in a full-document Markdown editor. The Notes menu offers Render Note, Open, Save, Save As and Vim. The same render action returns to the source. The system folder chooser imports Markdown into the active account's local library. Open Cloud Note and Open Local Note share the keyboard-dismissible picker. The title is a single-line field in the top bar. The bottom bar reports import results and save errors. Native confirmation protects the draft before replacing it or closing the window. UI text uses the system font and raw Markdown uses monospace. Window zoom scales the chrome, document and web page.
 
-The «常用网站» button opens the browser’s saved sites menu. The bottom-right error button opens an anchored panel showing each current diagnostic and the next action.
+The Browse tab opens the sites menu when selected. The page has one row for history and address controls. The bottom-right error button opens an anchored panel showing each current diagnostic and the next action.
 
 | State change | Motion | Reduced motion |
 | --- | --- | --- |
 | Button and tab hover or press | 120 ms color transition, ease-out | Immediate |
 | Keyboard focus, zoom and Vim mode | Immediate ring, reflow or label update. Apply saved zoom before first layout | Immediate |
 | Tab change, Markdown preview and server status | Immediate content update and the existing native tab indicator. The note retains the source | Immediate |
-| Account and page menus | 120 ms opacity transition, ease-out. NSH Menu owns dismissal and focus return. The visible menu button changes with the active page | Immediate |
+| Account and selected-tab menus | 120 ms opacity transition, ease-out. The menu owns dismissal and focus return | Immediate |
 | Keychain unlock | The system displays its own prompt. Workspace shows a status update while waiting | System setting |
 | Error details opens or closes | 120 ms opacity transition, ease-out. Focus enters on Close. Escape returns focus to the trigger | Immediate |
 | Open, Import, Save and Save As | Existing button transition and focus ring. System file, folder and discard dialogs use platform motion and focus. Import counts update in the status bar | App button and status updates are immediate. System dialogs follow the platform |
@@ -21,7 +21,7 @@ The «常用网站» button opens the browser’s saved sites menu. The bottom-r
 | Save as PDF | Existing save dialog and status bar show export progress, completion or error | System dialogs follow the platform. Status updates are immediate |
 | Mermaid preview | The preview shows a status while the diagram renders. It replaces the status with the diagram or its source and an error message | Same |
 | New note or cloud selection | The document and title change together. The native dialog owns focus and Escape dismissal | Native dialog follows platform settings |
-| Selected tab underline | NSH Tabs moves the pink underline between tabs with its native spring | Immediate |
+| Selected tab underline | The existing follow spring moves the pink underline between tabs. The hover and menu fills end above the underline | Immediate |
 
 Linux captures in `.nsh/workspace-07-*.png` check light and dark appearance, compact navigation, menu focus and the three status positions. The 800×600 capture at 150% shows the error wrapping on the right without shifting the zoom value. Keyboard testing checked `Alt+↓`, menu navigation, appearance switching and focus return. Complete screen-reader navigation and transition timing remain open.
 
@@ -37,16 +37,15 @@ Linux GTK captures in `.nsh/mermaid-{title,editor,preview}-{light,dark}.png` sho
 
 ## AI assistant
 
-Notes and Browser share the conversation on the right. A native divider separates it from the active workspace. A keyboard-focusable arrow moves from the divider to the window edge when the panel closes. Closing the panel gives its width to the active page. Reopening restores the width, conversation and unsent message. The panel uses the NSH theme, muted user bubbles, unframed model replies and a fixed multiline composer below an independent scroller. An NSH Toolbar separates attachment and generation controls from the primary send action. It reports its role and label, and the controls wrap in a narrow pane. See the [AI Elements Chat](https://ui.shadcn.com/docs/ai-elements/base/chat) and [Prompt Input](https://ui.shadcn.com/docs/ai-elements/base/prompt-input) patterns.
+Notes and Browser share the conversation on the right. A native divider separates it from the active workspace. A keyboard-focusable arrow moves from the divider to the window edge when the panel closes. Closing the panel gives its width to the active page. Reopening restores the width, conversation and unsent message. The panel uses the NSH shadcn theme, muted user bubbles, unframed model replies and a fixed multiline composer below an independent scroller. See the [AI Elements Chat](https://ui.shadcn.com/docs/ai-elements/base/chat) and [Prompt Input](https://ui.shadcn.com/docs/ai-elements/base/prompt-input) patterns.
 
 The send action captures the active tab. Note edits target the same draft revision that was active when the user sent the message. A replacement shows its Markdown before applying. Browser actions target the same WebKit page. A separate send button shares visible page text for that request. The link action shows the visible label before navigating.
 
 | State change | Motion | Reduced motion |
 | --- | --- | --- |
 | Splitter drag and keyboard resize | The native splitter follows the pointer. The keyboard moves it one step | Same |
-| Collapse and reopen | Apply immediately. Keep focus on the arrow at its new position and update its accessible name | Same |
-| Assistant control hint | NSH Tooltip shows on hover after its default delay or on keyboard focus where the desktop supports it. Escape dismisses it. The surface appears without a transition | Same |
-| Composer focus and toolbar controls | Inherited 120 ms color transition, ease-out; immediate focus ring. The image menu opens above its trigger and owns its dismissal | Immediate |
+| Collapse and reopen | Apply immediately. Keep focus on the arrow at its new position | Same |
+| Composer focus, send and stop controls | Inherited 120 ms color transition, ease-out; immediate focus ring | Immediate |
 | Sending, streamed reply, stop and error | Stream text in place. Follow the latest text only while at the end. Keep the composer and scroll position stable while reading earlier text. Announce completion or failure once | Same |
 
 Linux GTK captures in `.nsh/assistant-{light,dark}.png` show the theme radius, readable type, aligned composer and native grip, and distinct disabled Send. In the native window, the initial 48% width, pointer drag, keyboard sizing, live Sol reply and Stop all passed. The composer stayed at the same bottom coordinate. Headless tests preserve the chat draft across tabs with reduced motion. The Wayland test driver inserts a newline directly instead of dispatching a real Return to the native input. Physical Return and IME composition, exact hover and press timing, long-thread scroll behavior, and full screen-reader and non-Linux verification remain open.
