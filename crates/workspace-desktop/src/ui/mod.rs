@@ -14,7 +14,7 @@ use nsh_core::{
     prelude::*,
 };
 
-use nsh_shadcn::{ButtonElement, ButtonVariant};
+use nsh_shadcn::{ButtonElement, ButtonVariant, IconName, icon};
 
 use crate::config::{self, DEFAULT_WINDOW_SCALE, WINDOW_SCALE_RANGE};
 
@@ -664,15 +664,8 @@ pub(crate) fn dropdown(
         )
 }
 
-fn menu_chevron() -> nsh_core::element::View {
-    let zoom = Zoom::current();
-    view()
-        .w(zoom.size(5.0))
-        .h(zoom.size(5.0))
-        .border_b_1()
-        .border_r_1()
-        .border_color(move || theme().foreground)
-        .rotate(Radians(std::f32::consts::FRAC_PI_4))
+fn menu_chevron() -> nsh_core::element::Svg {
+    icon(IconName::ChevronDown).size(Zoom::current().size(12.0))
 }
 
 pub(crate) fn selection_menu(

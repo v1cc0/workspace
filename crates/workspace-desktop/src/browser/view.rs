@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use nsh_core::{JsonValue, prelude::*};
-
+use nsh_shadcn::IconName;
 use url::Url;
 
 use crate::{
@@ -140,27 +140,36 @@ pub(crate) fn browser_view(
                 .flex_wrap()
                 .items_center()
                 .gap(zoom.size(6.0))
-                .child(action_button(
-                    "browser-back",
-                    || "后退",
-                    false,
-                    move || !ready() || !history.get().0,
-                    move || back.update(|value| *value += 1),
-                ))
-                .child(action_button(
-                    "browser-forward",
-                    || "前进",
-                    false,
-                    move || !ready() || !history.get().1,
-                    move || forward.update(|value| *value += 1),
-                ))
-                .child(action_button(
-                    "browser-reload",
-                    || "刷新",
-                    false,
-                    move || !ready() || navigation.get().0.is_empty(),
-                    move || reload.update(|value| *value += 1),
-                ))
+                .child(
+                    action_button(
+                        "browser-back",
+                        || "后退",
+                        false,
+                        move || !ready() || !history.get().0,
+                        move || back.update(|value| *value += 1),
+                    )
+                    .icon(Some(IconName::ArrowLeft)),
+                )
+                .child(
+                    action_button(
+                        "browser-forward",
+                        || "前进",
+                        false,
+                        move || !ready() || !history.get().1,
+                        move || forward.update(|value| *value += 1),
+                    )
+                    .icon(Some(IconName::ArrowRight)),
+                )
+                .child(
+                    action_button(
+                        "browser-reload",
+                        || "刷新",
+                        false,
+                        move || !ready() || navigation.get().0.is_empty(),
+                        move || reload.update(|value| *value += 1),
+                    )
+                    .icon(Some(IconName::RefreshCw)),
+                )
                 .child(
                     view()
                         .flex_row()

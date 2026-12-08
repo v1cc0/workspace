@@ -12,6 +12,8 @@ use nsh_core::{
     prelude::*,
 };
 
+use nsh_shadcn::{IconName, icon};
+
 use super::{
     Zoom, action_button, duration, input_selection_menu, menu_action, notes::NoteAssistant,
     selection_menu, styled_menu, text_input,
@@ -148,9 +150,15 @@ pub(crate) fn split(
             .active(|s| s.bg(move || theme().input))
             .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
             .child(
-                text(move || if expanded.get() { "›" } else { "‹" })
-                    .text_size(zoom.size(20.0))
-                    .text_color(move || theme().foreground),
+                icon(IconName::ChevronRight)
+                    .size(zoom.size(16.0))
+                    .rotate(move || {
+                        Radians(if expanded.get() {
+                            0.0
+                        } else {
+                            std::f32::consts::PI
+                        })
+                    }),
             ),
     )
 }
@@ -826,13 +834,17 @@ fn chat(
                                         });
                                     });
                                 },
-                            ).px(zoom.size(6.0)),
+                            ).icon(Some(IconName::Paperclip)).px(zoom.size(6.0)),
                         ))
                         .child({
                             let disabled = move || busy.get() || picking.get() || pdf.with(Option::is_some) || pending_image.with(Option::is_some) || draft.with(|value| value.trim().is_empty());
                             styled_menu(Align::End)
                                 .placement(Placement::Top)
-                                .trigger(action_button("assistant-generate-image", || "生成图片", false, disabled, || {}).px(zoom.size(6.0)))
+                                .trigger(
+                                    action_button("assistant-generate-image", || "生成图片", false, disabled, || {})
+                                        .icon(Some(IconName::Image))
+                                        .px(zoom.size(6.0)),
+                                )
                                 .children(ImageRatio::ALL.into_iter().map(|ratio| {
                                     menu_action(image_ratio_id(ratio), move || ratio.label(), disabled, move || {
                                         send(SendMode::Image(ratio));
@@ -860,6 +872,7 @@ fn chat(
                                             input.focus();
                                         },
                                     )
+                                    .icon(Some(IconName::Share))
                                     .px(zoom.size(6.0))
                                 },
                             ));
@@ -888,7 +901,7 @@ fn chat(
                                 }
                                 input.focus();
                             },
-                        )),
+                        ).icon(move || Some(if busy.get() { IconName::OctagonX } else { IconName::Send }))),
                 ),
         )
 }
