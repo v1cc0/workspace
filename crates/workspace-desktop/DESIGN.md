@@ -10,7 +10,8 @@ The Browse tab opens the sites menu when selected. The page has one row for hist
 
 | State change | Motion | Reduced motion |
 | --- | --- | --- |
-| Button and tab hover or press | 120 ms color transition, ease-out | Immediate |
+| Shared action buttons | nsh-shadcn Default and Secondary variants. 120 ms color transition, lower opacity while pressed and the component focus ring | Immediate |
+| Tab hover or press | 120 ms color transition, ease-out | Immediate |
 | Keyboard focus, zoom and Vim mode | Immediate ring, reflow or label update. Apply saved zoom before first layout | Immediate |
 | Tab change, Markdown preview and server status | Immediate content update and the existing native tab indicator. The note retains the source | Immediate |
 | Account and selected-tab menus | 120 ms opacity transition, ease-out. The menu owns dismissal and focus return | Immediate |

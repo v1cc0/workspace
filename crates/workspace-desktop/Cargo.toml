@@ -15,6 +15,7 @@ log = "0.4"
 quinn = { workspace = true, features = ["platform-verifier"] }
 nsh-core = { version = "0.8.1", features = ["svg"] }
 nsh-base = "0.8.1"
+nsh-shadcn = { path = "../../vendor/nsh-shadcn" }
 markdown2pdf = { version = "1.6.2", default-features = false }
 mermaid-rs-renderer = { version = "0.3.1", default-features = false }
 env_logger = "0.11"

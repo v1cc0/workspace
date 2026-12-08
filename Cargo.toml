@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/workspace-desktop", "crates/workspace-protocol", "crates/workspace-server"]
+exclude = ["vendor/nsh-shadcn"]
 
 [workspace.dependencies]
 workspace-protocol = { path = "crates/workspace-protocol" }

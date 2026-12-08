@@ -3651,6 +3651,7 @@ dependencies = [
  "nsh-platform-linux",
  "nsh-platform-macos",
  "nsh-platform-windows",
+ "nsh-shadcn",
  "quinn",
  "rcgen",
  "reqwest",
@@ -3885,6 +3886,15 @@ dependencies = [
  "windows",
  "windows-core 0.62.2",
  "windows-numerics",
+]
+
+[[package]]
+name = "nsh-shadcn"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "nsh-base",
+ "nsh-core",
 ]
 
 [[package]]

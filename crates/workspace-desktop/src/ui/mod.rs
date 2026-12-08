@@ -14,6 +14,8 @@ use nsh_core::{
     prelude::*,
 };
 
+use nsh_shadcn::{ButtonElement, ButtonVariant};
+
 use crate::config::{self, DEFAULT_WINDOW_SCALE, WINDOW_SCALE_RANGE};
 
 pub(crate) use notes::notes;
@@ -239,65 +241,28 @@ pub(crate) fn action_button<L: Into<SharedString>>(
     primary: bool,
     disabled: impl Fn() -> bool + 'static,
     press: impl Fn() + 'static,
-) -> nsh_base::ButtonElement {
+) -> ButtonElement {
     let zoom = Zoom::current();
-    button()
+    nsh_shadcn::button("")
+        .label(None::<SharedString>)
         .accessibility_label(move || Some(label().into()))
+        .variant(if primary {
+            ButtonVariant::Default
+        } else {
+            ButtonVariant::Secondary
+        })
+        .sm()
         .test_id(id)
         .disabled(disabled)
         .on_press(press)
-        .min_h(zoom.size(32.0))
-        .flex_shrink_0()
-        .justify_center()
+        .h(zoom.size(32.0))
         .px(zoom.size(12.0))
-        .rounded(move || Length::from(px(theme().radius.0 * zoom.factor())))
-        .bg(move || {
-            if primary {
-                theme().primary
-            } else {
-                theme().secondary
-            }
-        })
-        .hover(move |style| {
-            style.bg(move || {
-                if primary {
-                    theme().primary.opacity(0.85)
-                } else {
-                    theme().accent
-                }
-            })
-        })
-        .active(move |style| {
-            style.bg(move || {
-                if primary {
-                    theme().primary.opacity(0.72)
-                } else {
-                    theme().input
-                }
-            })
-        })
-        .disabled_style(|style| style.opacity(0.55))
-        .focus_visible(|style| {
-            style
-                .outline(px(2.0))
-                .outline_offset(px(2.0))
-                .outline_color(move || theme().ring)
-        })
+        .text_size(zoom.size(13.0))
+        .active(|style| style.opacity(0.8))
         .transition_colors()
         .duration(duration)
         .ease_out()
-        .child(
-            text(move || label().into())
-                .truncate()
-                .text_size(zoom.size(13.0))
-                .text_color(move || {
-                    if primary {
-                        theme().primary_foreground
-                    } else {
-                        theme().foreground
-                    }
-                }),
-        )
+        .child(text(move || label().into()).truncate())
 }
 
 pub(crate) fn browser_address(
