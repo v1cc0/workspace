@@ -12,6 +12,7 @@ target/
 .env
 .env.local
 config.toml
+!/.cargo/config.toml
 .cargo-remote.toml
 
 # agent files

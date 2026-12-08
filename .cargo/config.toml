@@ -1,0 +1,3 @@
+# NSH generates a separate Cargo workspace for its Linux host.
+[patch.crates-io]
+nsh-platform-linux = { path = "vendor/nsh-platform-linux" }
