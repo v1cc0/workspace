@@ -15,7 +15,7 @@ const CONFLICT: ApiError = ApiError(StatusCode::CONFLICT, "note_changed");
 pub(super) fn routes() -> Router<Arc<App>> {
     Router::new()
         .route("/v1/notes", get(list))
-        .route("/v1/notes/{id}", get(read).put(save))
+        .route("/v1/notes/{id}", get(read).put(save).delete(remove))
         .layer(DefaultBodyLimit::max(NOTE_JSON_LIMIT))
         .merge(
             Router::new()
@@ -232,6 +232,42 @@ async fn read(
     let db = app.db.lock().await;
     let user = owner(&db, &headers).await?;
     Ok(Json(stored_note(&db, user, &id).await?.ok_or(MISSING)?))
+}
+
+#[derive(serde::Deserialize)]
+struct NoteRevision {
+    revision: i64,
+}
+
+async fn remove(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    RoutePath(id): RoutePath<String>,
+    Query(expected): Query<NoteRevision>,
+) -> ApiResult<StatusCode> {
+    if !valid_token(&id) || expected.revision <= 0 {
+        return Err(INVALID);
+    }
+    let db = app.db.lock().await;
+    let user = owner(&db, &headers).await?;
+    let deleted = db
+        .execute(
+            "DELETE FROM notes WHERE github_user_id = ?1 AND id = ?2 AND revision = ?3",
+            params![user, id.as_str(), expected.revision],
+        )
+        .await?;
+    if deleted == 0
+        && first(
+            &db,
+            "SELECT 1 FROM notes WHERE github_user_id = ?1 AND id = ?2",
+            params![user, id],
+        )
+        .await?
+        .is_some()
+    {
+        return Err(CONFLICT);
+    }
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn save(

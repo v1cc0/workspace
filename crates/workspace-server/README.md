@@ -22,6 +22,7 @@ Workspace 桌面端可使用微信开放平台的「网站应用」扫码授权�
 
 ## 笔记数据库
 
+- `DELETE /v1/notes/{id}?revision=N` 删除当前账户指定版本的笔记。笔记缺失时返回 `204`，版本不符时返回 `409`。
 - `GET /v1/notes?q=关键词` 搜索标题和正文。省略 `q` 时，列表返回由 Turso 物化视图增量更新的账户笔记总数。
 - `PUT /v1/notes/{id}/embedding` 接受 `revision`、`model` 和 `vector`。`POST /v1/notes/search/vector` 接受 `model` 和 `vector`，按余弦距离返回最多 20 条当前版本的笔记。向量由调用方生成，支持 1–4096 个数字。两条接口都需要账户会话。
 - `WORKSPACE_DB_IO=io_uring` 在 Linux 启用异步磁盘 I/O。Windows 可指定 `iocp`，其他情况默认使用 `syscall`。

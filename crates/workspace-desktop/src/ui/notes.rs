@@ -13,9 +13,10 @@ use nsh_core::{
     keymap::When,
     prelude::*,
 };
+use nsh_shadcn::IconName;
 
 use super::{
-    Feedback, Zoom, input_selection_menu, menu_action, note_field, note_files::NoteFiles,
+    Feedback, Zoom, input_selection_menu, menu_action_icon, note_field, note_files::NoteFiles,
     note_picker, selection_menu, status_text, title_field, vim,
 };
 use crate::{account::Account, assistant::Action};
@@ -189,7 +190,7 @@ pub(crate) fn notes(
         rendered.set(false);
     });
     let actions = [
-        menu_action(
+        menu_action_icon(
             "note-render",
             move || {
                 if rendered.get() {
@@ -198,34 +199,39 @@ pub(crate) fn notes(
                     "渲染笔记"
                 }
             },
+            IconName::Eye,
             || false,
             move || rendered.update(|current| *current = !*current),
         ),
-        menu_action(
+        menu_action_icon(
             "note-new",
             || "新建笔记",
+            IconName::Plus,
             move || files.busy.get(),
             move || files.run(files.create()),
         ),
-        menu_action(
+        menu_action_icon(
             "note-open-cloud",
             || "打开云端笔记",
+            IconName::Cloud,
             move || files.busy.get() || account.notes_user().is_none(),
             move || picker.set(account.notes_user().map(|user| (user, false))),
         ),
-        menu_action(
+        menu_action_icon(
             "note-open-local",
             || "打开本机笔记",
+            IconName::Folder,
             move || files.busy.get() || account.local_user().is_none(),
             move || picker.set(account.local_user().map(|user| (user, true))),
         ),
-        menu_action(
+        menu_action_icon(
             "note-recover",
             || "恢复待同步笔记",
+            IconName::RotateCcw,
             move || files.busy.get() || account.local_user().is_none(),
             move || files.run(files.recover(false)),
         ),
-        menu_action(
+        menu_action_icon(
             "note-open",
             move || {
                 if account.local_user().is_some() {
@@ -234,6 +240,7 @@ pub(crate) fn notes(
                     "打开 Markdown 文件"
                 }
             },
+            IconName::FolderCode,
             move || files.busy.get(),
             move || {
                 if account.local_user().is_some() {
@@ -243,20 +250,28 @@ pub(crate) fn notes(
                 }
             },
         ),
-        menu_action("note-save", || "保存", move || files.busy.get(), save),
-        menu_action(
+        menu_action_icon(
+            "note-save",
+            || "保存",
+            IconName::Download,
+            move || files.busy.get(),
+            save,
+        ),
+        menu_action_icon(
             "note-save-as",
             || "另存为 Markdown",
+            IconName::FileCode,
             move || files.busy.get() || !files.can_export(),
             move || files.run(files.save(true)),
         ),
-        menu_action(
+        menu_action_icon(
             "note-save-pdf",
             || "另存为 PDF",
+            IconName::FileText,
             move || files.busy.get(),
             move || files.run(files.save_pdf()),
         ),
-        menu_action(
+        menu_action_icon(
             "vim-mode",
             move || {
                 if mode.get() == vim::Mode::Off {
@@ -265,6 +280,7 @@ pub(crate) fn notes(
                     "关闭 Vim"
                 }
             },
+            IconName::Keyboard,
             move || rendered.get(),
             move || {
                 mode.set(if mode.get_untracked() == vim::Mode::Off {
@@ -275,6 +291,13 @@ pub(crate) fn notes(
                 editor.focus();
             },
         ),
+        menu_action_icon(
+            "note-delete",
+            || "删除笔记",
+            IconName::Trash2,
+            move || !files.can_delete(),
+            move || files.run(files.delete()),
+        ),
     ];
     let title_ref = element_ref();
     let title_selection = stored(Selection::default());
@@ -282,6 +305,7 @@ pub(crate) fn notes(
         title_field()
             .element_ref(&title_ref)
             .value(move || files.title.get())
+            .readonly(files.deleting)
             .on_change(move |value: &str| files.change_title(value))
             .on_selection_change(move |range: &Selection| {
                 title_selection.replace(*range);
@@ -289,7 +313,7 @@ pub(crate) fn notes(
         title_ref,
         move || files.title.get_untracked(),
         title_selection,
-        || false,
+        move || files.deleting.get(),
         assistant,
     );
 
@@ -321,7 +345,9 @@ pub(crate) fn notes(
                 let focused = signal(false);
                 vim::bind(
                     mode,
-                    move || focused.get() && !rendered.get() && !browser.get(),
+                    move || {
+                        focused.get() && !rendered.get() && !browser.get() && !files.deleting.get()
+                    },
                     selection,
                     draft,
                     editor,
@@ -330,7 +356,7 @@ pub(crate) fn notes(
                     .element_ref(&editor)
                     .value(move || draft.get())
                     .on_change(move |value: &str| files.change_draft(value))
-                    .readonly(move || mode.get() == vim::Mode::Normal)
+                    .readonly(move || files.deleting.get() || mode.get() == vim::Mode::Normal)
                     .on_focus(move || focused.set(true))
                     .on_blur(move || focused.set(false))
                     .on_selection_change(move |value: &Selection| {
@@ -350,7 +376,7 @@ pub(crate) fn notes(
                     editor,
                     move || draft.get_untracked(),
                     selection,
-                    move || mode.get() == vim::Mode::Normal,
+                    move || files.deleting.get() || mode.get() == vim::Mode::Normal,
                     assistant,
                 )
                 .flex_1()

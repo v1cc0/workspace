@@ -190,6 +190,17 @@ impl Outbox {
         tx.commit().await.map_err(|_| Error::LocalNotes)
     }
 
+    pub async fn delete(&self, id: String) -> Result<(), Error> {
+        self.0
+            .connection
+            .lock()
+            .await
+            .execute("DELETE FROM drafts WHERE id = ?1", [id])
+            .await
+            .map_err(|_| Error::LocalNotes)?;
+        Ok(())
+    }
+
     pub async fn latest(&self, except: String) -> Result<Option<Draft>, Error> {
         self.read(
             "SELECT draft FROM drafts WHERE id != ?1 AND json_extract(draft, '$.state') IS NOT 'Synced' ORDER BY rowid DESC LIMIT 1",
@@ -405,7 +416,17 @@ async fn encrypted_outbox_recovers_latest_draft_and_exact_unacknowledged_request
         .await
         .unwrap();
     assert!(outbox.latest(String::new()).await.unwrap().is_none());
-    assert_eq!(outbox.find(id).await.unwrap().unwrap().latest.title, title);
+    assert_eq!(
+        outbox.find(id.clone()).await.unwrap().unwrap().latest.title,
+        title
+    );
+    outbox.delete(id.clone()).await.unwrap();
+    drop(outbox);
+    let outbox = Outbox::open_locked(&path, key, Outbox::lock(&path).unwrap())
+        .await
+        .unwrap();
+    assert!(outbox.find(id).await.unwrap().is_none());
+    assert!(outbox.notes(0, "").await.unwrap().notes.is_empty());
 }
 
 #[cfg(test)]

@@ -6,7 +6,7 @@ use url::Url;
 
 use crate::{
     tunnel::{self, TunnelStatus},
-    ui::{Diagnostic, Feedback, Zoom, action_button, browser_address, menu_action},
+    ui::{Diagnostic, Feedback, Zoom, action_button, browser_address, menu_action_icon},
 };
 
 #[derive(Clone, PartialEq)]
@@ -128,7 +128,13 @@ pub(crate) fn browser_view(
         ("Facebook", "https://www.facebook.com/"),
     ]
     .map(move |(site, url)| {
-        menu_action(site, move || site, move || !ready(), move || navigate(url))
+        menu_action_icon(
+            site,
+            move || site,
+            IconName::Bookmark,
+            move || !ready(),
+            move || navigate(url),
+        )
     });
     let content = view()
         .flex_1()

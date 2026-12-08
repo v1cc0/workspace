@@ -34,6 +34,7 @@ pub(super) struct NoteFiles {
     pub revision: Signal<u64>,
     pub edit_revision: Signal<u64>,
     pub busy: Signal<bool>,
+    pub deleting: Signal<bool>,
     path: Signal<Option<PathBuf>>,
     saved: Signal<String>,
     baseline: Signal<NoteText>,
@@ -59,6 +60,7 @@ impl NoteFiles {
             revision: signal(0),
             edit_revision: signal(0),
             busy: signal(false),
+            deleting: signal(false),
             path: signal(None),
             saved: signal(draft.get_untracked()),
             baseline: signal(NoteText {
@@ -751,6 +753,105 @@ impl NoteFiles {
         if self.confirm_discard().await {
             self.replace(NoteText::default(), None, None, None);
         }
+    }
+
+    pub fn can_delete(self) -> bool {
+        !self.busy.get()
+            && self
+                .note_owner
+                .get()
+                .is_none_or(|user| self.account.local_user() == Some(user))
+            && (self.has_path() || self.cloud.with(Option::is_some) || self.dirty())
+    }
+
+    pub async fn delete(self) {
+        let cloud = self.cloud.get_untracked();
+        let path = self.path.get_untracked();
+        let title = self.title.get_untracked();
+        let title = if title.trim().is_empty() {
+            "未命名笔记"
+        } else {
+            &title
+        };
+        if cloud.as_ref().is_some_and(|note| {
+            note.revision == 0 && (note.pending.is_some() || note.queued_import)
+        }) {
+            // A save that timed out can still create revision 1 on the server.
+            self.report(
+                "笔记首次同步尚未确认",
+                "这篇笔记可能已上传。",
+                "连接服务器并确认首次同步后，再删除笔记。",
+            );
+            return;
+        }
+        let scope = if let Some(note) = &cloud {
+            if note.revision > 0 {
+                "将删除云端笔记和本机副本。此操作无法撤销。"
+            } else {
+                "将删除保存在本机的草稿。此操作无法撤销。"
+            }
+        } else if path.is_some() {
+            "将把 Markdown 文件移到系统废纸篓。未保存的修改会丢失。"
+        } else {
+            "此窗口中的草稿会丢失。"
+        };
+        self.deleting.set(true);
+        let confirmed = alert_dialog()
+            .title("删除当前笔记？")
+            .description(format!("「{title}」\n{scope}"))
+            .cancel("cancel", "取消")
+            .destructive("delete", "删除笔记")
+            .close_on_escape(true)
+            .show()
+            .await
+            .is_ok_and(|result| result.action.as_deref() == Some("delete"));
+        if confirmed {
+            if let Some(note) = cloud {
+                if let Err(error) = self.delete_workspace_note(note).await {
+                    let help = if error == Error::NoteConflict {
+                        "检查云端最新版本后，再重试删除。"
+                    } else {
+                        "检查登录、网络和本机笔记库后，再重试删除。"
+                    };
+                    self.report("无法删除笔记", error.message(), help);
+                    self.deleting.set(false);
+                    return;
+                }
+            } else if let Some(path) = path {
+                let saved = self.saved.get_untracked();
+                let file = path.clone();
+                let unchanged =
+                    blocking(move || atomic_file::read(&file).is_ok_and(|text| text == saved))
+                        .await;
+                if !matches!(unchanged, Ok(true)) || move_to_trash(path).await.is_err() {
+                    self.report(
+                        "无法移到废纸篓",
+                        "文件已更改或系统废纸篓不可用。",
+                        "检查磁盘上的文件和废纸篓，再重试删除。",
+                    );
+                    self.deleting.set(false);
+                    return;
+                }
+            }
+            self.replace(NoteText::default(), None, None, None);
+            self.report_notice("笔记已删除");
+        }
+        self.deleting.set(false);
+    }
+
+    async fn delete_workspace_note(self, note: CloudNote) -> Result<(), Error> {
+        let user = self.note_owner.get_untracked().ok_or(Error::Unauthorized)?;
+        let store = self.outbox(user).await?;
+        if note.revision > 0 {
+            let (_, api, token) = self
+                .account
+                .notes_session()
+                .filter(|(owner, _, _)| *owner == user)
+                .ok_or(Error::Unavailable)?;
+            let id = note.id.clone();
+            network(async move { api.delete_note(&token, &id, note.revision).await }).await?;
+        }
+        network(async move { store.delete(note.id).await }).await
     }
 
     pub async fn open_cloud(self, owner: i64, id: String) {

@@ -17,6 +17,7 @@ The Browse tab opens the sites menu when selected. The page has one row for hist
 | Account and selected-tab menus | 120 ms opacity transition, ease-out. The menu owns dismissal and focus return | Immediate |
 | Keychain unlock | The system displays its own prompt. Workspace shows a status update while waiting | System setting |
 | Error details opens or closes | 120 ms opacity transition, ease-out. Focus enters on Close. Escape returns focus to the trigger | Immediate |
+| Delete note | The tab menu uses a Lucide trash icon. The native dialog names the note and returns focus on cancel. The status bar reports the result | System dialogs follow platform settings |
 | Open, Import, Save and Save As | Existing button transition and focus ring. System file, folder and discard dialogs use platform motion and focus. Import counts update in the status bar | App button and status updates are immediate. System dialogs follow the platform |
 | Title and editor focus | A full-width pink underline appears immediately for pointer and keyboard focus. Cloud save status changes in place after editing pauses | Same |
 | Save as PDF | Existing save dialog and status bar show export progress, completion or error | System dialogs follow the platform. Status updates are immediate |

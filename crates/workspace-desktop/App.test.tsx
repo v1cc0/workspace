@@ -229,6 +229,26 @@ test("cancelling a notes window close keeps the draft editable", async () => {
   expect(app.enabled("id:note-save")).toBe(true);
 });
 
+test("deleting a draft requires confirmation and clears the editor", async () => {
+  const app = await open(".", { platform: "linux", reducedMotion: true });
+  await app.waitUntil(() => status(app.texts(), "草稿仅保留在此窗口 · 未登录"));
+  await app.press("id:tab-notes");
+  await app.waitFor("id:note-delete");
+  expect(app.enabled("id:note-delete")).toBe(false);
+  await app.keyboard.press("escape");
+  await app.type(editor, "保留，直到确认删除");
+  const original = app.value(editor);
+  await app.press("id:tab-notes");
+  app.onDialog(() => "取消");
+  await app.press("id:note-delete");
+  expect(app.value(editor)).toBe(original);
+  await app.press("id:tab-notes");
+  app.onDialog(() => "删除笔记");
+  await app.press("id:note-delete");
+  await app.waitUntil(() => status(app.texts(), "笔记已删除"));
+  expect(app.value(editor)).toBe("");
+});
+
 test("Ctrl zoom is bounded and resets while the editor has focus", async () => {
   const app = await open(".", { width: 800, height: 600, platform: "linux" });
   await app.clear("id:markdown-editor");

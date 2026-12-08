@@ -819,13 +819,36 @@ pub(crate) fn menu_action(
     disabled: impl Fn() -> bool + 'static,
     press: impl Fn() + 'static,
 ) -> nsh_base::MenuItemElement {
+    menu_action_row(id, label, disabled, press)
+        .child(text(label).text_size(Zoom::current().size(13.0)))
+}
+
+pub(crate) fn menu_action_icon(
+    id: &'static str,
+    label: impl Fn() -> &'static str + Copy + 'static,
+    glyph: IconName,
+    disabled: impl Fn() -> bool + 'static,
+    press: impl Fn() + 'static,
+) -> nsh_base::MenuItemElement {
+    let zoom = Zoom::current();
+    menu_action_row(id, label, disabled, press)
+        .gap(zoom.size(8.0))
+        .child(icon(glyph).size(zoom.size(16.0)))
+        .child(text(label).text_size(zoom.size(13.0)))
+}
+
+fn menu_action_row(
+    id: &'static str,
+    label: impl Fn() -> &'static str + 'static,
+    disabled: impl Fn() -> bool + 'static,
+    press: impl Fn() + 'static,
+) -> nsh_base::MenuItemElement {
     menu_row()
         .test_id(id)
         .accessibility_label(move || Some(label().into()))
         .disabled(disabled)
         .disabled_style(|style| style.opacity(0.55))
         .on_select(press)
-        .child(text(label).text_size(Zoom::current().size(13.0)))
 }
 
 fn menu_row() -> nsh_base::MenuItemElement {

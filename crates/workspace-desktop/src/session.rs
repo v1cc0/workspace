@@ -368,6 +368,21 @@ impl Api {
         Ok(revision)
     }
 
+    pub async fn delete_note(&self, token: &str, id: &str, revision: i64) -> Result<(), Error> {
+        let reply = self
+            .client
+            .delete(self.url(&format!("/v1/notes/{id}?revision={revision}")))
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(|_| Error::Unavailable)?;
+        if reply.status() == StatusCode::CONFLICT {
+            return Err(Error::NoteConflict);
+        }
+        expect_status(reply, StatusCode::NO_CONTENT)?;
+        Ok(())
+    }
+
     pub async fn revoke(&self, token: &str) -> Result<(), Error> {
         response(
             self.client

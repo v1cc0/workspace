@@ -588,6 +588,55 @@ async fn notes_upgrade_and_persist_per_account_without_overwriting_newer_edits()
     assert_eq!(result.revision, 2);
     assert_eq!(result.text.title, updated.text.title);
     assert_eq!(result.text.markdown, updated.text.markdown);
+
+    let url = server.url(&format!("/v1/notes/{id}"));
+    let delete = |token: &str, revision: i64| {
+        let mut url = url.clone();
+        url.query_pairs_mut()
+            .append_pair("revision", &revision.to_string());
+        server.http.delete(url).bearer_auth(token)
+    };
+    for (token, revision, status) in [
+        (&first_user, 0, StatusCode::BAD_REQUEST),
+        (&second_user, 2, StatusCode::NO_CONTENT),
+        (&first_user, 1, StatusCode::CONFLICT),
+        (&first_user, 2, StatusCode::NO_CONTENT),
+        (&first_user, 2, StatusCode::NO_CONTENT),
+    ] {
+        assert_eq!(
+            delete(token, revision).send().await.unwrap().status(),
+            status
+        );
+    }
+    assert_eq!(
+        server
+            .http
+            .get(url)
+            .bearer_auth(&first_user)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    for search in ["", "中文正文"] {
+        let mut url = server.url("/v1/notes");
+        url.query_pairs_mut().append_pair("q", search);
+        let page = server
+            .http
+            .get(url)
+            .bearer_auth(&first_user)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<NotePage>()
+            .await
+            .unwrap();
+        assert!(page.notes.is_empty());
+        assert_eq!(page.total, search.is_empty().then_some(0));
+    }
 }
 
 #[tokio::test]
