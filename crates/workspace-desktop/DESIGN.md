@@ -13,7 +13,8 @@ The Browse tab opens the sites menu when selected. The page has one row for hist
 | Shared action buttons | nsh-shadcn Default and Secondary variants. 120 ms color transition, lower opacity while pressed and the component focus ring. Browser navigation uses Lucide icons beside its labels | Immediate |
 | Tab hover or press | 120 ms color transition, ease-out | Immediate |
 | Keyboard focus, zoom and Vim mode | Immediate ring, reflow or label update. Apply saved zoom before first layout | Immediate |
-| Tab change, Markdown preview and server status | Immediate content update and the existing native tab indicator. The note retains the source | Immediate |
+| Notes and Browser switch | The active page fades in over 180 ms, ease-out. The previous page stops taking input immediately and keeps its state | Immediate |
+| Markdown preview and server status | Immediate update. The note retains the source and reading position | Same |
 | Account and selected-tab menus | 120 ms opacity transition, ease-out. The menu owns dismissal and focus return | Immediate |
 | Keychain unlock | The system displays its own prompt. Workspace shows a status update while waiting | System setting |
 | Error details opens or closes | 120 ms opacity transition, ease-out. Focus enters on Close. Escape returns focus to the trigger | Immediate |
@@ -46,9 +47,10 @@ The send action captures the active tab. Note edits target the same draft revisi
 | State change | Motion | Reduced motion |
 | --- | --- | --- |
 | Splitter drag and keyboard resize | The native splitter follows the pointer. The keyboard moves it one step | Same |
-| Collapse and reopen | Flip the Lucide chevron immediately. Keep focus on the button at its new position | Same |
-| Composer focus, send and stop controls | Inherited 120 ms color transition and immediate focus ring. The Lucide icon changes with the Send or Stop label | Immediate |
-| Sending, streamed reply, stop and error | Stream text in place. Follow the latest text only while at the end. Keep the composer and scroll position stable while reading earlier text. Announce completion or failure once | Same |
+| Collapse and reopen | Slide 16 points and fade for 120 ms on close and 180 ms on reopen. The workspace resizes over 180 ms. The Lucide chevron rotates as the button moves between the divider and the window edge. The button keeps focus | Immediate |
+| Composer focus, Send and Stop | 120 ms focus-color and press-scale feedback. The action and its accessible name change together | Instant feedback with no scaling |
+| Waiting for a reply | A small Lucide loader spins beside the current status until the first text, result, stop or error. It stays still while the panel is closing | Static icon and status |
+| Streamed reply, stop and error | Stream text in place. Follow the latest text only while at the end. Keep the composer and scroll position stable while reading earlier text. Announce completion or failure once | Same |
 
 Linux GTK captures in `.nsh/assistant-{light,dark}.png` show the theme radius, readable type, aligned composer and native grip, and distinct disabled Send. In the native window, the initial 48% width, pointer drag, keyboard sizing, live Sol reply and Stop all passed. The composer stayed at the same bottom coordinate. Headless tests preserve the chat draft across tabs with reduced motion. The Wayland test driver inserts a newline directly instead of dispatching a real Return to the native input. Physical Return and IME composition, exact hover and press timing, long-thread scroll behavior, and full screen-reader and non-Linux verification remain open.
 

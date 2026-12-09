@@ -104,18 +104,26 @@ fn workspace(persist_scale: bool) -> impl IntoElement {
                 .child(navigation)
                 .child(view().flex_1().min_w_0().items_end().child(account)),
         );
-    let page = || view().flex_1().min_h_0().min_w_0().p(zoom.size(16.0));
-    let content = view().flex_1().min_h_0().min_w_0().child(
-        page()
-            .child(editor)
-            .style_when(move || browser_mode.get(), hide),
-    );
+    let page = |browser| {
+        let inactive = move || browser_mode.get() != browser;
+        view()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .p(zoom.size(16.0))
+            .opacity(move || if inactive() { 0.0_f32 } else { 1.0 })
+            .transition_opacity()
+            .duration(ui::fast_duration)
+            .ease_out()
+            .style_when(inactive, hide)
+    };
+    let content = view()
+        .flex_1()
+        .min_h_0()
+        .min_w_0()
+        .child(page(false).child(editor));
     #[cfg(target_os = "linux")]
-    let content = content.child(
-        page()
-            .child(browser)
-            .style_when(move || !browser_mode.get(), hide),
-    );
+    let content = content.child(page(true).child(browser));
     shell
         .child(ui::assistant::split(
             content,

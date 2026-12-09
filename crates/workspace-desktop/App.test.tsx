@@ -54,6 +54,35 @@ test("assistant collapses to the right edge and restores its width and draft acr
   expect(app.value(editor)?.startsWith("# 中文笔记")).toBe(true);
 });
 
+test("the assistant waits for its exit and reopening during it keeps the draft", async () => {
+  const app = await open(".", { width: 800, height: 600, platform: "linux", reducedMotion: false, clock: {} });
+  const clock = app.clock!;
+  const toggle = "id:assistant-toggle";
+  const field = "id:assistant-input";
+  await app.type(field, "保留这条草稿");
+  await app.press(toggle);
+  expect(app.accessibility(toggle)?.label).toBe("展开助手");
+  await clock.runFor(40);
+  await app.press(toggle);
+  await clock.runFor(350);
+  expect(app.accessibility(toggle)?.label).toBe("收起助手");
+  expect(app.value(field)).toBe("保留这条草稿");
+
+  const editorWidth = () => app.layout(editor)!.width;
+  const splitWidth = editorWidth();
+  await app.press(toggle);
+  await clock.runFor(40);
+  expect(Math.abs(editorWidth() - splitWidth)).toBeLessThan(2);
+  await clock.runFor(310);
+  expect(app.shows(field)).toBe(false);
+  expect(editorWidth()).toBeGreaterThan(splitWidth + 200);
+
+  await app.press(toggle);
+  await clock.runFor(180);
+  expect(Math.abs(editorWidth() - splitWidth)).toBeLessThan(2);
+  expect(app.value(field)).toBe("保留这条草稿");
+});
+
 test("selected editor text can be appended from its context menu", async () => {
   const app = await open(".", { width: 800, height: 600, platform: "linux", reducedMotion: true });
   await app.clear(editor);

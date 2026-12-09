@@ -21,6 +21,7 @@ use crate::config::{self, DEFAULT_WINDOW_SCALE, WINDOW_SCALE_RANGE};
 pub(crate) use notes::notes;
 
 const INSTANT_MS: f32 = 120.0;
+const FAST_MS: f32 = 180.0;
 
 #[derive(Clone, Copy)]
 pub(crate) struct Zoom {
@@ -94,6 +95,10 @@ impl Zoom {
 
 fn duration() -> f32 {
     if reduce_motion() { 0.0 } else { INSTANT_MS }
+}
+
+pub(crate) fn fast_duration() -> f32 {
+    if reduce_motion() { 0.0 } else { FAST_MS }
 }
 
 pub(crate) fn navigation_tabs(

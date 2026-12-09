@@ -1,7 +1,8 @@
-use std::io::Write;
+use std::{io::Write, time::Duration};
 
 use nsh_base::{h_resizable, resizable_panel, text_view, text_view::MarkdownOptions, theme};
 use nsh_core::{
+    LayoutCurve, LayoutTransition,
     element::{
         ImageSrc, ScrollEvent, Spawned, SubmitBehavior, after_render, announce_for_accessibility,
         blocking,
@@ -15,8 +16,8 @@ use nsh_core::{
 use nsh_shadcn::{IconName, icon};
 
 use super::{
-    Zoom, action_button, duration, input_selection_menu, menu_action, notes::NoteAssistant,
-    selection_menu, styled_menu, text_input,
+    FAST_MS, Zoom, action_button, duration, fast_duration, input_selection_menu, menu_action,
+    notes::NoteAssistant, selection_menu, styled_menu, text_input,
 };
 use crate::assistant::{self, Action, GeneratedImage, ImageRatio, Message, Pdf, Tab};
 #[cfg(target_os = "linux")]
@@ -24,6 +25,7 @@ use crate::browser::BrowserAssistant;
 
 const MIN_EDITOR: f32 = 216.0;
 const MIN_CHAT: f32 = 280.0;
+const PANEL_SLIDE_PT: f32 = 16.0;
 // shortcut: send the latest 12 completed turns, revisit if longer conversations need a summary.
 const CONTEXT_TURNS: usize = 12;
 
@@ -35,6 +37,8 @@ pub(crate) fn split(
 ) -> impl IntoElement {
     let zoom = Zoom::current();
     let expanded = signal(true);
+    let panel_visible = signal(true);
+    let split_frame = element_ref();
     let available = signal(0.0_f32);
     let panel_width = signal(0.0_f32);
     let fraction = signal(0.48_f32);
@@ -62,6 +66,27 @@ pub(crate) fn split(
             }
         }
     });
+    effect(move || {
+        let open = expanded.get();
+        let reduced = reduce_motion();
+        if panel_visible.get_untracked() == open {
+            return;
+        }
+        let update = move || {
+            if !reduced {
+                split_frame
+                    .animate_layout(LayoutTransition::new(LayoutCurve::EaseInEaseOut, FAST_MS));
+            }
+            panel_visible.set(open);
+        };
+        if open || reduced {
+            update();
+        } else {
+            // Keep the chat mounted and visible until the exit transition has played.
+            let close = set_timeout(Duration::from_millis(super::INSTANT_MS as u64), update);
+            cleanup(move || close.cancel());
+        }
+    });
     let split = h_resizable()
         .handle_accessibility_label("调整工作区和助手的宽度")
         .handle_class("bg-border group-hover:bg-ring group-active:bg-primary")
@@ -80,14 +105,14 @@ pub(crate) fn split(
                 .min_size(px(MIN_EDITOR))
                 .size(move || {
                     let width = available.get();
-                    let open = expanded.get();
+                    let open = panel_visible.get();
                     (open && width > 0.0).then(|| px(width - right_width(width, fraction.get())))
                 })
                 .child(content),
         )
         .child(
             resizable_panel()
-                .visible(expanded)
+                .visible(panel_visible)
                 .min_size(px(MIN_CHAT))
                 .size(move || {
                     let width = available.get();
@@ -98,69 +123,115 @@ pub(crate) fn split(
                         .flex_1()
                         .min_w_0()
                         .min_h_0()
-                        .p(zoom.size(16.0))
+                        .overflow_hidden()
                         .on_layout(move |bounds: &Bounds<Points>| {
                             panel_width.set(bounds.size.width.0)
                         })
+                        .style_when(move || !panel_visible.get(), |s| s.hidden())
+                        .accessibility_elements_hidden(move || !expanded.get())
                         .style_when(
                             move || !expanded.get(),
-                            |s| s.hidden().pointer_events(PointerEvents::None),
+                            |s| s.pointer_events(PointerEvents::None),
                         )
-                        .child(chat(
-                            browser,
-                            notes,
-                            #[cfg(target_os = "linux")]
-                            web,
-                        )),
+                        .child(
+                            view()
+                                .flex_1()
+                                .min_w_0()
+                                .min_h_0()
+                                .p(zoom.size(16.0))
+                                .opacity(move || if expanded.get() { 1.0_f32 } else { 0.0 })
+                                .translate_x(move || {
+                                    px(if expanded.get() || reduce_motion() {
+                                        0.0
+                                    } else {
+                                        PANEL_SLIDE_PT * zoom.factor()
+                                    })
+                                })
+                                .transition()
+                                .duration(move || {
+                                    if expanded.get() {
+                                        fast_duration()
+                                    } else {
+                                        duration()
+                                    }
+                                })
+                                .ease_out()
+                                .child(chat(
+                                    expanded,
+                                    browser,
+                                    notes,
+                                    #[cfg(target_os = "linux")]
+                                    web,
+                                )),
+                        ),
                 ),
         );
-    view().relative().flex_1().min_h_0().child(split).child(
-        nsh_base::button()
-            .test_id("assistant-toggle")
-            .accessibility_label(move || {
-                Some(
-                    if expanded.get() {
-                        "收起助手"
-                    } else {
-                        "展开助手"
-                    }
-                    .into(),
-                )
-            })
-            .on_press(move || expanded.update(|value| *value = !*value))
-            .absolute()
-            .right(move || {
-                if expanded.get() {
-                    px((panel_width.get() - 28.0 * zoom.factor() - 5.0).max(0.0))
-                } else {
-                    px(0.0)
-                }
-            })
-            .top(relative(0.5))
-            .mt(move || px(-16.0 * zoom.factor()))
-            .w(zoom.size(28.0))
-            .h(zoom.size(32.0))
-            .items_center()
-            .justify_center()
-            .rounded(move || px(theme().radius.0 * zoom.factor()))
-            .border_1()
-            .border_color(move || theme().border)
-            .bg(move || theme().secondary)
-            .hover(|s| s.bg(move || theme().accent))
-            .active(|s| s.bg(move || theme().input))
-            .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
-            .child(
-                icon(IconName::ChevronRight)
-                    .size(zoom.size(16.0))
-                    .rotate(move || {
-                        Radians(if expanded.get() {
-                            0.0
+    view()
+        .element_ref(&split_frame)
+        .relative()
+        .flex_1()
+        .min_h_0()
+        .child(split)
+        .child(
+            nsh_base::button()
+                .test_id("assistant-toggle")
+                .accessibility_label(move || {
+                    Some(
+                        if expanded.get() {
+                            "收起助手"
                         } else {
-                            std::f32::consts::PI
-                        })
-                    }),
-            ),
-    )
+                            "展开助手"
+                        }
+                        .into(),
+                    )
+                })
+                .on_press(move || expanded.update(|value| *value = !*value))
+                .absolute()
+                .right(move || {
+                    if panel_visible.get() {
+                        let measured = panel_width.get();
+                        // Reopening has a target width before the panel reports its layout.
+                        let width = if measured > 0.0 {
+                            measured
+                        } else {
+                            right_width(available.get(), fraction.get())
+                        };
+                        px((width - 28.0 * zoom.factor() - 5.0).max(0.0))
+                    } else {
+                        px(0.0)
+                    }
+                })
+                .top(relative(0.5))
+                .mt(move || px(-16.0 * zoom.factor()))
+                .w(zoom.size(28.0))
+                .h(zoom.size(32.0))
+                .items_center()
+                .justify_center()
+                .rounded(move || px(theme().radius.0 * zoom.factor()))
+                .border_1()
+                .border_color(move || theme().border)
+                .bg(move || theme().secondary)
+                .hover(|s| s.bg(move || theme().accent))
+                .active(|s| s.bg(move || theme().input))
+                .transition_colors()
+                .duration(duration)
+                .ease_out()
+                .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
+                .child(
+                    icon(IconName::ChevronRight)
+                        .size(zoom.size(16.0))
+                        .transition_transform()
+                        .duration(fast_duration)
+                        .ease_in_out()
+                        .rotate(move || {
+                            Radians(if expanded.get() {
+                                0.0
+                            } else {
+                                std::f32::consts::PI
+                            })
+                        }),
+                ),
+        )
 }
 
 #[derive(Clone, PartialEq)]
@@ -193,6 +264,7 @@ enum SendMode {
 }
 
 fn chat(
+    expanded: Signal<bool>,
     browser: Signal<bool>,
     notes: NoteAssistant,
     #[cfg(target_os = "linux")] web: BrowserAssistant,
@@ -551,12 +623,31 @@ fn chat(
             .child(when(
                 move || turn.with(|turn| turn.as_ref().is_some_and(|t| t.status.is_some())),
                 move || {
-                    text(move || {
-                        turn.with(|turn| turn.as_ref().and_then(|t| t.status).unwrap_or_default())
-                    })
-                    .test_id("assistant-status")
-                    .text_size(zoom.size(13.0))
-                    .text_color(move || theme().muted_foreground)
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(zoom.size(4.0))
+                        .text_color(move || theme().muted_foreground)
+                        .child(when(
+                            move || busy.get() && turns.with(|turns| at.index() + 1 == turns.len()),
+                            move || {
+                                icon(IconName::LoaderCircle)
+                                    .size(zoom.size(14.0))
+                                    .style_when(
+                                        move || expanded.get() && !reduce_motion(),
+                                        |s| s.animate_spin(),
+                                    )
+                            },
+                        ))
+                        .child(
+                            text(move || {
+                                turn.with(|turn| {
+                                    turn.as_ref().and_then(|t| t.status).unwrap_or_default()
+                                })
+                            })
+                            .test_id("assistant-status")
+                            .text_size(zoom.size(13.0)),
+                        )
                 },
             ))
             .child(when(
@@ -901,7 +992,10 @@ fn chat(
                                 }
                                 input.focus();
                             },
-                        ).icon(move || Some(if busy.get() { IconName::OctagonX } else { IconName::Send }))),
+                        )
+                        .icon(move || Some(if busy.get() { IconName::OctagonX } else { IconName::Send }))
+                        .transition_all()
+                        .active(|s| s.opacity(0.8).scale(move || if reduce_motion() { 1.0_f32 } else { 0.97 }))),
                 ),
         )
 }
