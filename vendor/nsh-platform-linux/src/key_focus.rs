@@ -51,6 +51,11 @@ thread_local! {
     static TYPE_INTO: RefCell<Option<gtk::Widget>> = const { RefCell::new(None) };
 }
 
+/// Whether a Tab key is moving the focus right now.
+pub(crate) fn tabbing() -> bool {
+    TABBING.get()
+}
+
 /// Lets a view take part in the Tab GTK is moving the focus for
 /// (`GtkWidget::focus`): only stops do, only then.
 pub(crate) fn offer(view: &NshView) {
@@ -210,6 +215,7 @@ pub(crate) fn watch(surface: &Rc<Surface>, window: &gtk::Window) {
                 keycode,
                 modifiers,
                 crate::keyboard::layout(keys.current_event().as_ref()),
+                keys.current_event().as_ref(),
             );
         }
     });
@@ -320,6 +326,7 @@ pub(crate) fn observe_popovers(surface: &Rc<Surface>, widget: &gtk::Widget) {
                     keycode,
                     modifiers,
                     crate::keyboard::layout(keys.current_event().as_ref()),
+                    keys.current_event().as_ref(),
                 );
             }
         });
@@ -454,6 +461,9 @@ pub(crate) fn press(
         if event.is_some_and(|event| crate::keymap::claims(surface, event)) {
             return false;
         }
+        if event.is_some_and(|event| crate::keymap::typed(surface, event, repeat)) {
+            return true;
+        }
         if menu_shortcut() {
             return true;
         }
@@ -473,6 +483,11 @@ pub(crate) fn press(
         if event.is_some_and(|event| crate::keymap::claims(surface, event)) {
             return false;
         }
+        // A key no binding takes may be typed text one takes (a list's
+        // typeahead).
+        if event.is_some_and(|event| crate::keymap::typed(surface, event, repeat)) {
+            return true;
+        }
         if menu_shortcut() {
             return true;
         }
@@ -485,6 +500,9 @@ pub(crate) fn press(
     if let Some(event) = event {
         match crate::keymap::raw(surface, event, repeat) {
             crate::keymap::RawFire::Consumed => return true,
+            crate::keymap::RawFire::None if crate::keymap::typed(surface, event, repeat) => {
+                return true;
+            }
             crate::keymap::RawFire::None | crate::keymap::RawFire::Passed => {}
         }
     }
@@ -498,6 +516,7 @@ pub(crate) fn press(
         modifiers,
         crate::keyboard::KeyPhase::Down { repeat },
     );
+    key_event.timestamp = crate::input::event_time(surface, event);
     let captured = crate::keyboard::captures(surface, &view, &key_event, keycode, modifiers, group);
     // A typing key under a `captureKeys="text"` rule moves into its input
     // before any default: the input then receives this very key.
@@ -1054,6 +1073,7 @@ mod tests {
                 code,
                 gdk::ModifierType::empty(),
                 0,
+                None,
             );
             assert!(!crate::keyboard::held_key(&surface, code));
             down();
@@ -1410,6 +1430,7 @@ mod tests {
                 9,
                 gdk::ModifierType::empty(),
                 0,
+                None,
             );
             assert!(!crate::keyboard::held_key(&surface, 9));
             window.destroy();

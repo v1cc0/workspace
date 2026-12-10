@@ -138,7 +138,8 @@ pub(crate) fn split(
                                 .flex_1()
                                 .min_w_0()
                                 .min_h_0()
-                                .p(zoom.size(16.0))
+                                .px(zoom.size(16.0))
+                                .py(px(16.0))
                                 .opacity(move || if expanded.get() { 1.0_f32 } else { 0.0 })
                                 .translate_x(move || {
                                     px(if expanded.get() || reduce_motion() {
@@ -276,6 +277,7 @@ fn chat(
     };
     let chat_owner = Owner::current();
     let zoom = Zoom::current();
+    let toolbar_button_height = move || px((32.0 * zoom.factor()).min(40.0));
     let draft = signal(String::new());
     let pdf = signal(None::<Pdf>);
     let pending_image = signal(None::<GeneratedImage>);
@@ -297,13 +299,13 @@ fn chat(
             draft.set(turn.prompt.to_string());
         }
     };
-    let list = element_ref();
+    let thread = element_ref();
     let input = element_ref();
     let input_selection = stored(nsh_core::element::Selection::default());
     let at_end = signal(true);
     let follow = move || {
         if at_end.get_untracked() {
-            after_render(move || list.scroll_to_end(false));
+            after_render(move || thread.scroll_to_end(false));
         }
     };
     let finish = move |status: Option<&'static str>| {
@@ -775,7 +777,7 @@ fn chat(
                 .flex_row()
                 .items_center()
                 .justify_between()
-                .min_h(zoom.size(32.0))
+                .min_h(px(32.0))
                 .child(
                     text("GPT-6.2 Sol")
                         .text_size(zoom.size(14.0))
@@ -783,7 +785,7 @@ fn chat(
                 ),
         )
         .child(
-            virtual_list(move || turns.with(Vec::len), row)
+            list(move || turns.with(Vec::len), row)
                 .estimated_item_size(px(124.0))
                 .alignment(nsh_core::ListAlignment::Bottom)
                 .follow_end(px(32.0))
@@ -791,7 +793,7 @@ fn chat(
                 .label("助手对话")
                 .focusable(true)
                 .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
-                .element_ref(&list)
+                .element_ref(&thread)
                 .on_scroll(move |event: &ScrollEvent| {
                     at_end.set(
                         event.content_size.height.0
@@ -878,8 +880,9 @@ fn chat(
                         .on_submit(move |_: &str| send(SendMode::Chat))
                         .max_length(assistant::PROMPT_LIMIT)
                         .bg(move || theme().background)
-                        .p(zoom.size(8.0))
-                        .h(zoom.size(56.0))
+                        .p(zoom.size(6.0))
+                        // Keep room for the transcript when the toolbar wraps at high zoom.
+                        .h(move || px((56.0 * zoom.factor()).min(72.0)))
                         .text_size(zoom.size(14.0)),
                         input, move || draft.get_untracked(), input_selection, || false, notes),
                 )
@@ -888,7 +891,7 @@ fn chat(
                         .flex_row()
                         .flex_wrap()
                         .justify_end()
-                        .gap(zoom.size(4.0))
+                        .gap(px(4.0))
                         .child(when(
                             move || active_tab() == Tab::Notes && pdf.with(Option::is_none),
                             move || action_button(
@@ -925,7 +928,7 @@ fn chat(
                                         });
                                     });
                                 },
-                            ).icon(Some(IconName::Paperclip)).px(zoom.size(6.0)),
+                            ).icon(Some(IconName::Paperclip)).px(zoom.size(6.0)).h(toolbar_button_height),
                         ))
                         .child({
                             let disabled = move || busy.get() || picking.get() || pdf.with(Option::is_some) || pending_image.with(Option::is_some) || draft.with(|value| value.trim().is_empty());
@@ -934,7 +937,8 @@ fn chat(
                                 .trigger(
                                     action_button("assistant-generate-image", || "生成图片", false, disabled, || {})
                                         .icon(Some(IconName::Image))
-                                        .px(zoom.size(6.0)),
+                                        .px(zoom.size(6.0))
+                                        .h(toolbar_button_height),
                                 )
                                 .children(ImageRatio::ALL.into_iter().map(|ratio| {
                                     menu_action(image_ratio_id(ratio), move || ratio.label(), disabled, move || {
@@ -965,6 +969,7 @@ fn chat(
                                     )
                                     .icon(Some(IconName::Share))
                                     .px(zoom.size(6.0))
+                                    .h(toolbar_button_height)
                                 },
                             ));
                             #[cfg(not(target_os = "linux"))]
@@ -994,6 +999,7 @@ fn chat(
                             },
                         )
                         .icon(move || Some(if busy.get() { IconName::OctagonX } else { IconName::Send }))
+                        .h(toolbar_button_height)
                         .transition_all()
                         .active(|s| s.opacity(0.8).scale(move || if reduce_motion() { 1.0_f32 } else { 0.97 }))),
                 ),

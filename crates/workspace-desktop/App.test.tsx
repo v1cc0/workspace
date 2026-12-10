@@ -299,8 +299,8 @@ test("Ctrl zoom is bounded and resets while the editor has focus", async () => {
   expect(account.x + account.width).toBeLessThan(windowWidth);
   const composer = app.layout("id:assistant-composer")!;
   const statusY = app.layout("id:workspace-status")!.y;
-  const thread = app.layout("id:assistant-thread")!;
-  expect(thread.height).toBeGreaterThan(0);
+  const thread = app.layout("id:assistant-thread");
+  expect(thread?.height ?? 0).toBeGreaterThan(0);
   expect(composer.y + composer.height).toBeLessThan(statusY);
   for (const id of ["assistant-attach-pdf", "assistant-generate-image", "assistant-send"]) {
     const action = app.layout("id:" + id)!;
@@ -313,6 +313,8 @@ test("Ctrl zoom is bounded and resets while the editor has focus", async () => {
   expect(app.layout(addressField)!.width).toBeGreaterThan(100);
   const openButton = app.layout("id:browser-open")!;
   expect(openButton.x + openButton.width).toBeLessThan(composer.x);
+  expect(app.layout("id:assistant-thread")?.height ?? 0).toBeGreaterThan(0);
+  expect(app.layout("id:assistant-send")?.clipped).toBe(false);
   await app.keyboard.press("alt+1");
   await app.waitFor(editor);
   await app.keyboard.press("ctrl+-");

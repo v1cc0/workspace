@@ -704,7 +704,7 @@ pub(crate) fn selection_menu(
                 let text = snapshot.get_untracked();
                 owner.run(move || {
                     spawn(async move {
-                        let _ = set_clipboard(text).await;
+                        let _ = set_clipboard_text(text).await;
                     })
                 });
             },
@@ -748,7 +748,7 @@ fn input_selection_menu(
                 let original = value();
                 let range = selection.get();
                 let text = original[selection_range(&original, range)].to_owned();
-                let write = set_clipboard(text);
+                let write = set_clipboard_text(text);
                 owner.run(move || {
                     spawn(async move {
                         if write.await != ClipboardWrite::Failed
@@ -772,7 +772,7 @@ fn input_selection_menu(
                 let range = selection.get();
                 owner.run(move || {
                     spawn(async move {
-                        let pasted = clipboard_string().await;
+                        let pasted = clipboard_text().await;
                         if !pasted.is_empty() && value() == original && !readonly() {
                             handle.focus();
                             handle.set_selection(range.start, range.end);

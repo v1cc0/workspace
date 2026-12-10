@@ -1,6 +1,6 @@
 # Workspace NSH desktop — P0
 
-Workspace 使用 NSH 0.7 系列，应用 ID 是 `com.v1cc0.workspace`，命令仍为 `workspace`。笔记默认显示 Markdown 源码，可按需渲染整篇。
+Workspace 使用 NSH 0.9.0，应用 ID 是 `com.v1cc0.workspace`，命令仍为 `workspace`。笔记默认显示 Markdown 源码，可按需渲染整篇。
 
 Linux 需要 GTK4、NSH 对应的 GStreamer 开发库和 WebKitGTK 6（`webkitgtk-6.0`）。使用 fcitx5 的机器还需要 `fcitx5-gtk`；该 GTK 模块的进程环境名为 `GTK_IM_MODULE=fcitx`。
 
@@ -80,4 +80,4 @@ GTK_IM_MODULE=fcitx cargo test --locked --test browser_proxy native_browser -- -
 
 构建机需要 Rust、`rsync`、`flock` 和上文的 Linux 开发库。`dev` 的 WebKitGTK 6 库也可以放在 `~/.cache/workspace-remote/webkitgtk-6.0/usr`，其中的 `.pc` 文件应指向该目录下的头文件和库。构建产物在 `dev:~/.cache/workspace-remote/target/release/`，供同架构且系统库兼容的机器使用。
 
-根目录的 `cargo test --locked` 同时测试桌面和登录服务。使用 NSH CLI 0.7.1 运行 `nsh` 命令。Cargo 锁定到 0.7.1，Linux 后端针对 GTK 4.20 及以上版本使用 `gtk-interface-color-scheme`。Linux 的 `workspace` 进程默认使用 OpenGL 渲染器。如果设置 `GSK_RENDERER`，则使用该值。设计与验证记录见 `DESIGN.md`。
+根目录的 `cargo test --locked` 同时测试桌面和登录服务。使用 NSH CLI 0.9.0 运行 `nsh` 命令。Linux 后端保留本地 GTK 主题补丁，GTK 4.20 及更新版本只写入 `gtk-interface-color-scheme`。Linux 的 `workspace` 进程默认使用 OpenGL 渲染器。如果设置 `GSK_RENDERER`，则使用该值。设计与验证记录见 `DESIGN.md`。
