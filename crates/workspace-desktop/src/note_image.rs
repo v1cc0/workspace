@@ -158,3 +158,79 @@ async fn note_image_rejects_non_images_and_oversized_streams() -> anyhow::Result
     server.abort();
     Ok(())
 }
+
+#[tokio::test]
+async fn note_images_use_quic_and_fail_closed_on_disconnect() -> anyhow::Result<()> {
+    const GIF: &str = "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
+    use std::sync::Arc;
+    use tokio::{
+        io::{AsyncBufReadExt, BufReader},
+        time::timeout,
+    };
+
+    let deadline = Duration::from_secs(5);
+    let name = "images.fixture.invalid";
+    let target = format!("{name}:80");
+    let cert = rcgen::generate_simple_self_signed(vec![name.into()])?;
+    let key = rustls::pki_types::PrivateKeyDer::Pkcs8(cert.signing_key.serialize_der().into());
+    let server = quinn::Endpoint::server(
+        quinn::ServerConfig::with_single_cert(vec![cert.cert.der().clone()], key)?,
+        "127.0.0.1:0".parse()?,
+    )?;
+    let relay = tokio::spawn({
+        let server = server.clone();
+        async move {
+            let connection = server.accept().await.unwrap().await?;
+            let (mut send, mut recv) = connection.accept_bi().await?;
+            let mut size = [0; 2];
+            recv.read_exact(&mut size).await?;
+            let mut data = vec![0; u16::from_be_bytes(size).into()];
+            recv.read_exact(&mut data).await?;
+            assert_eq!(data, target.as_bytes());
+            send.write_all(&[workspace_protocol::OK]).await?;
+            let mut recv = BufReader::new(recv);
+            let mut head = String::new();
+            while recv.read_line(&mut head).await? > 0 && !head.ends_with("\r\n\r\n") {}
+            let head = head.to_ascii_lowercase();
+            assert!(head.starts_with("get /preview.gif http/1.1\r\n"));
+            for header in [
+                "proxy-authorization:",
+                "authorization:",
+                "referer:",
+                "cookie:",
+            ] {
+                assert!(!head.contains(header));
+            }
+            let gif = STANDARD.decode(GIF)?;
+            send.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: image/gif\r\nConnection: close\r\nContent-Length: {}\r\n\r\n", gif.len()).as_bytes()).await?;
+            send.write_all(&gif).await?;
+            send.finish()?;
+            Ok::<_, anyhow::Error>(connection)
+        }
+    });
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(cert.cert.der().clone())?;
+    let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse()?)?;
+    endpoint.set_default_client_config(quinn::ClientConfig::with_root_certificates(Arc::new(
+        roots,
+    ))?);
+    assert!(tunnel::http_client().is_none());
+    let connection = timeout(deadline, endpoint.connect(server.local_addr()?, name)?).await??;
+    tunnel::install(Some(connection.clone()));
+    let url = remote_url("http://images.fixture.invalid/preview.gif").unwrap();
+    let generation = tunnel::generation().unwrap();
+    let (src, size) = timeout(deadline, load(url.clone(), generation))
+        .await?
+        .unwrap();
+    assert_eq!(
+        (src, size),
+        (format!("data:image/gif;base64,{GIF}"), (1.0, 1.0))
+    );
+    let relay_connection = timeout(deadline, relay).await???;
+    relay_connection.close(0_u32.into(), b"fixture disconnected");
+    timeout(deadline, connection.closed()).await?;
+
+    assert!(load(url, generation).await.is_err());
+    tunnel::install(None);
+    Ok(())
+}

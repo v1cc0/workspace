@@ -14,6 +14,27 @@ cargo run --release --locked -p workspace-server -- serve
 
 登录后的桌面可通过 `/v1/notes` 查询笔记标题，通过 `/v1/notes/{id}` 读写标题和正文。服务根据登录会话识别笔记所属的 GitHub 账户。保存要求版本匹配，以防较旧的草稿覆盖新版本。每篇笔记的标题最多 120 字，Markdown 正文最多 1 MiB。
 
+## 助手模型
+
+将模型配置填入服务器上的 `~/.workspace-server/config.toml`，并设置权限为 `0600`。以下示例使用占位密钥。
+
+```toml
+[model.assistant]
+OPENAI_API_URL = "https://api.example.org/v1"
+OPENAI_API_KEY = "replace-with-text-key"
+OPENAI_BASE_MODEL = "gpt-6.2-sol"
+OPENAI_MODEL_THINKING_EFFORT = "xhigh"
+
+[model.image]
+OPENAI_IMAGE_URL = "https://api.example.org/v1"
+OPENAI_IMAGE_KEY = "replace-with-image-key"
+OPENAI_IMAGE_MODEL = "gpt-image-2.6-flare"
+```
+
+API 地址填 HTTPS 443 端口的基础地址，例如 `https://api.example.org/v1`。只填写域名时默认使用 `/v1`。两个模型段可以分别配置，思考等级可省略。保存后重启 `workspace-server`。
+
+桌面使用 Workspace 会话调用 `POST /v1/assistant/respond` 和 `POST /v1/assistant/image`。所有登录 Workspace 的 GitHub 账户均可调用配置好的模型。服务器同时处理最多四条请求，每个账户最多一条。用量由服务器配置的模型账号承担。反向代理须支持流式 SSE 和至少 28 MiB 请求体，以容纳编码后的 20 MiB PDF。Workspace 桌面继续将完成的对话保存在本机。发送的提示词、选中的附件和主动共享的网页文字会交给配置的供应商。
+
 ## 微信登录的接入前置（待实现）
 
 Workspace 桌面端可使用微信开放平台的「网站应用」扫码授权。先完成开发者资质认证、网站应用审核和微信登录权限申请。准备可访问的产品官网、应用名称和图标、用户协议及审核资料。官网、申请主体和备案资料须满足平台审核规范。个人类目、境外主体和备案材料以申请后台的适用要求为准。[应用审核规范](https://developers.weixin.qq.com/doc/oplatform/Website_App/operation.html) · [网站应用授权登录](https://developers.weixin.qq.com/doc/oplatform/developers/dev/auth/web)

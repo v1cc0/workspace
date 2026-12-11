@@ -22,6 +22,7 @@ use tokio::{net::TcpListener, sync::Mutex};
 use turso::{Builder, Connection, IntoParams, Row, params, transaction::TransactionBehavior};
 
 mod config;
+mod model;
 mod notes;
 mod tunnel;
 
@@ -64,6 +65,7 @@ struct App {
     http: reqwest::Client,
     tunnel_config: Option<workspace_protocol::TunnelConfig>,
     active: tunnel::Active,
+    models: Option<model::Providers>,
 }
 
 impl App {
@@ -74,6 +76,7 @@ impl App {
             gateway,
             tunnel_config: None,
             active: tunnel::Active::default(),
+            models: None,
             http: reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .timeout(Duration::from_secs(16))
@@ -94,6 +97,7 @@ impl App {
             .route("/health/ready", get(ready))
             .layer(DefaultBodyLimit::max(4096))
             .merge(notes::routes())
+            .merge(model::routes())
             .layer(map_response(|mut response: Response| async move {
                 response
                     .headers_mut()
@@ -155,6 +159,7 @@ async fn main() -> StartupResult<()> {
         return Err("unsupported database schema; run workspace-server migrate".into());
     }
     let mut app = App::new(db, origin, Url::parse(GATEWAY)?)?;
+    app.models = settings.model.map(model::Providers::new).transpose()?;
     let endpoint = if let Some(settings) = settings.tunnel {
         let pool = settings
             .he_router_config

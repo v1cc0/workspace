@@ -272,6 +272,11 @@ impl Account {
             .flatten()
     }
 
+    pub fn assistant_session(self) -> Option<(Api, String)> {
+        self.local_user()?;
+        Some((self.api.get().ok()?, self.credential.get()?.token))
+    }
+
     pub fn notes_session(self) -> Option<(i64, Api, String)> {
         Some((
             self.notes_user()?,

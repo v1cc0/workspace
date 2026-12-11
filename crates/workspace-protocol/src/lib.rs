@@ -3,6 +3,8 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use url::{Host, Url};
 
+pub mod model;
+
 pub const VERSION: u8 = 1;
 pub const TOKEN_LEN: usize = 43;
 pub const TARGET_LIMIT: usize = 1024;

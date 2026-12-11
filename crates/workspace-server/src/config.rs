@@ -27,6 +27,8 @@ listen = "127.0.0.1:8789"
 # private_key = "privkey.pem"
 # trust_certificate = "origin-ca.pem"
 # he_router_config = "/data/he-router/config.toml"
+
+# See the server README for [model.assistant] and [model.image].
 "#;
 
 #[derive(Deserialize)]
@@ -34,6 +36,7 @@ pub(crate) struct Config {
     listen: Option<String>,
     public_origin: Option<String>,
     pub(crate) tunnel: Option<crate::tunnel::Settings>,
+    pub(crate) model: Option<crate::model::Settings>,
 }
 
 #[derive(Default)]

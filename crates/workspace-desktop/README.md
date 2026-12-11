@@ -60,11 +60,9 @@ GTK_IM_MODULE=fcitx cargo test --locked --test browser_proxy native_browser -- -
 
 根目录的 `cargo build --release` 生成 `workspace`（NSH 桌面）和 `workspace-server`（登录服务）。二进制位于 Cargo 构建目录的 `release/` 下，本项目默认路径为 `target/release/`。如果 Cargo 配置了自定义构建目录，运行 `cargo metadata --no-deps --format-version 1` 查看 `target_directory`。要直接输入 `workspace` 启动，请将对应的 `release/` 目录加入 `PATH`。
 
-### GPT-6.2 Sol 助手
+### 助手
 
-从仓库根目录（或其子目录）运行 `workspace`。右侧助手读取最近一层的 `.env.local`，使用 `OPENAI_API_URL` 和 `OPENAI_API_KEY`。地址使用公网 HTTPS 的 443 端口，可填 Responses API 的基础地址（例如 `https://api.openai.com/v1`）或完整的 `/responses` 地址。建议把 `.env.local` 的权限设为 `0600`，并留在本机。修改配置后，下次发送即生效。
-
-通过 GitHub 登录 Workspace 后，助手的 HTTPS 请求经已认证的 QUIC 隧道发出，与 Linux 内置浏览器共用隧道。隧道未连接时，发送会失败。Workspace 服务器需要启用 `[tunnel]` 并能访问模型 API。
+通过 GitHub 登录 Workspace 后，桌面向 Workspace 的 HTTPS API 发送助手请求。服务器使用 `~/.workspace-server/config.toml` 中的模型和密钥调用供应商。文字回复逐段显示，图片完成后返回原始 PNG。所有已登录用户都可使用服务器配置好的模型。助手可独立于浏览用的 QUIC 隧道运行。见[服务端模型配置](../workspace-server/README.md#助手模型)。
 
 拖动分隔线或按 `Alt+Shift+←/→` 调整助手宽度。点分隔线旁的 `›` 收起右栏，点窗口右缘的 `‹` 恢复原来的宽度。笔记和浏览共用对话与输入草稿。`Enter` 发送，`Shift+Enter` 换行，生成时可点「停止」。
 

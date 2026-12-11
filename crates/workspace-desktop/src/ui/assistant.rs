@@ -32,7 +32,7 @@ const MIN_EDITOR: f32 = 216.0;
 const MIN_CHAT: f32 = 280.0;
 const PANEL_SLIDE_PT: f32 = 16.0;
 // shortcut: send the latest 12 completed turns, revisit if longer conversations need a summary.
-const CONTEXT_TURNS: usize = 12;
+const CONTEXT_TURNS: usize = workspace_protocol::model::HISTORY_TURNS;
 
 pub(crate) fn split(
     content: impl IntoElement,
@@ -170,6 +170,7 @@ pub(crate) fn split(
                                         expanded,
                                         browser,
                                         notes,
+                                        account,
                                         scope.get().map(Arc::from),
                                         search,
                                         #[cfg(target_os = "linux")]
@@ -421,6 +422,7 @@ fn chat(
     expanded: Signal<bool>,
     browser: Signal<bool>,
     notes: NoteAssistant,
+    account: Account,
     scope: Option<Arc<str>>,
     search: ChatSearch,
     #[cfg(target_os = "linux")] web: BrowserAssistant,
@@ -566,6 +568,7 @@ fn chat(
                 "请用 Markdown 总结这份 PDF。".into()
             };
         }
+        let session = account.assistant_session();
         #[cfg(target_os = "linux")]
         let share_page = mode == SendMode::Page;
         #[cfg(not(target_os = "linux"))]
@@ -643,10 +646,24 @@ fn chat(
                 }
                 finish(None);
             };
+            let Some((api, token)) = session else {
+                restore_attachment();
+                if matches!(mode, SendMode::Image(_)) && draft.with_untracked(String::is_empty) {
+                    draft.set(prompt);
+                }
+                finish(Some(assistant::Error::SignIn.message()));
+                return;
+            };
             if let SendMode::Image(ratio) = mode {
                 let request_prompt = prompt.clone();
                 let result = crate::session::network(async move {
-                    Ok(assistant::generate(&request_prompt, ratio, prompt_image.as_ref()).await)
+                    Ok(assistant::generate(
+                        (&api, &token),
+                        &request_prompt,
+                        ratio,
+                        prompt_image.as_ref(),
+                    )
+                    .await)
                 })
                 .await
                 .unwrap_or(Err(assistant::Error::Network));
@@ -701,22 +718,23 @@ fn chat(
                 let mut messages = Vec::with_capacity(history.len() * 2 + 1);
                 for turn in &history {
                     messages.push(Message {
-                        role: "user",
+                        role: assistant::Role::User,
                         content: &turn.prompt,
                         image: None,
                     });
                     messages.push(Message {
-                        role: "assistant",
+                        role: assistant::Role::Assistant,
                         content: turn.reply.as_ref(),
                         image: None,
                     });
                 }
                 messages.push(Message {
-                    role: "user",
+                    role: assistant::Role::User,
                     content: &request_prompt,
                     image: prompt_image.as_ref(),
                 });
                 Ok(assistant::stream(
+                    (&api, &token),
                     tab,
                     &messages,
                     page_text.as_deref(),

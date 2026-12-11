@@ -244,6 +244,13 @@ impl Api {
             .expect("validated origin and absolute API path")
     }
 
+    pub(crate) fn model_request(&self, path: &str, token: &str) -> RequestBuilder {
+        self.client
+            .post(self.url(path))
+            .bearer_auth(token)
+            .timeout(Duration::from_secs(300))
+    }
+
     pub async fn start(&self) -> Result<(Flow, String), Error> {
         let mut bytes = [0_u8; 32];
         getrandom::fill(&mut bytes).map_err(|_| Error::Unavailable)?;
