@@ -675,7 +675,7 @@ async fn quic_checks_certificate_session_and_egress_and_closes_at_logout() {
     });
     let app = Arc::new(app);
     let http_task = serve(listener, app.clone().routes()).await;
-    let quic_task = tokio::spawn(tunnel::serve(endpoint, app.clone()));
+    let quic_task = tokio::spawn(tunnel::serve(endpoint, app.clone(), None));
     let config_url = origin.join("/v1/tunnel/config").unwrap();
     assert_eq!(
         app.http

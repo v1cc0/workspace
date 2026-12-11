@@ -25,6 +25,7 @@ listen = "127.0.0.1:8789"
 # server_name = "workspace.example.org"
 # certificate = "fullchain.pem"
 # private_key = "privkey.pem"
+# he_router_config = "/data/he-router/config.toml"
 "#;
 
 #[derive(Deserialize)]
@@ -86,12 +87,22 @@ impl Storage {
 }
 
 pub(crate) fn server_dir() -> StartupResult<PathBuf> {
-    let root = env::var_os("XDG_CONFIG_HOME")
+    let home = env::home_dir().ok_or("Cannot locate the Workspace server home directory")?;
+    let dir = home.join(".workspace-server");
+    let legacy = env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
-        .or_else(|| env::home_dir().map(|home| home.join(".config")))
-        .ok_or("Cannot locate the Workspace server configuration directory")?;
-    Ok(root.join("workspace/server"))
+        .unwrap_or_else(|| home.join(".config"))
+        .join("workspace/server");
+    if !dir.join("config.toml").try_exists()? && legacy.try_exists()? {
+        return Err(format!(
+            "Stop the old Workspace server and move {} to {} before starting",
+            legacy.display(),
+            dir.display()
+        )
+        .into());
+    }
+    Ok(dir)
 }
 
 impl Config {
@@ -128,7 +139,7 @@ impl Config {
             .or_else(|| self.listen.clone())
             .unwrap_or_else(|| DEFAULT_LISTEN.into())
             .parse()
-            .map_err(|_| "Invalid listen address in server/config.toml or WORKSPACE_LISTEN")?;
+            .map_err(|_| "Invalid listen address in config.toml or WORKSPACE_LISTEN")?;
         if !address.ip().is_loopback() {
             return Err("The Workspace login server must listen on a loopback address".into());
         }

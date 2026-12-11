@@ -6,7 +6,9 @@
 cargo run --release --locked -p workspace-server -- serve
 ```
 
-已将二进制放入 `PATH` 时，可以直接运行 `workspace-server serve`。首次启动会在 `~/.config/workspace/server/` 生成 `config.toml` 和 `auth.db`。若设置了绝对路径 `XDG_CONFIG_HOME`，则使用 `$XDG_CONFIG_HOME/workspace/server/`。重启会读取已有配置和数据库。默认数据库会在启动时升级到版本 3，并保留现有账户、会话和笔记。使用 `WORKSPACE_DB_PATH` 指定其他数据库时，先对该路径运行 `workspace-server migrate`。
+已将二进制放入 `PATH` 时，可以直接运行 `workspace-server serve`。首次启动会在 `~/.workspace-server/` 生成 `config.toml` 和 `auth.db`。重启会读取已有配置和数据库。默认数据库会在启动时升级到版本 3，并保留现有账户、会话和笔记。使用 `WORKSPACE_DB_PATH` 指定其他数据库时，先对该路径运行 `workspace-server migrate`。
+
+从旧版本升级时，先停止旧服务，再将 `~/.config/workspace/server/` 整目录移到 `~/.workspace-server/`。若设置了 `XDG_CONFIG_HOME`，旧目录位于 `$XDG_CONFIG_HOME/workspace/server/`。整目录移动可保留数据库的 WAL 文件和相对路径引用的证书。
 
 服务默认监听 `127.0.0.1:8789`。可在服务端配置文件中更改 `listen` 和 `public_origin`。环境变量 `WORKSPACE_LISTEN` 和 `WORKSPACE_PUBLIC_ORIGIN` 优先。使用 HTTPS 反向代理时，将 `public_origin` 设为外部访问地址，例如 `https://workspace.example.org`。在网关的 `ALLOWED_REDIRECT_URIS` 中登记该来源的完整 `/v1/auth/github/callback` 地址。本机回环地址由网关允许。反向代理的访问日志应省略回调查询参数。GitHub 密钥保存在网关。
 
@@ -66,7 +68,9 @@ certificate = "localhost-cert.pem"
 private_key = "localhost-key.pem"
 ```
 
-在上一级目录的桌面 `config.toml` 添加 `tunnel_certificate = "server/localhost-cert.pem"`，然后重启服务和桌面。桌面只在 QUIC 握手中使用这张证书，仍会验证 `server_name`。服务启动时会打印 `Workspace QUIC tunnel listening on 127.0.0.1:4433`。
+在桌面配置目录（默认 `~/.config/workspace/`）的 `config.toml` 添加 `tunnel_certificate = "/home/your-user/.workspace-server/localhost-cert.pem"`，然后重启服务和桌面。填写本机证书的实际绝对路径。桌面只在 QUIC 握手中使用这张证书，仍会验证 `server_name`。服务启动时会打印 `Workspace QUIC tunnel listening on 127.0.0.1:4433`。
+
+如果 VPS 已有 `he-router` 的 HE 路由，可在 `[tunnel]` 加上 `he_router_config = "/data/he-router/config.toml"`。Workspace 读取 `ipv6_prefix` 和 `[server]` 的 `auth-token`，用它们为每个已认证的 Workspace 会话派生源 IPv6。密钥留在 VPS。支持 IPv6 的目标优先使用 HE 地址。仅支持 IPv4 的目标继续走 VPS 的 IPv4。VPS 需要启用 `net.ipv6.ip_nonlocal_bind`，并将该前缀路由到本机。可将 `certificate` 和 `private_key` 指向已有的 QUIC 证书和私钥。若证书由系统不信任的 CA 签发，在桌面 `tunnel_certificate` 指定签发 CA 的 PEM 文件。
 
 QUIC 只接受有效的 Workspace 会话。服务限制出口为公网 IP 的 TCP 80 和 443 端口，并拒绝包含私网结果的域名解析。部署时用出口防火墙阻止访问本机和部署环境中的内部网段。注销会关闭当前会话的活动隧道。
 

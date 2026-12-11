@@ -1,7 +1,7 @@
 use std::{
     collections::HashMap,
-    io,
-    net::{IpAddr, SocketAddr},
+    fs, io,
+    net::{IpAddr, Ipv6Addr, SocketAddr},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
@@ -10,7 +10,14 @@ use std::{
 use quinn::{Connection, Endpoint, RecvStream, SendStream};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject};
 use serde::Deserialize;
-use tokio::{io::AsyncWriteExt, net::TcpStream, sync::Semaphore, task::JoinSet, time};
+use sha2::{Digest, Sha256};
+use tokio::{
+    io::AsyncWriteExt,
+    net::{TcpSocket, TcpStream},
+    sync::Semaphore,
+    task::JoinSet,
+    time,
+};
 use url::Host;
 use workspace_protocol::{self as wire, TunnelConfig};
 
@@ -23,6 +30,71 @@ pub(crate) struct Settings {
     server_name: String,
     certificate: PathBuf,
     private_key: PathBuf,
+    pub(crate) he_router_config: Option<PathBuf>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct HeEgress {
+    ipv6_prefix: String,
+    server: HeCredentials,
+}
+
+#[derive(Deserialize)]
+struct HeCredentials {
+    #[serde(rename = "auth-token")]
+    auth_token: String,
+}
+
+pub(crate) struct SourcePool {
+    prefix: u128,
+    mask: u128,
+    salt: [u8; 32],
+}
+
+impl SourcePool {
+    pub(crate) fn load(path: &Path) -> StartupResult<Self> {
+        let contents = fs::read_to_string(path)?;
+        let config: HeEgress = toml::from_str(&contents)
+            .map_err(|_| format!("Invalid HE router settings in {}", path.display()))?;
+        Self::new(&config.ipv6_prefix, &config.server.auth_token)
+    }
+
+    fn new(prefix: &str, secret: &str) -> StartupResult<Self> {
+        let (ip, length) = prefix
+            .split_once('/')
+            .ok_or("Missing HE IPv6 prefix length")?;
+        let ip: Ipv6Addr = ip.parse()?;
+        let length: u32 = length.parse()?;
+        if !public_ip(ip.into()) || !(3..=128).contains(&length) || secret.trim().is_empty() {
+            return Err(
+                "HE egress requires a public IPv6 prefix and a non-empty server token".into(),
+            );
+        }
+        let mask = u128::MAX << (128 - length);
+        let salt = Sha256::new()
+            .chain_update(b"workspace-he-egress-v1\0")
+            .chain_update(secret.as_bytes())
+            .finalize()
+            .into();
+        Ok(Self {
+            prefix: u128::from(ip) & mask,
+            mask,
+            salt,
+        })
+    }
+
+    fn source(&self, session_hash: &str) -> Ipv6Addr {
+        let hash = Sha256::new()
+            .chain_update(self.salt)
+            .chain_update(session_hash)
+            .finalize();
+        let host = u128::from_be_bytes(hash[..16].try_into().unwrap());
+        Ipv6Addr::from(self.prefix | (host & !self.mask))
+    }
+
+    fn contains(&self, ip: IpAddr) -> bool {
+        matches!(ip, IpAddr::V6(ip) if u128::from(ip) & self.mask == self.prefix)
+    }
 }
 
 impl Settings {
@@ -105,7 +177,7 @@ impl Drop for Registration<'_> {
     }
 }
 
-pub(crate) async fn serve(endpoint: Endpoint, app: Arc<App>) {
+pub(crate) async fn serve(endpoint: Endpoint, app: Arc<App>, pool: Option<Arc<SourcePool>>) {
     let slots = Arc::new(Semaphore::new(128));
     while let Some(incoming) = endpoint.accept().await {
         let Ok(slot) = slots.clone().try_acquire_owned() else {
@@ -113,17 +185,22 @@ pub(crate) async fn serve(endpoint: Endpoint, app: Arc<App>) {
             continue;
         };
         let app = app.clone();
+        let pool = pool.clone();
         tokio::spawn(async move {
             let _slot = slot;
             if let Ok(Ok(connection)) = time::timeout(wire::TIMEOUT, incoming).await {
-                let _ = session(&connection, &app).await;
+                let _ = session(&connection, &app, pool).await;
                 connection.close(1_u32.into(), b"tunnel closed");
             }
         });
     }
 }
 
-async fn session(connection: &Connection, app: &App) -> anyhow::Result<()> {
+async fn session(
+    connection: &Connection,
+    app: &App,
+    pool: Option<Arc<SourcePool>>,
+) -> anyhow::Result<()> {
     let (mut send, mut recv) = time::timeout(wire::TIMEOUT, connection.accept_bi()).await??;
     let mut frame = [0; 1 + wire::TOKEN_LEN];
     time::timeout(wire::TIMEOUT, recv.read_exact(&mut frame)).await??;
@@ -165,6 +242,7 @@ async fn session(connection: &Connection, app: &App) -> anyhow::Result<()> {
             return Ok(());
         }
     };
+    let source = pool.as_ref().map(|pool| pool.source(&hash));
     let expiry = time::sleep(Duration::from_secs(
         expires.saturating_sub(now()).max(0) as u64
     ));
@@ -189,14 +267,19 @@ async fn session(connection: &Connection, app: &App) -> anyhow::Result<()> {
             Some(_) = streams.join_next(), if !streams.is_empty() => {}
             stream = connection.accept_bi(), if streams.len() < 32 => {
                 let (send, recv) = stream?;
-                streams.spawn(forward(send, recv));
+                streams.spawn(forward(send, recv, pool.clone(), source));
             }
         }
     }
     Ok(())
 }
 
-async fn forward(mut send: SendStream, mut recv: RecvStream) -> anyhow::Result<()> {
+async fn forward(
+    mut send: SendStream,
+    mut recv: RecvStream,
+    pool: Option<Arc<SourcePool>>,
+    source: Option<Ipv6Addr>,
+) -> anyhow::Result<()> {
     let upstream = time::timeout(wire::TIMEOUT, async {
         let mut length = [0; 2];
         recv.read_exact(&mut length).await?;
@@ -220,7 +303,12 @@ async fn forward(mut send: SendStream, mut recv: RecvStream) -> anyhow::Result<(
         };
         anyhow::ensure!(addresses.len() <= 32, "too many DNS results");
         anyhow::ensure!(allowed(&addresses), "address denied");
-        TcpStream::connect(addresses.as_slice())
+        anyhow::ensure!(
+            pool.as_ref()
+                .is_none_or(|pool| addresses.iter().all(|address| !pool.contains(address.ip()))),
+            "address in local HE prefix"
+        );
+        connect_egress(&addresses, source)
             .await
             .map_err(|error| anyhow::anyhow!("egress connection failed: {:?}", error.kind()))
     })
@@ -255,6 +343,60 @@ async fn forward(mut send: SendStream, mut recv: RecvStream) -> anyhow::Result<(
         )
     })
     .await??;
+    Ok(())
+}
+
+async fn connect_egress(
+    addresses: &[SocketAddr],
+    source: Option<Ipv6Addr>,
+) -> io::Result<TcpStream> {
+    let Some(source) = source else {
+        return TcpStream::connect(addresses).await;
+    };
+    let v6 = async {
+        let mut error = io::Error::new(io::ErrorKind::AddrNotAvailable, "no IPv6 destination");
+        for &address in addresses.iter().filter(|address| address.is_ipv6()) {
+            let socket = TcpSocket::new_v6()?;
+            socket.bind(SocketAddr::new(source.into(), 0))?;
+            match socket.connect(address).await {
+                Ok(stream) => return Ok(stream),
+                Err(err) => error = err,
+            }
+        }
+        Err(error)
+    };
+    let v4 = addresses
+        .iter()
+        .copied()
+        .filter(SocketAddr::is_ipv4)
+        .collect::<Vec<_>>();
+    if v4.is_empty() {
+        return v6.await;
+    }
+    // Give HE IPv6 a head start while keeping a broken IPv6 route from blocking IPv4.
+    if let Ok(Ok(stream)) = time::timeout(Duration::from_secs(2), v6).await {
+        return Ok(stream);
+    }
+    TcpStream::connect(v4.as_slice()).await
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn he_egress_prefers_ipv6_and_keeps_ipv4_fallback() -> anyhow::Result<()> {
+    use tokio::net::TcpListener;
+    let pool = SourcePool::new("2001:470:abcd::/48", "test-secret").unwrap();
+    let source = pool.source("session-a");
+    assert!(pool.contains(source.into()));
+    assert_eq!(source, pool.source("session-a"));
+    assert_ne!(source, pool.source("session-b"));
+
+    let v6 = TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).await?;
+    let v4 = TcpListener::bind("127.0.0.1:0").await?;
+    let addresses = [v4.local_addr()?, v6.local_addr()?];
+    let stream = connect_egress(&addresses, Some(Ipv6Addr::LOCALHOST)).await?;
+    assert_eq!(stream.local_addr()?.ip(), IpAddr::V6(Ipv6Addr::LOCALHOST));
+    let stream = connect_egress(&addresses[..1], Some(Ipv6Addr::LOCALHOST)).await?;
+    assert!(stream.local_addr()?.is_ipv4());
     Ok(())
 }
 

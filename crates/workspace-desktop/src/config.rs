@@ -120,7 +120,7 @@ pub(crate) fn public_origin() -> Result<String, Error> {
     match env::var("WORKSPACE_PUBLIC_ORIGIN") {
         Ok(origin) => Ok(origin),
         Err(env::VarError::NotPresent) => match config_dir() {
-            Some(dir) => read_origin(&dir),
+            Some(dir) => read_origin(&dir, env::home_dir().as_deref()),
             None => Ok(DEFAULT_ORIGIN.into()),
         },
         Err(_) => Err(Error::Configuration),
@@ -133,12 +133,17 @@ struct ServerConfig {
     listen: Option<SocketAddr>,
 }
 
-fn read_origin(dir: &Path) -> Result<String, Error> {
+fn read_origin(dir: &Path, home: Option<&Path>) -> Result<String, Error> {
     let desktop: Config = read_config(&dir.join(CONFIG_NAME))?;
     if let Some(origin) = desktop.public_origin {
         return Ok(origin);
     }
-    let server: ServerConfig = read_config(&dir.join("server/config.toml"))?;
+    let current = home.map(|home| home.join(".workspace-server/config.toml"));
+    let path = match current {
+        Some(path) if path.try_exists().map_err(|_| Error::Configuration)? => path,
+        _ => dir.join("server/config.toml"),
+    };
+    let server: ServerConfig = read_config(&path)?;
     Ok(server.public_origin.unwrap_or_else(|| {
         server.listen.map_or_else(
             || DEFAULT_ORIGIN.into(),
@@ -208,7 +213,7 @@ mod tests {
         save_window_scale_in(&dir, 100)?;
         assert_eq!(read_window_scale(&dir), 100);
         assert_eq!(fs::read_to_string(&path)?, config.replace("130", "100"));
-        assert_eq!(read_origin(&dir).unwrap(), "http://127.0.0.1:8790");
+        assert_eq!(read_origin(&dir, None).unwrap(), "http://127.0.0.1:8790");
         Ok(())
     }
 
@@ -220,7 +225,7 @@ mod tests {
         for value in ["\"130\"", "130.0", "79", "201", "9223372036854775807"] {
             fs::write(&path, format!("window_scale = {value}\n"))?;
             assert_eq!(read_window_scale(dir), 100);
-            assert_eq!(read_origin(dir).unwrap(), DEFAULT_ORIGIN);
+            assert_eq!(read_origin(dir, None).unwrap(), DEFAULT_ORIGIN);
         }
         for config in ["[incomplete\n", "[window_scale]\ncustom = 1\n"] {
             fs::write(&path, config)?;
@@ -237,20 +242,26 @@ mod tests {
     #[test]
     fn reads_current_setting_and_accepts_legacy_keys() -> io::Result<()> {
         let temp = tempfile::tempdir()?;
-        let config = temp.path().join("config.toml");
-        assert_eq!(read_origin(temp.path()).unwrap(), DEFAULT_ORIGIN);
+        let dir = temp.path();
+        let config = dir.join("config.toml");
+        assert_eq!(read_origin(dir, Some(dir)).unwrap(), DEFAULT_ORIGIN);
         fs::write(&config, "legacy = true\n")?;
-        let server_dir = temp.path().join("server");
+        let server_dir = dir.join("server");
         fs::create_dir(&server_dir)?;
         let server_config = server_dir.join("config.toml");
         fs::write(&server_config, "listen = \"127.0.0.1:8790\"\n")?;
-        assert_eq!(read_origin(temp.path()).unwrap(), "http://127.0.0.1:8790");
+        assert_eq!(
+            read_origin(dir, Some(dir)).unwrap(),
+            "http://127.0.0.1:8790"
+        );
+        let current_server_dir = dir.join(".workspace-server");
+        fs::create_dir(&current_server_dir)?;
         fs::write(
-            &server_config,
+            current_server_dir.join("config.toml"),
             "public_origin = \"https://server.example.org\"\n",
         )?;
         assert_eq!(
-            read_origin(temp.path()).unwrap(),
+            read_origin(dir, Some(dir)).unwrap(),
             "https://server.example.org"
         );
         fs::write(
@@ -258,11 +269,11 @@ mod tests {
             "public_origin = \"https://workspace.example.org\"\n",
         )?;
         assert_eq!(
-            read_origin(temp.path()).unwrap(),
+            read_origin(dir, Some(dir)).unwrap(),
             "https://workspace.example.org"
         );
         fs::write(&config, "public_origin = 123\n")?;
-        assert_eq!(read_origin(temp.path()), Err(Error::Configuration));
+        assert_eq!(read_origin(dir, Some(dir)), Err(Error::Configuration));
         Ok(())
     }
 }

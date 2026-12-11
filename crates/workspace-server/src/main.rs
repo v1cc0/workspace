@@ -156,19 +156,24 @@ async fn main() -> StartupResult<()> {
     }
     let mut app = App::new(db, origin, Url::parse(GATEWAY)?)?;
     let endpoint = if let Some(settings) = settings.tunnel {
+        let pool = settings
+            .he_router_config
+            .as_ref()
+            .map(|path| tunnel::SourcePool::load(&dir.join(path)).map(Arc::new))
+            .transpose()?;
         let (endpoint, info) = settings.bind(&dir)?;
         app.tunnel_config = Some(info);
-        Some(endpoint)
+        Some((endpoint, pool))
     } else {
         None
     };
     let app = Arc::new(app);
-    if let Some(endpoint) = endpoint {
+    if let Some((endpoint, pool)) = endpoint {
         eprintln!(
             "Workspace QUIC tunnel listening on {}",
             endpoint.local_addr()?
         );
-        tokio::spawn(tunnel::serve(endpoint, app.clone()));
+        tokio::spawn(tunnel::serve(endpoint, app.clone(), pool));
     } else {
         eprintln!(
             "Workspace remote browsing is disabled. Configure [tunnel] in {}.",
