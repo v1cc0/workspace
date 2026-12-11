@@ -42,28 +42,13 @@ impl Zoom {
             save_failed: signal(None),
             persist,
         };
-        let set_percent = move |next| {
-            if next == zoom.percent.get_untracked()
-                && zoom.save_failed.with_untracked(Option::is_none)
-            {
-                return;
-            }
-            zoom.percent.set(next);
-            zoom.save();
-        };
         let options = KeyOptions {
             when: When::Always,
             ..Default::default()
         };
-        on_key_with("ctrl+-", options, move |_| {
-            set_percent((zoom.percent.get_untracked() - 10).max(*WINDOW_SCALE_RANGE.start()));
-        });
-        on_key_with("ctrl+=", options, move |_| {
-            set_percent((zoom.percent.get_untracked() + 10).min(*WINDOW_SCALE_RANGE.end()));
-        });
-        on_key_with("ctrl+0", options, move |_| {
-            set_percent(DEFAULT_WINDOW_SCALE)
-        });
+        on_key_with("ctrl+-", options, move |_| zoom.step(-1));
+        on_key_with("ctrl+=", options, move |_| zoom.step(1));
+        on_key_with("ctrl+0", options, move |_| zoom.set(DEFAULT_WINDOW_SCALE));
         provide_context(zoom);
         zoom
     }
@@ -78,6 +63,24 @@ impl Zoom {
 
     pub(crate) fn size(self, points: f32) -> impl Fn() -> Length + Copy {
         move || px(points * self.factor()).into()
+    }
+
+    fn step(self, steps: i32) {
+        self.set(
+            self.percent
+                .get_untracked()
+                .saturating_add(steps.saturating_mul(10)),
+        );
+    }
+
+    fn set(self, percent: i32) {
+        let percent = percent.clamp(*WINDOW_SCALE_RANGE.start(), *WINDOW_SCALE_RANGE.end());
+        if percent != self.percent.get_untracked()
+            || self.save_failed.with_untracked(Option::is_some)
+        {
+            self.percent.set(percent);
+            self.save();
+        }
     }
 
     fn save(self) {
@@ -100,11 +103,35 @@ impl Zoom {
     pub(crate) fn ruler(self) -> impl IntoElement {
         let min = *WINDOW_SCALE_RANGE.start();
         let max = *WINDOW_SCALE_RANGE.end();
+        let wheel_active = signal(false);
+        let wheel_remainder = stored(0.0_f32);
         view()
             .flex_row()
             .items_center()
             .gap_1()
             .flex_shrink_0()
+            .border_b(px(2.0))
+            .border_b_color(move || if wheel_active.get() { active_underline() } else { AdaptiveColor::TRANSPARENT })
+            .on_mouse_up(move |event: &MouseEvent| {
+                if matches!(event.button, Some(MouseButton::Left | MouseButton::Middle)) {
+                    wheel_active.set(true);
+                }
+            })
+            .on_mouse_leave(move |_: &MouseEvent| {
+                wheel_active.set(false);
+                wheel_remainder.replace(0.0);
+            })
+            .on_wheel(move |event: &WheelEvent| {
+                if wheel_active.get_untracked() {
+                    // Accumulate smooth scroll until it is equivalent to a detent.
+                    let distance = wheel_remainder.get() - event.delta.points(px(40.0)).y.0;
+                    let steps = (distance / 40.0) as i32;
+                    wheel_remainder.replace(distance % 40.0);
+                    if steps != 0 {
+                        self.step(steps);
+                    }
+                }
+            })
             .child(
                 view()
                     .relative()
@@ -609,50 +636,25 @@ fn status_text(
         .text_color(move || theme().muted_foreground)
 }
 
-pub(crate) fn appearance_menu() -> impl IntoElement {
-    let zoom = Zoom::current();
-    let appearance = signal(Appearance::System);
+pub(crate) fn appearance_toggle() -> impl IntoElement {
+    let next = move || {
+        if dark() {
+            "切换浅色"
+        } else {
+            "切换深色"
+        }
+    };
     // Lucide's Eclipse glyph (ISC); this release of nsh-shadcn does not bundle it.
     let eclipse = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="10"/><path d="M12 2a7 7 0 1 0 10 10"/></svg>"#;
-    styled_menu(Align::End)
-        .trigger(view().test_id("appearance-menu").label("主题")
-            .app_class("size-8 items-center justify-center rounded-md hover:bg-accent active:bg-input focus-visible:outline-2 focus-visible:outline-ring")
-            .transition_colors().duration(duration).ease_out()
-            .child(svg(nsh_core::element::ImageSrc::svg_markup(eclipse)).size(px(16.0)).accessibility_elements_hidden(true)))
-        .children(
-            [
-                (Appearance::System, "跟随系统", "theme-system"),
-                (Appearance::Light, "浅色", "theme-light"),
-                (Appearance::Dark, "深色", "theme-dark"),
-            ]
-            .map(move |(choice, name, id)| {
-                menu_row()
-                    .test_id(id)
-                    .accessibility_label(name)
-                    .role(AccessibilityRole::MenuItemRadio)
-                    .checked(move || Some(appearance.get() == choice))
-                    .indicator(
-                        view()
-                            .w(zoom.size(6.0))
-                            .h(zoom.size(6.0))
-                            .rounded_full()
-                            .bg(move || theme().primary)
-                            .opacity(move || {
-                                if appearance.get() == choice {
-                                    1.0_f32
-                                } else {
-                                    0.0
-                                }
-                            }),
-                    )
-                    .indicator_style(|s| s.mr_2())
-                    .on_select(move || {
-                        appearance.set(choice);
-                        nsh_core::element::set_color_scheme(choice);
-                    })
-                    .child(text(name).text_size(zoom.size(13.0)))
-            }),
-        )
+    button()
+        .test_id("appearance-toggle")
+        .accessibility_label(move || Some(next().into()))
+        .on_press(move || {
+            nsh_core::element::set_color_scheme(if dark() { Appearance::Light } else { Appearance::Dark });
+        })
+        .app_class("size-8 items-center justify-center rounded-md hover:bg-accent active:bg-input focus-visible:outline-2 focus-visible:outline-ring")
+        .transition_colors().duration(duration).ease_out()
+        .child(svg(nsh_core::element::ImageSrc::svg_markup(eclipse)).size(px(16.0)).accessibility_elements_hidden(true))
 }
 
 pub(crate) fn account_menu(

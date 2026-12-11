@@ -2,18 +2,21 @@
 
 ## Scandinavian desktop
 
-A single top bar centers the page tabs, with the editable note title on the left and a zoom ruler, appearance menu and account actions on the right. Press an inactive tab to switch pages. Press the selected tab to open its actions. Appearance starts at the system setting; sign-out remains in the account menu. The bottom bar holds context on the left, workspace search in the center and errors on the right. The browser groups address, history and bookmarks above its page. The embedded page owns its colors.
+A single top bar centers the page tabs, with the editable note title on the left and a zoom ruler, appearance button and account actions on the right. Press an inactive tab to switch pages. Press the selected tab to open its actions. Appearance starts at the system setting; the eclipse button switches directly to the opposite appearance. Sign-out remains in the account menu. The bottom bar holds context on the left, workspace search in the center and errors on the right. The browser groups address, history and bookmarks above its page. The embedded page owns its colors.
 
 ### Workspace tools motion inventory
 
 | State change | Motion and reduced motion |
 | --- | --- |
-| Ruler hover, press, focus and value changes | Thumb color transitions at `instant`; focus ring and tick snapping are immediate. Drag follows the pointer without smoothing. With reduced motion, only the color duration goes to zero. |
-| Appearance menu and search popup | Shared `instant` ease-out fade, with immediate focus; Escape restores focus to the trigger. No fade with reduced motion. |
-| Search trigger, result and pagination buttons | Shared hover and press colors at `instant`, immediate focus ring. Zero duration with reduced motion. |
+| Ruler hover, press, focus and value changes | Thumb color transitions at `instant`; focus ring and tick snapping are immediate. Click arms the wheel and adds a pink underline until the pointer leaves. Click, drag and wheel update zoom without smoothing. With reduced motion, only the color duration goes to zero. |
+| Appearance button | The new palette and accessible action update immediately. Hover and press colors use `instant`, or zero with reduced motion. |
+| Search trigger and query focus | No surrounding frame. A two-point underline uses the selected-tab hue and appears immediately below the control with focus. |
+| Search popup, result and pagination buttons | Popup uses the shared `instant` ease-out fade with immediate focus, and Escape returns focus to the trigger. Result and pagination buttons retain their shared hover, press and keyboard focus feedback. No transition with reduced motion. |
 | Search awaiting results, empty, error or results received | Immediate text and row updates; no spinner or layout animation. |
 | Search result opened | Reuse the existing note/browser tab or assistant expansion motion; scroll to the matched conversation turn immediately. Existing reduced-motion behavior applies. |
-| Note image preview | Preserve the intrinsic aspect ratio, fit the column, and scroll the document normally. No animated resize. |
+| Note image preview | Center the full image within the text column, limited by document zoom and viewport height rather than source pixel width. Preserve the aspect ratio and scroll normally. No animated resize. |
+
+In an isolated Linux window, light and dark captures show the tab, search and composer underlines in the same accent, with no field frame. The search surface retains its shared radius, neutral fill and shadow. The enlarged portrait stays centered without clipping at the captured size, and the compact layout remains covered by headless tests. Native pointer tests exercised click-to-arm, both wheel directions, disarming on exit, and switching appearance. Exact transition timing and screen-reader traversal were not checked in this pass.
 
 Notes open in a full-document Markdown editor. The Notes menu offers Render Note, Open, Save, Save As and Vim. The same render action returns to the source. The system folder chooser imports Markdown into the active account's local library. Open Cloud Note and Open Local Note share the keyboard-dismissible picker. The title is a single-line field in the top bar. The bottom bar reports import results and save errors. Native confirmation protects the draft before replacing it or closing the window. UI text uses the system font and raw Markdown uses monospace. Window zoom scales the chrome, document and web page.
 
@@ -59,7 +62,7 @@ The send action captures the active tab. Note edits target the same draft revisi
 | --- | --- | --- |
 | Splitter drag and keyboard resize | The native splitter follows the pointer. The keyboard moves it one step | Same |
 | Collapse and reopen | Slide 16 points and fade for 120 ms on close and 180 ms on reopen. The workspace resizes over 180 ms. The Lucide chevron rotates as the button moves between the divider and the window edge. The button keeps focus | Immediate |
-| Composer focus, Send and Stop | 120 ms focus-color and press-scale feedback. The action and its accessible name change together | Instant feedback with no scaling |
+| Composer focus, Send and Stop | The composer has no frame. The two-point underline uses the selected-tab hue and appears immediately when focus enters. Send and Stop keep their 120 ms press feedback and accessible names | Instant feedback with no scaling |
 | Waiting for a reply | A small Lucide loader spins beside the current status until the first text, result, stop or error. It stays still while the panel is closing | Static icon and status |
 | Streamed reply, stop and error | Stream text in place. Follow the latest text only while at the end. Keep the composer and scroll position stable while reading earlier text. Announce completion or failure once | Same |
 

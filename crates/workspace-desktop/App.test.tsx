@@ -107,16 +107,18 @@ test("image generation opens all six ratios without sending", async () => {
   expect(app.shows("id:assistant-question")).toBe(false);
 });
 
-test("notes preview embedded PNG without loading external images", async () => {
+test("notes enlarge a small embedded PNG without cropping it", async () => {
   const app = await open(".", { width: 800, height: 600, platform: "linux", reducedMotion: true });
   await app.clear(editor);
-  const portrait = "iVBORw0KGgoAAAANSUhEUgAAAPAAAAPAAQAAAAAjvMkPAAAAYElEQVR42u3aMREAAAgDsfo3DQ7YuC75NRY+cxaMMcYYY4wxxhhjjDHGGGOMMcYYY4wxxviFJUmSJEmSJEmSJEmSJElqZOvDGGOMMcYYY4wxxhhjjDHGGGOMMcYYY1zgBZJZuVeU07IkAAAAAElFTkSuQmCC";
+  // A 48×192 portrait, like an image downsized to stay within the note size limit.
+  const portrait = "iVBORw0KGgoAAAANSUhEUgAAADAAAADAAQAAAABq690zAAAAGUlEQVR42mP4DwYMo9QQpUbB0AajSXhIUwCa6P0f2OUzEwAAAABJRU5ErkJggg==";
   await app.type(editor, `![图](data:image/png;base64,${portrait})`);
   await app.press("id:tab-notes");
   await app.press("id:note-render");
   await app.waitFor("id:note-inline-png");
   const image = app.layout("id:note-inline-png")!;
-  expect(image.height).toBeGreaterThan(100);
+  expect(image.width).toBeGreaterThan(48 * 2);
+  expect(image.width).toBeLessThanOrEqual(app.layout("id:markdown-document")!.width);
   expect(image.height).toBeLessThanOrEqual(600);
   expect(Math.abs(image.height / image.width - 4)).toBeLessThan(0.05);
 });
@@ -180,20 +182,14 @@ test("the zoom ruler drags across 50 to 200 percent", async () => {
   await app.waitFor(zoomValue(200));
 });
 
-test("the eclipse menu defaults to system and switches themes outside the account menu", async () => {
-  const app = await open(".", { platform: "linux", reducedMotion: true });
-  const menu = "id:appearance-menu";
-  await app.press(menu);
-  expect(app.accessibility("id:theme-system")?.checked).toBe("true");
-  await app.press("id:theme-dark");
-  await app.press(menu);
-  expect(app.accessibility("id:theme-dark")?.checked).toBe("true");
-  await app.press("id:theme-light");
-  await app.press(menu);
-  expect(app.accessibility("id:theme-light")?.checked).toBe("true");
-  await app.press("id:theme-system");
-  await app.press(menu);
-  await app.keyboard.press("escape");
+test("the eclipse button switches directly between light and dark", async () => {
+  const app = await open(".", { platform: "linux", colorScheme: "dark", reducedMotion: true });
+  const light = "role:button[切换浅色]";
+  const dark = "role:button[切换深色]";
+  await app.press(light);
+  await app.waitFor(dark);
+  await app.press(dark);
+  await app.waitFor(light);
   expect(app.texts()).not.toContain("跟随系统");
 });
 

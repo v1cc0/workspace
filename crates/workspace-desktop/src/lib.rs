@@ -114,7 +114,7 @@ fn workspace(persist_scale: bool) -> impl IntoElement {
                         .items_center()
                         .gap(px(6.0))
                         .child(zoom.ruler())
-                        .child(ui::appearance_menu())
+                        .child(ui::appearance_toggle())
                         .child(account),
                 ),
         );

@@ -481,6 +481,7 @@ fn render_note_image(InContext(source, _): &InContext<Image, TextViewImageContex
             .into_element();
     }
     let ratio = width as f32 / height as f32;
+    let zoom = Zoom::current();
     image(ImageSrc::from(source.src.clone()).size(Size::new(px(width as f32), px(height as f32))))
         .test_id("note-inline-png")
         .label(if source.alt.is_empty() {
@@ -488,8 +489,9 @@ fn render_note_image(InContext(source, _): &InContext<Image, TextViewImageContex
         } else {
             source.alt.clone()
         })
-        .w(px((width as f32).min(600.0 * ratio)))
+        .w(move || px((600.0 * zoom.factor()).min(window().height.0 * 0.82 * ratio)))
         .max_w(relative(1.0))
+        .self_center()
         .aspect_ratio(ratio)
         .object_fit(nsh_core::ResizeMode::Contain)
         .into_element()

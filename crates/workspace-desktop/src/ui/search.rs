@@ -1,10 +1,11 @@
-use nsh_base::{PopoverEvent, popover, theme};
-use nsh_core::prelude::*;
-use nsh_shadcn::{ButtonVariant, IconName};
+use nsh_base::{PopoverEvent, button, popover, theme};
+use nsh_core::{element::AdaptiveColor, prelude::*};
+use nsh_shadcn::{IconName, icon};
 use workspace_protocol::{NOTE_PAGE_SIZE, NOTE_SEARCH_LIMIT, NotePage};
 
 use super::{
-    Zoom, action_button, assistant::ChatSearch, duration, field, notes::NoteAssistant, status_text,
+    Zoom, action_button, active_underline, assistant::ChatSearch, duration, note_field,
+    notes::NoteAssistant, status_text,
 };
 use crate::{
     account::Account,
@@ -40,8 +41,6 @@ pub(crate) fn workspace_search(
             })
             .max_h(move || px((window().height.0 - 80.0).max(80.0)))
             .rounded(move || theme().radius)
-            .border_1()
-            .border_color(move || theme().border)
             .bg(move || theme().popover)
             .shadow_md()
             .p_3()
@@ -52,17 +51,25 @@ pub(crate) fn workspace_search(
         .popup_starting_style(|s| s.opacity(0.0))
         .popup_ending_style(|s| s.opacity(0.0))
         .trigger(
-            action_button(
-                "workspace-search",
-                || "搜索笔记和对话",
-                false,
-                || false,
-                || {},
-            )
-            .variant(ButtonVariant::Outline)
-            .icon(Some(IconName::Search))
-            .h(move || px((26.0 * zoom.factor()).clamp(26.0, 40.0)))
-            .w(move || px((166.0 * zoom.factor()).min(window().width.0 * 0.56))),
+            button()
+                .test_id("workspace-search")
+                .accessibility_label("搜索笔记和对话")
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .gap_1()
+                .h(move || px((26.0 * zoom.factor()).clamp(26.0, 40.0)))
+                .w(move || px((166.0 * zoom.factor()).min(window().width.0 * 0.56)))
+                .border_b(px(2.0))
+                .border_b_color(AdaptiveColor::TRANSPARENT)
+                .focus(|s| s.border_b_color(active_underline))
+                .active(|s| s.opacity(0.8))
+                .child(
+                    icon(IconName::Search)
+                        .size(zoom.size(14.0))
+                        .accessibility_elements_hidden(true),
+                )
+                .child(text("搜索笔记和对话").text_size(zoom.size(13.0)).truncate()),
         )
         .child(dynamic(move || {
             search_panel(open, input, browser, notes, chat, account)
@@ -176,7 +183,8 @@ fn search_panel(
                 .items_center()
                 .gap_2()
                 .child(
-                    field()
+                    note_field()
+                        .bg(move || theme().popover)
                         .test_id("workspace-search-input")
                         .element_ref(&input)
                         .label("搜索笔记和助手对话")

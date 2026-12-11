@@ -4,8 +4,8 @@ use nsh_base::{h_resizable, resizable_panel, text_view, text_view::MarkdownOptio
 use nsh_core::{
     LayoutCurve, LayoutTransition,
     element::{
-        ImageSrc, ScrollEvent, Spawned, SubmitBehavior, after_render, announce_for_accessibility,
-        blocking,
+        AdaptiveColor, ImageSrc, ScrollEvent, Spawned, SubmitBehavior, after_render,
+        announce_for_accessibility, blocking,
     },
     file_dialog::{FileFilter, OpenDialog, SaveDialog},
     geometry::{Bounds, Points, Size},
@@ -16,8 +16,8 @@ use nsh_core::{
 use nsh_shadcn::{IconName, icon};
 
 use super::{
-    FAST_MS, Zoom, action_button, duration, fast_duration, input_selection_menu, menu_action,
-    notes::NoteAssistant, selection_menu, styled_menu, text_input,
+    FAST_MS, Zoom, action_button, active_underline, duration, fast_duration, input_selection_menu,
+    menu_action, notes::NoteAssistant, selection_menu, styled_menu, text_input,
 };
 #[cfg(target_os = "linux")]
 use crate::browser::BrowserAssistant;
@@ -1028,13 +1028,9 @@ fn chat(
             view()
                 .test_id("assistant-composer")
                 .flex_shrink_0()
-                .border_1()
-                .border_color(move || theme().input)
-                .rounded(move || px(theme().radius.0 * zoom.factor()))
-                .focus_within(|s| s.border_color(move || theme().ring))
-                .transition_colors()
-                .duration(duration)
-                .ease_out()
+                .border_b(px(2.0))
+                .border_b_color(AdaptiveColor::TRANSPARENT)
+                .focus_within(|s| s.border_b_color(active_underline))
                 .p(zoom.size(4.0))
                 .child(when(
                     move || pending_image.with(Option::is_some),
