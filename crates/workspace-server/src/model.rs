@@ -1,7 +1,7 @@
 use std::{
     collections::HashSet,
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use axum::{
@@ -32,6 +32,8 @@ use crate::{
 const DISABLED: ApiError = ApiError(StatusCode::SERVICE_UNAVAILABLE, "model_disabled");
 const PNG: &[u8] = b"\x89PNG\r\n\x1a\n";
 const TEXT_STREAM_BYTES: usize = 4 * 1024 * 1024;
+const ASSISTANT_RPM: usize = 6;
+const IMAGE_RPM: usize = 3;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -68,6 +70,8 @@ struct Provider {
     base: Url,
     key: String,
     model: String,
+    // shortcut: keep quota in this process, use shared state if we run more than one instance.
+    recent_requests: Mutex<Vec<Instant>>,
 }
 
 impl Provider {
@@ -95,7 +99,23 @@ impl Provider {
                 .pop_if_empty()
                 .push("");
         }
-        Ok(Self { base, key, model })
+        Ok(Self {
+            base,
+            key,
+            model,
+            recent_requests: Mutex::default(),
+        })
+    }
+
+    fn admit(&self, requests_per_minute: usize) -> ApiResult<()> {
+        let mut requests = self.recent_requests.lock().unwrap();
+        let now = Instant::now();
+        requests.retain(|started| now.duration_since(*started) < Duration::from_secs(60));
+        if requests.len() >= requests_per_minute {
+            return Err(ApiError(StatusCode::TOO_MANY_REQUESTS, "model_rate_limit"));
+        }
+        requests.push(now);
+        Ok(())
     }
 
     fn post(&self, http: &Client, route: &str) -> RequestBuilder {
@@ -221,6 +241,7 @@ async fn respond(permit: Permit, Json(input): Json<Chat>) -> ApiResult<impl Into
         .post(&providers.http, "responses")
         .header("accept", "text/event-stream")
         .json(&payload);
+    provider.admit(ASSISTANT_RPM)?;
     Ok(sse(async_stream::try_stream! {
         let _permit = permit;
         let response = send(request).await?;
@@ -286,6 +307,7 @@ async fn image(permit: Permit, Json(input): Json<Image>) -> ApiResult<impl IntoR
     } else {
         provider.post(&providers.http, "images/generations").json(&json!({"model":provider.model,"prompt":input.prompt,"n":1,"size":size,"output_format":"png"}))
     };
+    provider.admit(IMAGE_RPM)?;
     Ok(sse(async_stream::try_stream! {
         let _permit = permit;
         let mut response = send(request).await?;
@@ -557,10 +579,9 @@ mod tests {
         let origin = Url::parse(&format!("http://{}/", listener.local_addr()?))?;
         let mut app = App::new(db, origin.clone(), origin.clone())?;
         app.models = Some(models);
-        let server =
-            tokio::spawn(
-                async move { axum::serve(listener, Arc::new(app).routes()).await.unwrap() },
-            );
+        let app = Arc::new(app);
+        let router = app.clone().routes();
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
         let client = Client::builder()
             .no_proxy()
             .timeout(Duration::from_secs(5))
@@ -593,6 +614,9 @@ mod tests {
                 "denied by provider",
                 ["workspace.error", "provider_unauthorized"],
             ),
+            (OTHER, "write a note", ["hello", "render_note"]),
+            (TOKEN, "write a note", ["hello", "render_note"]),
+            (OTHER, "write a note", ["hello", "render_note"]),
         ] {
             let result = post(wire::RESPOND_PATH)
                 .bearer_auth(token)
@@ -605,16 +629,27 @@ mod tests {
             assert!(expected.iter().all(|value| result.contains(value)));
             assert!(!result.contains("sensitive upstream"));
         }
-        for (prompt, ratio, png) in [
-            ("a cat", ImageRatio::LandscapeSixteenNine, None),
+        let text_request = || {
+            post(wire::RESPOND_PATH)
+                .bearer_auth(TOKEN)
+                .json(&chat("write a note"))
+        };
+        let limited = text_request().send().await?;
+        assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(limited.json::<Value>().await?["error"], "model_rate_limit");
+
+        for (token, prompt, ratio, png) in [
+            (OTHER, "a cat", ImageRatio::LandscapeSixteenNine, None),
             (
+                TOKEN,
                 "change the background",
                 ImageRatio::PortraitNineSixteen,
                 Some(PNG_DATA.into()),
             ),
+            (OTHER, "a cat", ImageRatio::LandscapeSixteenNine, None),
         ] {
             let result = post(wire::IMAGE_PATH)
-                .bearer_auth(OTHER)
+                .bearer_auth(token)
                 .json(&Image {
                     prompt: prompt.into(),
                     ratio,
@@ -626,6 +661,25 @@ mod tests {
                 .await?;
             assert!(result.contains("workspace.image") && result.contains(PNG_DATA));
         }
+        let limited = post(wire::IMAGE_PATH)
+            .bearer_auth(TOKEN)
+            .json(&Image {
+                prompt: "a cat".into(),
+                ratio: ImageRatio::LandscapeSixteenNine,
+                png: None,
+            })
+            .send()
+            .await?;
+        assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(limited.json::<Value>().await?["error"], "model_rate_limit");
+
+        let (assistant, _) = app.models.as_ref().unwrap().assistant.as_ref().unwrap();
+        assistant.recent_requests.lock().unwrap()[0] -= Duration::from_secs(60);
+        assert!(text_request().send().await?.text().await?.contains("hello"));
+        assert_eq!(
+            text_request().send().await?.status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
         assert_eq!(
             post("/v1/auth/logout")
                 .bearer_auth(TOKEN)
