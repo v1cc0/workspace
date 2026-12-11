@@ -117,9 +117,10 @@ test("notes enlarge a small embedded PNG without cropping it", async () => {
   await app.press("id:note-render");
   await app.waitFor("id:note-inline-png");
   const image = app.layout("id:note-inline-png")!;
+  const preview = app.layout("id:markdown-document")!;
   expect(image.width).toBeGreaterThan(48 * 2);
-  expect(image.width).toBeLessThanOrEqual(app.layout("id:markdown-document")!.width);
-  expect(image.height).toBeLessThanOrEqual(600);
+  expect(image.width).toBeLessThanOrEqual(preview.width);
+  expect(image.height).toBeLessThanOrEqual(app.window("main").state()!.contentBounds.size.height);
   expect(Math.abs(image.height / image.width - 4)).toBeLessThan(0.05);
 });
 
@@ -139,7 +140,8 @@ test("notes render on demand and return to the unchanged Markdown source", async
   await app.waitUntil(() => app.count("id:mermaid-diagram") === 2);
   await app.waitFor("无法渲染 Mermaid 图表，请检查源码。");
   await app.waitFor("invalid diagram");
-  await app.waitFor("[图片预览已关闭]");
+  await app.waitFor("[需连接隧道才能加载外链图片]");
+  expect(app.shows("id:note-remote-image")).toBe(false);
   expect(app.shows(editor)).toBe(false);
   await app.press("id:tab-notes");
   await app.waitFor("text:返回编辑原文");

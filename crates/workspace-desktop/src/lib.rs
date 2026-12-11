@@ -8,6 +8,7 @@ pub mod browser;
 mod config;
 mod local_db;
 mod note_file;
+mod note_image;
 mod note_outbox;
 mod note_pdf;
 #[doc(hidden)]

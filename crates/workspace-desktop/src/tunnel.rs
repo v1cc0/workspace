@@ -57,7 +57,7 @@ impl LocalTunnel {
         )
     }
 
-    pub fn http_proxy(&self) -> Option<Proxy> {
+    fn http_proxy(&self) -> Option<(u64, Proxy)> {
         let (generation, connection) = self.state.snapshot();
         if connection?.close_reason().is_some() {
             return None;
@@ -65,7 +65,7 @@ impl LocalTunnel {
         let password = crate::proxy::session_password(&self.secret, generation);
         Proxy::all(format!("http://{}", self.address))
             .ok()
-            .map(|proxy| proxy.basic_auth(crate::proxy::USER, &password))
+            .map(|proxy| (generation, proxy.basic_auth(crate::proxy::USER, &password)))
     }
 }
 
@@ -98,6 +98,11 @@ pub(crate) fn status() -> TunnelStatus {
 
 pub(crate) fn connected() -> bool {
     generation().is_some()
+}
+
+pub(crate) fn http_client() -> Option<(u64, reqwest::ClientBuilder)> {
+    let (generation, proxy) = local().ok()?.http_proxy()?;
+    Some((generation, reqwest::Client::builder().proxy(proxy)))
 }
 
 pub(crate) fn generation() -> Option<u64> {

@@ -511,32 +511,59 @@ pub(crate) async fn stream(
     request(&client, credentials, tab, history, page_text, pdf, output).await
 }
 
-pub(crate) async fn generate(prompt: &str, ratio: ImageRatio) -> Result<GeneratedImage, Error> {
+pub(crate) async fn generate(
+    prompt: &str,
+    ratio: ImageRatio,
+    source: Option<&GeneratedImage>,
+) -> Result<GeneratedImage, Error> {
     let cwd = std::env::current_dir().map_err(|_| Error::ImageConfiguration)?;
     let credentials = Credentials::load(&cwd, true).map_err(|_| Error::ImageConfiguration)?;
     let client = tunneled_client()?
         .read_timeout(Duration::from_secs(240))
         .build()
         .map_err(|_| Error::Network)?;
-    request_image(&client, credentials, prompt, ratio).await
+    request_image(&client, credentials, prompt, ratio, source).await
 }
 
 async fn request_image(
     client: &Client,
-    credentials: Credentials,
+    mut credentials: Credentials,
     prompt: &str,
     ratio: ImageRatio,
+    source: Option<&GeneratedImage>,
 ) -> Result<GeneratedImage, Error> {
     const LIMIT: usize = 24 * 1024 * 1024;
-    let response = client
-        .post(credentials.url)
-        .bearer_auth(credentials.key)
-        .json(
+    if source.is_some() {
+        credentials
+            .url
+            .path_segments_mut()
+            .map_err(|_| Error::ImageConfiguration)?
+            .pop()
+            .push("edits");
+    }
+    let request = client.post(credentials.url).bearer_auth(credentials.key);
+    let request = match source {
+        Some(source) => {
+            use reqwest::multipart::{Form, Part};
+            let png = Part::bytes(source.bytes.to_vec())
+                .file_name("source.png")
+                .mime_str("image/png")
+                .map_err(|_| Error::ImageConfiguration)?;
+            request.multipart(
+                Form::new()
+                    .text("model", credentials.model)
+                    .text("prompt", prompt.to_owned())
+                    .text("n", "1")
+                    .text("size", ratio.size())
+                    .text("output_format", "png")
+                    .part("image", png),
+            )
+        }
+        None => request.json(
             &json!({"model": credentials.model, "prompt": prompt, "n": 1, "size": ratio.size(), "output_format": "png"}),
-        )
-        .send()
-        .await
-        .map_err(|_| Error::Network)?;
+        ),
+    };
+    let response = request.send().await.map_err(|_| Error::Network)?;
     check_status(response.status())?;
 
     let mut stream = response.bytes_stream();
@@ -566,12 +593,8 @@ fn check_status(status: StatusCode) -> Result<(), Error> {
 }
 
 fn tunneled_client() -> Result<ClientBuilder, Error> {
-    let proxy = tunnel::local()
-        .ok()
-        .and_then(tunnel::LocalTunnel::http_proxy)
-        .ok_or_else(|| Error::Tunnel(tunnel::status()))?;
-    Ok(Client::builder()
-        .proxy(proxy)
+    let (_, client) = tunnel::http_client().ok_or_else(|| Error::Tunnel(tunnel::status()))?;
+    Ok(client
         .redirect(Policy::none())
         .connect_timeout(Duration::from_secs(10))
         .read_timeout(Duration::from_secs(90))
@@ -912,6 +935,23 @@ mod tests {
                     json!({"model":"image-model", "prompt":"一只猫", "n":1, "size":"1536x864", "output_format":"png"})
                 );
                 Json(json!({"data":[{"b64_json":PNG}]}))
+            }))
+            .route("/custom/v1/images/edits", post(|headers: HeaderMap, body: axum::body::Bytes| async move {
+                assert_eq!(headers["authorization"], "Bearer image-key");
+                assert!(headers["content-type"].to_str().unwrap().starts_with("multipart/form-data; boundary="));
+                let parts = String::from_utf8_lossy(&body);
+                for field in [
+                    "name=\"model\"\r\n\r\nimage-model\r\n",
+                    "name=\"prompt\"\r\n\r\n换成星空背景\r\n",
+                    "name=\"size\"\r\n\r\n864x1536\r\n",
+                    "name=\"output_format\"\r\n\r\npng\r\n",
+                    "name=\"image\"; filename=\"source.png\"\r\nContent-Type: image/png\r\n",
+                ] {
+                    assert!(parts.contains(field), "missing multipart field: {field:?}");
+                }
+                let png = STANDARD.decode(PNG).unwrap();
+                assert!(body.windows(png.len()).any(|part| part == png));
+                Json(json!({"data":[{"b64_json":PNG}]}))
             }));
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("fixture.PDF");
@@ -965,9 +1005,20 @@ mod tests {
             config(true)?,
             "一只猫",
             ImageRatio::LandscapeSixteenNine,
+            None,
         )
         .await
         .unwrap();
+        let edited = request_image(
+            &client,
+            config(true)?,
+            "换成星空背景",
+            ImageRatio::PortraitNineSixteen,
+            Some(&image),
+        )
+        .await
+        .unwrap();
+        assert_eq!(edited.bytes, image.bytes);
         assert_eq!((image.width, image.height), (1, 1));
         assert_eq!(&*image.bytes, STANDARD.decode(PNG)?);
         assert!(image.note_markdown(1024).is_some());
@@ -981,7 +1032,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn https_stream_uses_quic_and_fails_closed_on_disconnect() -> anyhow::Result<()> {
+    async fn assistant_and_note_images_use_quic_and_fail_closed_on_disconnect() -> anyhow::Result<()>
+    {
+        const GIF: &str = "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
         use std::sync::Arc;
         use tokio::{
             io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -1029,12 +1082,12 @@ mod tests {
                 assert!(head.starts_with("post /v1/responses http/1.1\r\n"));
                 assert!(head.contains("\r\nauthorization: bearer fixture-key\r\n"));
                 assert!(!head.contains("proxy-authorization:"));
-                let size: usize = head
+                let body_size: usize = head
                     .lines()
                     .find_map(|line| line.strip_prefix("content-length: "))
                     .unwrap()
                     .parse()?;
-                let mut body = vec![0; size];
+                let mut body = vec![0; body_size];
                 socket.read_exact(&mut body).await?;
                 assert_eq!(
                     serde_json::from_slice::<Value>(&body)?["input"][0]["content"],
@@ -1043,6 +1096,30 @@ mod tests {
                 let sse = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"via QUIC\"}\n\ndata: {\"type\":\"response.completed\"}\n\n";
                 socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{sse}", sse.len()).as_bytes()).await?;
                 socket.shutdown().await?;
+
+                let (mut send, mut recv) = connection.accept_bi().await?;
+                recv.read_exact(&mut size).await?;
+                let mut data = vec![0; u16::from_be_bytes(size).into()];
+                recv.read_exact(&mut data).await?;
+                assert_eq!(data, b"images.fixture.invalid:80");
+                send.write_all(&[workspace_protocol::OK]).await?;
+                let mut recv = BufReader::new(recv);
+                let mut head = String::new();
+                while recv.read_line(&mut head).await? > 0 && !head.ends_with("\r\n\r\n") {}
+                let head = head.to_ascii_lowercase();
+                assert!(head.starts_with("get /preview.gif http/1.1\r\n"));
+                for header in [
+                    "proxy-authorization:",
+                    "authorization:",
+                    "referer:",
+                    "cookie:",
+                ] {
+                    assert!(!head.contains(header));
+                }
+                let gif = STANDARD.decode(GIF)?;
+                send.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: image/gif\r\nConnection: close\r\nContent-Length: {}\r\n\r\n", gif.len()).as_bytes()).await?;
+                send.write_all(&gif).await?;
+                send.finish()?;
                 Ok::<_, anyhow::Error>(connection)
             }
         });
@@ -1085,11 +1162,22 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(1);
         assert_eq!(timeout(deadline, send(tx)).await?, Ok(None));
         assert_eq!(rx.recv().await.as_deref(), Some("via QUIC"));
+        let url =
+            crate::note_image::remote_url("http://images.fixture.invalid/preview.gif").unwrap();
+        let generation = tunnel::generation().unwrap();
+        let (src, size) = timeout(deadline, crate::note_image::load(url.clone(), generation))
+            .await?
+            .unwrap();
+        assert_eq!(
+            (src, size),
+            (format!("data:image/gif;base64,{GIF}"), (1.0, 1.0))
+        );
         let relay_connection = timeout(deadline, relay).await???;
         relay_connection.close(0_u32.into(), b"fixture disconnected");
         timeout(deadline, connection.closed()).await?;
 
         assert!(matches!(tunneled_client(), Err(Error::Tunnel(_))));
+        assert!(crate::note_image::load(url, generation).await.is_err());
         let (tx, _) = mpsc::channel(1);
         assert_eq!(timeout(deadline, send(tx)).await?, Err(Error::Network));
         assert!(

@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use base64::{Engine, engine::general_purpose::STANDARD};
 use mermaid_rs_renderer::{RenderOptions, Theme};
 use nsh_base::{
@@ -19,7 +21,7 @@ use super::{
     Feedback, Zoom, input_selection_menu, menu_action_icon, note_field, note_files::NoteFiles,
     note_picker, selection_menu, status_text, title_field, vim,
 };
-use crate::{account::Account, assistant::Action};
+use crate::{account::Account, assistant::Action, note_image, tunnel};
 
 const NOTE_TEXT_SIZE: f32 = 15.0;
 
@@ -390,6 +392,10 @@ pub(crate) fn notes(
         .child(when(
             move || rendered.get(),
             move || {
+                let generation = signal(tunnel::generation());
+                set_interval(Duration::from_millis(500), move || {
+                    generation.set(tunnel::generation());
+                });
                 scroll()
                     .test_id("markdown-document")
                     .label("Markdown 预览")
@@ -398,13 +404,17 @@ pub(crate) fn notes(
                     .flex_1()
                     .min_h_0()
                     .p(zoom.size(8.0))
-                    .child(dynamic(move || preview(draft.get(), assistant)))
+                    .child(dynamic(move || preview(draft.get(), assistant, generation)))
             },
         ));
     (page, actions, title, move || files.feedback(), assistant)
 }
 
-fn preview(markdown: String, notes: NoteAssistant) -> impl IntoElement {
+fn preview(
+    markdown: String,
+    notes: NoteAssistant,
+    generation: Signal<Option<u64>>,
+) -> impl IntoElement {
     let zoom = Zoom::current();
     let selection = signal(SharedString::default());
     let document = text_view()
@@ -439,7 +449,11 @@ fn preview(markdown: String, notes: NoteAssistant) -> impl IntoElement {
         .markdown(markdown)
         .extensions(vec![MarkdownExtension::language("mermaid", "mermaid")])
         .render_custom(|node: &CustomNode| mermaid_preview(node.text.clone()))
-        .render_image(render_note_image)
+        .render_image(
+            move |InContext(source, _): &InContext<Image, TextViewImageContext>| {
+                render_note_image(source, generation)
+            },
+        )
         .w_full()
         .text_color(move || theme().foreground);
     selection_menu(
@@ -449,52 +463,80 @@ fn preview(markdown: String, notes: NoteAssistant) -> impl IntoElement {
     )
 }
 
-fn render_note_image(InContext(source, _): &InContext<Image, TextViewImageContext>) -> AnyElement {
+fn render_note_image(source: &Image, generation: Signal<Option<u64>>) -> AnyElement {
+    let label: SharedString = if source.alt.is_empty() {
+        "笔记图片".into()
+    } else {
+        source.alt.clone().into()
+    };
+    if let Some(url) = note_image::remote_url(&source.src) {
+        let loaded = resource(
+            move || generation.get().map(|g| (url.clone(), g)),
+            |(url, g), _| async move {
+                note_image::load(url, g)
+                    .await
+                    .map(|(src, size)| (g, src, size))
+            },
+        );
+        let decode_failed = signal(None::<u64>);
+        return dynamic(move || {
+            let Some(current) = generation.get() else {
+                return image_status("[需连接隧道才能加载外链图片]");
+            };
+            if !loaded.loading()
+                && (loaded.error().is_some() || decode_failed.get() == Some(current))
+            {
+                return image_status("[无法加载外链图片]");
+            }
+            if let Some((g, src, size)) = loaded.get().filter(|(g, ..)| *g == current) {
+                return note_picture(src.into(), size, label.clone())
+                    .test_id("note-remote-image")
+                    .on_error(move |_: &str| decode_failed.set(Some(g)))
+                    .into_element();
+            }
+            image_status("[正在加载外链图片…]")
+        })
+        .into_element();
+    }
     let Some(encoded) = source.src.strip_prefix("data:image/png;base64,") else {
-        return text("[图片预览已关闭]")
-            .text_color(move || theme().muted_foreground)
-            .into_element();
+        return image_status("[不支持此图片地址]");
     };
     if encoded.len() > workspace_protocol::NOTE_MARKDOWN_LIMIT * 4 / 3 + 4 {
-        return text("[图片超过笔记预览上限]")
-            .text_color(move || theme().muted_foreground)
-            .into_element();
+        return image_status("[图片超过笔记预览上限]");
     }
-    let Ok(bytes) = STANDARD.decode(encoded) else {
-        return text("[PNG 无法预览]")
-            .text_color(move || theme().muted_foreground)
-            .into_element();
+    let Some(size) = STANDARD
+        .decode(encoded)
+        .ok()
+        .filter(|bytes| bytes.starts_with(b"\x89PNG\r\n\x1a\n"))
+        .and_then(|bytes| note_image::dimensions(&bytes))
+    else {
+        return image_status("[PNG 无法预览]");
     };
-    let Some(size) = nsh_core::picker::image_size(&bytes) else {
-        return text("[PNG 无法预览]")
-            .text_color(move || theme().muted_foreground)
-            .into_element();
-    };
-    let (width, height) = (size.width.0, size.height.0);
-    if !bytes.starts_with(b"\x89PNG\r\n\x1a\n")
-        || !(1..=4096).contains(&width)
-        || !(1..=4096).contains(&height)
-        || i64::from(width) * i64::from(height) > 16_777_216
-    {
-        return text("[PNG 无法预览]")
-            .text_color(move || theme().muted_foreground)
-            .into_element();
-    }
-    let ratio = width as f32 / height as f32;
-    let zoom = Zoom::current();
-    image(ImageSrc::from(source.src.clone()).size(Size::new(px(width as f32), px(height as f32))))
+    note_picture(source.src.clone().into(), size, label)
         .test_id("note-inline-png")
-        .label(if source.alt.is_empty() {
-            "笔记中的 PNG".into()
-        } else {
-            source.alt.clone()
-        })
+        .into_element()
+}
+
+fn image_status(message: &'static str) -> AnyElement {
+    text(message)
+        .text_color(move || theme().muted_foreground)
+        .into_element()
+}
+
+fn note_picture(
+    src: ImageSrc,
+    (width, height): (f32, f32),
+    label: SharedString,
+) -> nsh_core::element::Image {
+    let ratio = width / height;
+    let zoom = Zoom::current();
+    image(src.size(Size::new(px(width), px(height))))
+        .label(label)
         .w(move || px((600.0 * zoom.factor()).min(window().height.0 * 0.82 * ratio)))
         .max_w(relative(1.0))
         .self_center()
         .aspect_ratio(ratio)
         .object_fit(nsh_core::ResizeMode::Contain)
-        .into_element()
 }
 
 fn mermaid_preview(source: String) -> impl IntoElement {

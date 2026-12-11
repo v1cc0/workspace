@@ -1,0 +1,160 @@
+use std::time::Duration;
+
+use base64::{Engine, engine::general_purpose::STANDARD};
+use reqwest::{Client, Url, redirect::Policy};
+use tokio::sync::Semaphore;
+
+use crate::{
+    session::{self, Error},
+    tunnel,
+};
+
+const MAX_BYTES: usize = 8 * 1024 * 1024;
+static DOWNLOADS: Semaphore = Semaphore::const_new(4);
+
+pub(crate) fn remote_url(src: &str) -> Option<Url> {
+    let mut url = Url::parse(src).ok()?;
+    if !allowed_url(&url) {
+        return None;
+    }
+    url.set_fragment(None);
+    Some(url)
+}
+
+fn allowed_url(url: &Url) -> bool {
+    matches!(
+        (url.scheme(), url.port_or_known_default()),
+        ("https", Some(443)) | ("http", Some(80))
+    ) && url.host().is_some()
+        && url.username().is_empty()
+        && url.password().is_none()
+}
+
+pub(crate) async fn load(url: Url, generation: u64) -> Result<(String, (f32, f32)), Error> {
+    session::network(async move {
+        let _slot = DOWNLOADS.acquire().await.map_err(|_| Error::Unavailable)?;
+        let (current, client) = tunnel::http_client().ok_or(Error::Unavailable)?;
+        if current != generation {
+            return Err(Error::Unavailable);
+        }
+        let client = client
+            .referer(false)
+            .redirect(Policy::custom(|redirect| {
+                let downgrade = redirect.url().scheme() == "http"
+                    && redirect
+                        .previous()
+                        .last()
+                        .is_some_and(|url| url.scheme() == "https");
+                if redirect.previous().len() <= 5 && allowed_url(redirect.url()) && !downgrade {
+                    redirect.follow()
+                } else {
+                    redirect.stop()
+                }
+            }))
+            .timeout(Duration::from_secs(20))
+            .build()
+            .map_err(|_| Error::Unavailable)?;
+        download(&client, url).await.map_err(|_| Error::Unavailable)
+    })
+    .await
+}
+
+async fn download(client: &Client, url: Url) -> Result<(String, (f32, f32)), ()> {
+    let mut response = client.get(url).send().await.map_err(|_| ())?;
+    if !response.status().is_success()
+        || response
+            .content_length()
+            .is_some_and(|size| size > MAX_BYTES as u64)
+    {
+        return Err(());
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| ())? {
+        if chunk.len() > MAX_BYTES - bytes.len() {
+            return Err(());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    // Only decode raster formats that cannot include external resources or scripts.
+    let mime @ ("image/png" | "image/jpeg" | "image/gif" | "image/webp") =
+        nsh_core::picker::sniff(&bytes).ok_or(())?
+    else {
+        return Err(());
+    };
+    let size = dimensions(&bytes).ok_or(())?;
+    Ok((
+        format!("data:{mime};base64,{}", STANDARD.encode(bytes)),
+        size,
+    ))
+}
+
+pub(crate) fn dimensions(bytes: &[u8]) -> Option<(f32, f32)> {
+    let size = nsh_core::picker::image_size(bytes)?;
+    let (width, height) = (size.width.0, size.height.0);
+    ((1..=4096).contains(&width) && (1..=4096).contains(&height))
+        .then_some((width as f32, height as f32))
+}
+
+#[test]
+fn remote_note_image_accepts_only_http_and_https_on_their_default_ports() {
+    assert!(
+        remote_url("https://example.com/image.gif?version=1#fragment")
+            .is_some_and(|url| url.fragment().is_none())
+    );
+    assert!(remote_url("http://example.com/p.png").is_some());
+    for url in [
+        "file:///tmp/image.png",
+        "//example.com/p.png",
+        "http://example.com:443/p.png",
+        "https://example.com:8443/p.png",
+        "https://user:pass@example.com/p.png",
+    ] {
+        assert!(remote_url(url).is_none());
+    }
+}
+
+#[tokio::test]
+async fn note_image_rejects_non_images_and_oversized_streams() -> anyhow::Result<()> {
+    use axum::{
+        Router,
+        body::{Body, Bytes},
+        routing::get,
+    };
+
+    let fixture = Router::new()
+        .route(
+            "/html",
+            get(|| async { ([("content-type", "image/png")], "<html>Not an image</html>") }),
+        )
+        .route(
+            "/large",
+            get(|| async {
+                let mut block = vec![0; MAX_BYTES / 8];
+                // Valid GIF header: without the byte limit, the header checks would accept it.
+                let gif = STANDARD
+                    .decode("R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7")
+                    .unwrap();
+                block[..gif.len()].copy_from_slice(&gif);
+                let block = Bytes::from(block);
+                Body::from_stream(futures_util::stream::iter(
+                    (0..9).map(move |_| Ok::<_, std::io::Error>(block.clone())),
+                ))
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let server = tokio::spawn(async move { axum::serve(listener, fixture).await.unwrap() });
+    let client = Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()?;
+    for path in ["html", "large"] {
+        assert!(
+            download(&client, Url::parse(&format!("http://{address}/{path}"))?)
+                .await
+                .is_err()
+        );
+    }
+    server.abort();
+    Ok(())
+}

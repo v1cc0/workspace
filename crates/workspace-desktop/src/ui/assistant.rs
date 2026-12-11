@@ -546,10 +546,10 @@ fn chat(
         }
         let tab = active_tab();
         let attachment = pdf.get_untracked();
-        let prompt_image = if mode == SendMode::Chat {
-            pending_image.get_untracked()
-        } else {
-            None
+        let prompt_image = match mode {
+            SendMode::Chat | SendMode::Image(_) => pending_image.get_untracked(),
+            #[cfg(target_os = "linux")]
+            SendMode::Page => None,
         };
         if attachment.is_some()
             && (mode != SendMode::Chat || tab != Tab::Notes || prompt_image.is_some())
@@ -558,7 +558,9 @@ fn chat(
         }
         let mut prompt = draft.with_untracked(|value| value.trim().to_owned());
         if prompt.is_empty() {
-            if attachment.is_none() && prompt_image.is_none() {
+            if matches!(mode, SendMode::Image(_))
+                || (attachment.is_none() && prompt_image.is_none())
+            {
                 return;
             }
             prompt = if prompt_image.is_some() {
@@ -598,14 +600,12 @@ fn chat(
             turns.push(Turn {
                 prompt: prompt.clone().into(),
                 reply: SharedString::default(),
-                status: Some(if matches!(mode, SendMode::Image(_)) {
-                    "正在生成图片…"
-                } else if attachment.is_some() {
-                    "正在总结 PDF…"
-                } else if share_page {
-                    "正在读取网页…"
-                } else {
-                    "正在等待回复…"
+                status: Some(match mode {
+                    SendMode::Image(_) if prompt_image.is_some() => "正在修改图片…",
+                    SendMode::Image(_) => "正在生成图片…",
+                    _ if attachment.is_some() => "正在总结 PDF…",
+                    _ if share_page => "正在读取网页…",
+                    _ => "正在等待回复…",
                 }),
                 tab,
                 shared_page: false,
@@ -649,7 +649,7 @@ fn chat(
             if let SendMode::Image(ratio) = mode {
                 let request_prompt = prompt.clone();
                 let result = crate::session::network(async move {
-                    Ok(assistant::generate(&request_prompt, ratio).await)
+                    Ok(assistant::generate(&request_prompt, ratio, prompt_image.as_ref()).await)
                 })
                 .await
                 .unwrap_or(Err(assistant::Error::Network));
@@ -659,6 +659,7 @@ fn chat(
                         complete().await;
                     }
                     Err(error) => {
+                        restore_attachment();
                         if draft.with_untracked(String::is_empty) {
                             draft.set(prompt);
                         }
@@ -1149,7 +1150,7 @@ fn chat(
                             ).icon(Some(IconName::Paperclip)).px(zoom.size(6.0)).h(toolbar_button_height),
                         ))
                         .child({
-                            let disabled = move || busy.get() || loading.get() || picking.get() || pdf.with(Option::is_some) || pending_image.with(Option::is_some) || draft.with(|value| value.trim().is_empty());
+                            let disabled = move || busy.get() || loading.get() || picking.get() || pdf.with(Option::is_some) || draft.with(|value| value.trim().is_empty());
                             styled_menu(Align::End)
                                 .placement(Placement::Top)
                                 .trigger(
@@ -1308,7 +1309,9 @@ fn generated_image(
             move || {
                 pending_image.set(Some(chat_image.clone()));
                 input.focus();
-                saved.set(Some("图片已加入聊天草稿；点击发送后才会上传。"));
+                saved.set(Some(
+                    "图片已加到草稿；可发送给助手，也可用「生成图片」修改它。",
+                ));
             },
         ))
         .child(action_button(
