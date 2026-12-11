@@ -311,23 +311,16 @@ impl Account {
         if !open_url(flow.login_url.as_str()).await {
             return Err(Error::Browser);
         }
-        let interval = Duration::from_secs(flow.interval);
-        let token = loop {
-            if Instant::now() >= deadline {
-                return Err(Error::Expired);
-            }
-            let (worker, flow, verifier) = (api.clone(), flow.clone(), verifier.clone());
-            if let Some(session) =
-                network(async move { worker.poll(&flow, &verifier).await }).await?
-            {
-                break session.token;
-            }
-            timer(interval).await;
-        };
+        let worker = api.clone();
+        let session =
+            network(async move { worker.wait_for_session(&flow, &verifier, deadline).await })
+                .await?;
+        let token = session.token;
         self.status.set(Status::Busy("正在确认 GitHub 账号…"));
         let worker = api.clone();
         let candidate = token.clone();
-        let (profile, transport) = network(async move { worker.user(&candidate).await }).await?;
+        let (profile, transport) =
+            network(async move { worker.confirm_login(&candidate).await }).await?;
         self.status
             .set(Status::Busy("正在保存登录。如系统要求，请解锁钥匙串。"));
         let save_result = api.save(token.clone()).await;

@@ -49,6 +49,8 @@ async fn github_flow_is_bound_to_workspace_and_verifier() {
     let origin = format!("http://{}", listener.local_addr().unwrap());
     let api = Api::new(&origin).unwrap();
     let challenge = Arc::new(Mutex::new(String::new()));
+    let exchange_outage = Arc::new(AtomicBool::new(true));
+    let profile_outage = Arc::new(AtomicBool::new(true));
     let mock = Router::new()
         .route("/v1/auth/flows", post(move |State(challenge): State<Arc<Mutex<String>>>, Json(body): Json<serde_json::Value>| {
             let origin = origin.clone();
@@ -57,28 +59,45 @@ async fn github_flow_is_bound_to_workspace_and_verifier() {
                 (StatusCode::CREATED, Json(json!({"flow_id": ID, "login_url": format!("{origin}{START}?flow_id={ID}"), "expires_in": 300, "interval": 2})))
             }
         }))
-        .route("/v1/auth/flows/{id}/exchange", post(|State(challenge): State<Arc<Mutex<String>>>, Json(body): Json<serde_json::Value>| async move {
-            let verifier = body["verifier"].as_str().unwrap();
-            if URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes())) == *challenge.lock().unwrap() {
-                (StatusCode::OK, Json(json!({"token": TOKEN})))
-            } else {
-                (StatusCode::ACCEPTED, Json(json!({"status": "pending"})))
+        .route("/v1/auth/flows/{id}/exchange", post(move |State(challenge): State<Arc<Mutex<String>>>, Json(body): Json<serde_json::Value>| {
+            let outage = exchange_outage.clone();
+            async move {
+                let verifier = body["verifier"].as_str().unwrap();
+                if URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes())) != *challenge.lock().unwrap() {
+                    (StatusCode::ACCEPTED, Json(json!({"status": "pending"})))
+                } else if outage.swap(false, Ordering::SeqCst) {
+                    (StatusCode::SERVICE_UNAVAILABLE, Json(json!({})))
+                } else {
+                    (StatusCode::OK, Json(json!({"token": TOKEN})))
+                }
             }
         }))
-        .route("/v1/me", get(|headers: HeaderMap| async move {
-            if headers.get("authorization").is_some_and(|value| value == format!("Bearer {TOKEN}").as_str()) {
-                (StatusCode::OK, Json(json!({"id": 42, "login": "octocat", "tunnel": {"version": 1, "endpoint": "tunnel.example.org:4433", "server_name": "tunnel.example.org"}})))
-            } else {
-                (StatusCode::UNAUTHORIZED, Json(json!({})))
+        .route("/v1/me", get(move |headers: HeaderMap| {
+            let outage = profile_outage.clone();
+            async move {
+                if !headers.get("authorization").is_some_and(|value| value == format!("Bearer {TOKEN}").as_str()) {
+                    (StatusCode::UNAUTHORIZED, Json(json!({})))
+                } else if outage.swap(false, Ordering::SeqCst) {
+                    (StatusCode::SERVICE_UNAVAILABLE, Json(json!({})))
+                } else {
+                    (StatusCode::OK, Json(json!({"id": 42, "login": "octocat", "tunnel": {"version": 1, "endpoint": "tunnel.example.org:4433", "server_name": "tunnel.example.org"}})))
+                }
             }
         }))
         .route("/v1/auth/logout", post(|| async { StatusCode::NO_CONTENT }))
         .with_state(challenge);
     let server = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
     let (flow, verifier) = api.start().await.unwrap();
-    assert!(api.poll(&flow, ID).await.unwrap().is_none());
-    let session = api.poll(&flow, &verifier).await.unwrap().unwrap();
-    let (profile, tunnel) = api.user(&session.token).await.unwrap();
+    assert!(matches!(
+        api.wait_for_session(&flow, ID, Instant::now() + Duration::from_millis(100))
+            .await,
+        Err(Error::Expired)
+    ));
+    let session = api
+        .wait_for_session(&flow, &verifier, Instant::now() + Duration::from_secs(8))
+        .await
+        .unwrap();
+    let (profile, tunnel) = api.confirm_login(&session.token).await.unwrap();
     assert_eq!(profile.login, "octocat");
     assert_eq!(tunnel.unwrap().endpoint, "tunnel.example.org:4433");
     assert_eq!(api.user(ID).await, Err(Error::Unauthorized));

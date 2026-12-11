@@ -1,4 +1,8 @@
-use std::{future::Future, sync::LazyLock, time::Duration};
+use std::{
+    future::Future,
+    sync::LazyLock,
+    time::{Duration, Instant},
+};
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use reqwest::{Client, RequestBuilder, StatusCode, Url};
@@ -271,7 +275,28 @@ impl Api {
         Ok((flow, verifier))
     }
 
-    pub async fn poll(&self, flow: &Flow, verifier: &str) -> Result<Option<Session>, Error> {
+    pub(crate) async fn wait_for_session(
+        &self,
+        flow: &Flow,
+        verifier: &str,
+        deadline: Instant,
+    ) -> Result<Session, Error> {
+        tokio::time::timeout_at(deadline.into(), async {
+            loop {
+                match self.poll(flow, verifier).await {
+                    Ok(Some(session)) => return Ok(session),
+                    Ok(None) | Err(Error::Unavailable) => {
+                        tokio::time::sleep(Duration::from_secs(flow.interval)).await;
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+        })
+        .await
+        .unwrap_or(Err(Error::Expired))
+    }
+
+    async fn poll(&self, flow: &Flow, verifier: &str) -> Result<Option<Session>, Error> {
         let response = self
             .client
             .post(self.url(&format!("/v1/auth/flows/{}/exchange", flow.flow_id)))
@@ -287,6 +312,19 @@ impl Api {
             return Err(Error::InvalidResponse);
         }
         Ok(Some(session))
+    }
+
+    pub(crate) async fn confirm_login(
+        &self,
+        token: &str,
+    ) -> Result<(Profile, Option<workspace_protocol::TunnelConfig>), Error> {
+        match self.user(token).await {
+            Err(Error::Unavailable) => {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                self.user(token).await
+            }
+            result => result,
+        }
     }
 
     pub async fn user(
