@@ -46,7 +46,9 @@ certificate = "fullchain.pem"
 private_key = "privkey.pem"
 ```
 
-`listen` 是服务监听的 UDP 地址。`endpoint` 必须能从桌面访问，`server_name` 必须与证书匹配。桌面默认用系统信任库验证证书。证书和私钥可使用绝对路径，也可相对于服务端配置目录。部署时开放相应 UDP 端口，证书续期后重启服务。
+`listen` 是服务监听的 UDP 地址。`endpoint` 必须能从桌面访问，`server_name` 必须与证书匹配。如果登录域名通过 Cloudflare 代理，请用公网 IP 或仅 DNS 的记录作为 QUIC `endpoint`，并开放对应的 UDP 端口。普通 HTTPS 反代不转发这个 QUIC 隧道。证书和私钥可使用绝对路径，也可相对于服务端配置目录。证书续期后重启服务。
+
+登录和恢复会话时，`/v1/me` 返回隧道设置。桌面使用系统信任库验证 QUIC 证书。若证书由私有 CA 签发，在服务端 `[tunnel]` 设置 `trust_certificate` 为该 CA 的公用 PEM 文件。服务端通过已认证的登录 API 下发证书。不要将 `trust_certificate` 指向私钥。
 
 桌面和服务在同一台 Linux 机器上时，可使用本机证书。进入 `server/config.toml` 所在目录，生成一张有效期为 365 天的证书。
 
@@ -66,11 +68,12 @@ endpoint = "127.0.0.1:4433"
 server_name = "localhost"
 certificate = "localhost-cert.pem"
 private_key = "localhost-key.pem"
+trust_certificate = "localhost-cert.pem"
 ```
 
-在桌面配置目录（默认 `~/.config/workspace/`）的 `config.toml` 添加 `tunnel_certificate = "/home/your-user/.workspace-server/localhost-cert.pem"`，然后重启服务和桌面。填写本机证书的实际绝对路径。桌面只在 QUIC 握手中使用这张证书，仍会验证 `server_name`。服务启动时会打印 `Workspace QUIC tunnel listening on 127.0.0.1:4433`。
+重启服务和桌面。桌面只在 QUIC 握手中使用服务器下发的证书，仍会验证 `server_name`。服务启动时会打印 `Workspace QUIC tunnel listening on 127.0.0.1:4433`。
 
-如果 VPS 已有 `he-router` 的 HE 路由，可在 `[tunnel]` 加上 `he_router_config = "/data/he-router/config.toml"`。Workspace 读取 `ipv6_prefix` 和 `[server]` 的 `auth-token`，用它们为每个已认证的 Workspace 会话派生源 IPv6。密钥留在 VPS。支持 IPv6 的目标优先使用 HE 地址。仅支持 IPv4 的目标继续走 VPS 的 IPv4。VPS 需要启用 `net.ipv6.ip_nonlocal_bind`，并将该前缀路由到本机。可将 `certificate` 和 `private_key` 指向已有的 QUIC 证书和私钥。若证书由系统不信任的 CA 签发，在桌面 `tunnel_certificate` 指定签发 CA 的 PEM 文件。
+如果 VPS 已有 `he-router` 的 HE 路由，可在 `[tunnel]` 加上 `he_router_config = "/data/he-router/config.toml"`。Workspace 读取 `ipv6_prefix` 和 `[server]` 的 `auth-token`，用它们为每个已认证的 Workspace 会话派生源 IPv6。密钥留在 VPS。支持 IPv6 的目标优先使用 HE 地址。仅支持 IPv4 的目标继续走 VPS 的 IPv4。VPS 需要启用 `net.ipv6.ip_nonlocal_bind`，并将该前缀路由到本机。可将 `certificate` 和 `private_key` 指向已有的 QUIC 证书和私钥。
 
 QUIC 只接受有效的 Workspace 会话。服务限制出口为公网 IP 的 TCP 80 和 443 端口，并拒绝包含私网结果的域名解析。部署时用出口防火墙阻止访问本机和部署环境中的内部网段。注销会关闭当前会话的活动隧道。
 

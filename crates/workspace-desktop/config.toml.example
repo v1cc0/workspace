@@ -7,6 +7,3 @@ public_origin = "http://127.0.0.1:8789"
 
 # Last desktop zoom in percent (80 to 200). Zoom shortcuts update this value.
 window_scale = 100
-
-# Optional PEM trust anchor for the QUIC tunnel. The default uses system trust.
-# tunnel_certificate = "server/localhost-cert.pem"

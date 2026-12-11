@@ -32,6 +32,7 @@ pub enum Error {
     NoteDirectory,
     LocalNotes,
     TunnelUnavailable,
+    TunnelStorage,
 }
 
 impl Error {
@@ -48,6 +49,7 @@ impl Error {
             Self::NoteDirectory => "无法读取所选目录。",
             Self::LocalNotes => "无法访问本地加密笔记库。",
             Self::TunnelUnavailable => "服务器尚未启用 QUIC 隧道。",
+            Self::TunnelStorage => "无法保存服务器下发的隧道设置。",
         }
     }
 }
@@ -202,6 +204,13 @@ pub(crate) struct Profile {
     pub login: String,
 }
 
+#[derive(Deserialize)]
+struct AccountResponse {
+    #[serde(flatten)]
+    profile: Profile,
+    tunnel: Option<workspace_protocol::TunnelConfig>,
+}
+
 impl Api {
     pub fn new(origin: &str) -> Result<Self, Error> {
         let origin = Url::parse(origin).map_err(|_| Error::Configuration)?;
@@ -280,8 +289,11 @@ impl Api {
         Ok(Some(session))
     }
 
-    pub async fn user(&self, token: &str) -> Result<Profile, Error> {
-        let profile: Profile = decode(
+    pub async fn user(
+        &self,
+        token: &str,
+    ) -> Result<(Profile, Option<workspace_protocol::TunnelConfig>), Error> {
+        let AccountResponse { profile, tunnel } = decode(
             response(
                 self.client.get(self.url("/v1/me")).bearer_auth(token),
                 StatusCode::OK,
@@ -299,7 +311,7 @@ impl Api {
         {
             return Err(Error::InvalidResponse);
         }
-        Ok(profile)
+        Ok((profile, tunnel))
     }
 
     pub async fn notes(
@@ -392,28 +404,6 @@ impl Api {
         )
         .await?;
         Ok(())
-    }
-
-    pub async fn tunnel(&self, token: &str) -> Result<workspace_protocol::TunnelConfig, Error> {
-        let response = self
-            .client
-            .get(self.url("/v1/tunnel/config"))
-            .bearer_auth(token)
-            .send()
-            .await
-            .map_err(|_| Error::Unavailable)?;
-        if response.status() == StatusCode::NOT_FOUND {
-            return Err(Error::TunnelUnavailable);
-        }
-        let config: workspace_protocol::TunnelConfig =
-            decode(expect_status(response, StatusCode::OK)?).await?;
-        if config.version != workspace_protocol::VERSION
-            || workspace_protocol::authority(&config.endpoint).is_none()
-            || rustls::pki_types::ServerName::try_from(config.server_name.as_str()).is_err()
-        {
-            return Err(Error::InvalidResponse);
-        }
-        Ok(config)
     }
 
     pub(crate) fn notes_scope(&self, user: i64) -> String {

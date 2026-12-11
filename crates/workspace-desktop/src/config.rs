@@ -105,15 +105,6 @@ fn save_window_scale_in(dir: &Path, scale: i32) -> io::Result<()> {
 #[derive(Default, Deserialize)]
 struct Config {
     public_origin: Option<String>,
-    tunnel_certificate: Option<PathBuf>,
-}
-
-pub(crate) fn tunnel_certificate() -> Result<Option<PathBuf>, Error> {
-    let Some(dir) = config_dir() else {
-        return Ok(None);
-    };
-    let desktop: Config = read_config(&dir.join(CONFIG_NAME))?;
-    Ok(desktop.tunnel_certificate.map(|path| dir.join(path)))
 }
 
 pub(crate) fn public_origin() -> Result<String, Error> {

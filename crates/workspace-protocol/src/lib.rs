@@ -10,12 +10,15 @@ pub const TIMEOUT: Duration = Duration::from_secs(10);
 pub const OK: u8 = 0;
 pub const REJECTED: u8 = 1;
 pub const UNAVAILABLE: u8 = 2;
+pub const TUNNEL_CERT_LIMIT: usize = 4096;
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct TunnelConfig {
     pub version: u8,
     pub endpoint: String,
     pub server_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust_pem: Option<String>,
 }
 
 pub const NOTE_PAGE_SIZE: u32 = 20;

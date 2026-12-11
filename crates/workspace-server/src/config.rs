@@ -25,6 +25,7 @@ listen = "127.0.0.1:8789"
 # server_name = "workspace.example.org"
 # certificate = "fullchain.pem"
 # private_key = "privkey.pem"
+# trust_certificate = "origin-ca.pem"
 # he_router_config = "/data/he-router/config.toml"
 "#;
 

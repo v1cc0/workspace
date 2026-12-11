@@ -67,7 +67,7 @@ async fn github_flow_is_bound_to_workspace_and_verifier() {
         }))
         .route("/v1/me", get(|headers: HeaderMap| async move {
             if headers.get("authorization").is_some_and(|value| value == format!("Bearer {TOKEN}").as_str()) {
-                (StatusCode::OK, Json(json!({"id": 42, "login": "octocat"})))
+                (StatusCode::OK, Json(json!({"id": 42, "login": "octocat", "tunnel": {"version": 1, "endpoint": "tunnel.example.org:4433", "server_name": "tunnel.example.org"}})))
             } else {
                 (StatusCode::UNAUTHORIZED, Json(json!({})))
             }
@@ -78,7 +78,9 @@ async fn github_flow_is_bound_to_workspace_and_verifier() {
     let (flow, verifier) = api.start().await.unwrap();
     assert!(api.poll(&flow, ID).await.unwrap().is_none());
     let session = api.poll(&flow, &verifier).await.unwrap().unwrap();
-    assert_eq!(api.user(&session.token).await.unwrap().login, "octocat");
+    let (profile, tunnel) = api.user(&session.token).await.unwrap();
+    assert_eq!(profile.login, "octocat");
+    assert_eq!(tunnel.unwrap().endpoint, "tunnel.example.org:4433");
     assert_eq!(api.user(ID).await, Err(Error::Unauthorized));
     api.revoke(&session.token).await.unwrap();
     server.abort();

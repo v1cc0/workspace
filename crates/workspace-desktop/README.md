@@ -50,6 +50,8 @@ GTK_IM_MODULE=fcitx cargo test --locked --test browser_proxy native_browser -- -
 
 「笔记」和「浏览」位于窗口顶部正中。点未选中的标签可切换页面，点当前标签可打开菜单。Linux 桌面可用 `Alt+1` 和 `Alt+2` 切换。浏览器页内按 `Ctrl+L` 聚焦地址栏。服务启用 QUIC 后，登录用户可输入地址或使用「浏览」菜单中的常用网站。网站要求验证时，请按网页提示手动完成。WebKit 通过本机代理和已认证的 QUIC 连接访问网页。注销或隧道中断会关闭网页并清空地址和历史。连接恢复后可重新打开网页。
 
+登录或恢复会话时，桌面从服务器取得 QUIC 地址、TLS 名称和可选的公开信任证书。桌面按服务器和账户把这些参数保存在配置目录的 `connections.db`，不需要填写客户端隧道设置。登录令牌仍由系统钥匙串保存。远程浏览要求客户端能直接访问服务器公布的 UDP 端口。
+
 `tests/browser_proxy.rs` 使用正式的本机代理和受控 QUIC 测试出口，验证 HTTP、HTTPS、重定向、子资源、WebSocket 及断连后无直连。测试证书只在临时测试会话中受信任。
 
 根目录的 `cargo build --release` 生成 `workspace`（NSH 桌面）和 `workspace-server`（登录服务）。二进制位于 Cargo 构建目录的 `release/` 下，本项目默认路径为 `target/release/`。如果 Cargo 配置了自定义构建目录，运行 `cargo metadata --no-deps --format-version 1` 查看 `target_directory`。要直接输入 `workspace` 启动，请将对应的 `release/` 目录加入 `PATH`。

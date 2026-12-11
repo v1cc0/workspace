@@ -15,12 +15,14 @@ use rustls::{
     pki_types::{CertificateDer, pem::PemObject},
 };
 use tokio::{net::TcpListener, time::timeout};
+use turso::{Builder, params};
 use url::Host;
 use workspace_protocol::{self as wire, TunnelConfig};
 
 use crate::{
+    config,
     proxy::{LocalProxy, TunnelState},
-    session::{self, Api, Error},
+    session::{self, Error},
 };
 
 static LOCAL: LazyLock<std::io::Result<LocalTunnel>> = LazyLock::new(|| {
@@ -113,21 +115,57 @@ pub(crate) fn install(connection: Option<Connection>) {
     }
 }
 
-pub(crate) async fn connect(api: Api, token: String) -> Result<Connection, Error> {
+pub(crate) async fn connect(
+    scope: String,
+    token: String,
+    transport: TunnelConfig,
+) -> Result<Connection, Error> {
     local().map_err(|_| Error::Unavailable)?;
-    let config = api.tunnel(&token).await?;
-    let certificate = crate::config::tunnel_certificate()?;
-    let tls = client_tls(certificate.as_deref())?;
-    dial(config, &token, tls).await
+    if transport.version != wire::VERSION
+        || transport.endpoint.len() > wire::TARGET_LIMIT
+        || wire::authority(&transport.endpoint).is_none()
+        || rustls::pki_types::ServerName::try_from(transport.server_name.as_str()).is_err()
+    {
+        return Err(Error::InvalidResponse);
+    }
+    let tls = client_tls(transport.trust_pem.as_deref())?;
+    let dir = config::config_dir().ok_or(Error::TunnelStorage)?;
+    std::fs::create_dir_all(&dir).map_err(|_| Error::TunnelStorage)?;
+    save_config(&dir.join("connections.db"), &scope, &transport)
+        .await
+        .map_err(|_| Error::TunnelStorage)?;
+    dial(transport, &token, tls).await
 }
 
-fn client_tls(certificate: Option<&Path>) -> Result<quinn::ClientConfig, Error> {
-    if let Some(path) = certificate {
-        let cert = CertificateDer::from_pem_file(path).map_err(|_| Error::Configuration)?;
+async fn save_config(path: &Path, scope: &str, config: &TunnelConfig) -> anyhow::Result<()> {
+    let path = path
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("Invalid connection database path"))?;
+    let conn = Builder::new_local(path).build().await?.connect()?;
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS tunnel (scope TEXT PRIMARY KEY NOT NULL, config TEXT NOT NULL)",
+        (),
+    )
+    .await?;
+    conn.execute(
+        "INSERT INTO tunnel (scope, config) VALUES (?1, ?2)
+         ON CONFLICT(scope) DO UPDATE SET config = excluded.config WHERE tunnel.config <> excluded.config",
+        params![scope, serde_json::to_string(config)?],
+    ).await?;
+    Ok(())
+}
+
+fn client_tls(certificate: Option<&str>) -> Result<quinn::ClientConfig, Error> {
+    if let Some(pem) = certificate {
+        if pem.len() > wire::TUNNEL_CERT_LIMIT {
+            return Err(Error::InvalidResponse);
+        }
+        let cert =
+            CertificateDer::from_pem_slice(pem.as_bytes()).map_err(|_| Error::InvalidResponse)?;
         let mut roots = RootCertStore::empty();
-        roots.add(cert).map_err(|_| Error::Configuration)?;
+        roots.add(cert).map_err(|_| Error::InvalidResponse)?;
         quinn::ClientConfig::with_root_certificates(Arc::new(roots))
-            .map_err(|_| Error::Configuration)
+            .map_err(|_| Error::InvalidResponse)
     } else {
         quinn::ClientConfig::try_with_platform_verifier().map_err(|_| Error::Unavailable)
     }
@@ -195,10 +233,7 @@ async fn dial(
 #[cfg(test)]
 #[tokio::test]
 async fn quic_trusts_configured_certificate_and_checks_server_name() -> anyhow::Result<()> {
-    let temp = tempfile::tempdir()?;
-    let path = temp.path().join("localhost.pem");
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()])?;
-    std::fs::write(&path, cert.cert.pem())?;
     let key = rustls::pki_types::PrivateKeyDer::Pkcs8(cert.signing_key.serialize_der().into());
     let server = Endpoint::server(
         quinn::ServerConfig::with_single_cert(vec![cert.cert.der().clone()], key)?,
@@ -213,7 +248,7 @@ async fn quic_trusts_configured_certificate_and_checks_server_name() -> anyhow::
         }
     });
     let mut client = Endpoint::client("127.0.0.1:0".parse()?)?;
-    client.set_default_client_config(client_tls(Some(&path)).unwrap());
+    client.set_default_client_config(client_tls(Some(&cert.cert.pem())).unwrap());
     assert!(
         timeout(wire::TIMEOUT, client.connect(address, "wrong.invalid")?)
             .await?
@@ -222,8 +257,42 @@ async fn quic_trusts_configured_certificate_and_checks_server_name() -> anyhow::
     let connection = timeout(wire::TIMEOUT, client.connect(address, "localhost")?).await??;
     assert_eq!(connection.remote_address(), address);
     assert_eq!(
-        client_tls(Some(&temp.path().join("missing.pem"))).err(),
-        Some(Error::Configuration)
+        client_tls(Some("not a PEM")).err(),
+        Some(Error::InvalidResponse)
     );
+    Ok(())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn tunnel_config_persists_per_account_and_can_be_replaced() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("connections.db");
+    let mut transport = TunnelConfig {
+        version: wire::VERSION,
+        endpoint: "tunnel.example.com:4433".into(),
+        server_name: "tunnel.example.com".into(),
+        trust_pem: None,
+    };
+    save_config(&path, "user-1", &transport).await?;
+    save_config(&path, "user-2", &transport).await?;
+    transport.endpoint = "new.example.com:4433".into();
+    save_config(&path, "user-1", &transport).await?;
+    let db = Builder::new_local(path.to_str().unwrap())
+        .build()
+        .await?
+        .connect()?;
+    let mut rows = db
+        .query("SELECT config FROM tunnel ORDER BY scope", ())
+        .await?;
+    let stored = |row: turso::Row| -> anyhow::Result<TunnelConfig> {
+        Ok(serde_json::from_str(&row.get::<String>(0)?)?)
+    };
+    assert_eq!(stored(rows.next().await?.unwrap())?, transport);
+    assert_eq!(
+        stored(rows.next().await?.unwrap())?.endpoint,
+        "tunnel.example.com:4433"
+    );
+    assert!(rows.next().await?.is_none());
     Ok(())
 }

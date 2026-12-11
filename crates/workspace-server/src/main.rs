@@ -624,7 +624,7 @@ fn bearer_hash(headers: &HeaderMap) -> ApiResult<String> {
     Ok(digest(token))
 }
 
-async fn me(State(app): State<Arc<App>>, headers: HeaderMap) -> ApiResult<Json<GitHubUser>> {
+async fn me(State(app): State<Arc<App>>, headers: HeaderMap) -> ApiResult<Json<serde_json::Value>> {
     let hash = bearer_hash(&headers)?;
     let db = app.db.lock().await;
     let row = first(
@@ -635,10 +635,15 @@ async fn me(State(app): State<Arc<App>>, headers: HeaderMap) -> ApiResult<Json<G
     )
     .await?
     .ok_or(UNAUTHORIZED)?;
-    Ok(Json(GitHubUser {
+    let user = GitHubUser {
         id: row.get(0)?,
         login: row.get(1)?,
-    }))
+    };
+    let mut profile = json!(user);
+    if let Some(tunnel) = &app.tunnel_config {
+        profile["tunnel"] = json!(tunnel);
+    }
+    Ok(Json(profile))
 }
 
 pub(crate) async fn session_identity(

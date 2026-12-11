@@ -1,12 +1,14 @@
 use std::{
     collections::HashMap,
     fs, io,
+    io::Read,
     net::{IpAddr, Ipv6Addr, SocketAddr},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
 };
 
+use base64::{Engine, engine::general_purpose::STANDARD};
 use quinn::{Connection, Endpoint, RecvStream, SendStream};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject};
 use serde::Deserialize;
@@ -30,6 +32,7 @@ pub(crate) struct Settings {
     server_name: String,
     certificate: PathBuf,
     private_key: PathBuf,
+    trust_certificate: Option<PathBuf>,
     pub(crate) he_router_config: Option<PathBuf>,
 }
 
@@ -107,6 +110,25 @@ impl Settings {
         let chain = CertificateDer::pem_file_iter(dir.join(self.certificate))?
             .collect::<Result<Vec<_>, _>>()?;
         let key = PrivateKeyDer::from_pem_file(dir.join(self.private_key))?;
+        let trust_pem = self
+            .trust_certificate
+            .map(|path| -> StartupResult<String> {
+                let mut file =
+                    fs::File::open(dir.join(path))?.take(wire::TUNNEL_CERT_LIMIT as u64 + 1);
+                let mut pem = String::new();
+                file.read_to_string(&mut pem)?;
+                if pem.len() > wire::TUNNEL_CERT_LIMIT || pem.contains("PRIVATE KEY") {
+                    return Err(
+                        "tunnel.trust_certificate must contain only a public certificate".into(),
+                    );
+                }
+                let cert = CertificateDer::from_pem_slice(pem.as_bytes())?;
+                Ok(format!(
+                    "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
+                    STANDARD.encode(cert.as_ref())
+                ))
+            })
+            .transpose()?;
         let endpoint = bind(self.listen, chain, key)?;
         Ok((
             endpoint,
@@ -114,6 +136,7 @@ impl Settings {
                 version: wire::VERSION,
                 endpoint: self.endpoint,
                 server_name: self.server_name,
+                trust_pem,
             },
         ))
     }

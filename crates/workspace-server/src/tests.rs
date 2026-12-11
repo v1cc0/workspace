@@ -672,6 +672,7 @@ async fn quic_checks_certificate_session_and_egress_and_closes_at_logout() {
         version: wire::VERSION,
         endpoint: address.to_string(),
         server_name: "localhost".into(),
+        trust_pem: Some(cert.cert.pem()),
     });
     let app = Arc::new(app);
     let http_task = serve(listener, app.clone().routes()).await;
@@ -699,6 +700,21 @@ async fn quic_checks_certificate_session_and_egress_and_closes_at_logout() {
         .await
         .unwrap();
     assert_eq!(config.endpoint, address.to_string());
+    let profile: Value = app
+        .http
+        .get(origin.join("/v1/me").unwrap())
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(profile["id"], 42);
+    assert_eq!(profile["tunnel"], json!(config));
+    assert_eq!(config.trust_pem.as_deref(), Some(cert.cert.pem().as_str()));
 
     let mut roots = RootCertStore::empty();
     roots.add(der).unwrap();

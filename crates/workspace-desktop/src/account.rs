@@ -1,6 +1,7 @@
 use std::time::{Duration, Instant};
 
 use nsh_core::prelude::*;
+use workspace_protocol::TunnelConfig;
 
 use crate::{
     config,
@@ -303,13 +304,13 @@ impl Account {
         self.status.set(Status::Busy("正在确认 GitHub 账号…"));
         let worker = api.clone();
         let candidate = token.clone();
-        let profile = network(async move { worker.user(&candidate).await }).await?;
+        let (profile, transport) = network(async move { worker.user(&candidate).await }).await?;
         self.status
             .set(Status::Busy("正在保存登录。如系统要求，请解锁钥匙串。"));
         let save_result = api.save(token.clone()).await;
         let saved = save_result.is_ok();
         self.vault_error.set(save_result.err());
-        self.open_tunnel(api, token.clone());
+        self.open_tunnel(api.notes_scope(profile.id), token.clone(), transport);
         self.credential.replace(Some(Credential { token, saved }));
         self.status.set(Status::SignedIn(profile, saved));
         Ok(())
@@ -354,9 +355,9 @@ impl Account {
             return;
         }
         match result {
-            Ok(profile) => {
+            Ok((profile, transport)) => {
+                self.open_tunnel(api.notes_scope(profile.id), credential.token, transport);
                 self.status.set(Status::SignedIn(profile, credential.saved));
-                self.open_tunnel(api, credential.token);
             }
             Err(Error::Unauthorized) => {
                 self.credential.replace(None);
@@ -386,19 +387,24 @@ impl Account {
         }
     }
 
-    fn open_tunnel(self, api: Api, token: String) {
+    fn open_tunnel(self, scope: String, token: String, transport: Option<TunnelConfig>) {
+        let Some(transport) = transport else {
+            self.close_tunnel();
+            tunnel::set_status(TunnelStatus::Failed(Error::TunnelUnavailable.message()));
+            return;
+        };
         if tunnel::connected() || self.tunnel_task.with(|task| task.is_some()) {
             return;
         }
         tunnel::set_status(TunnelStatus::Connecting);
         let task = spawn(async move {
-            match network(async move { tunnel::connect(api, token).await }).await {
+            match network(async move { tunnel::connect(scope, token, transport).await }).await {
                 Ok(connection) => {
                     tunnel::install(Some(connection));
                     tunnel::set_status(TunnelStatus::Connected);
                 }
                 Err(error) => tunnel::set_status(TunnelStatus::Failed(match error {
-                    Error::TunnelUnavailable => error.message(),
+                    Error::TunnelStorage | Error::InvalidResponse => error.message(),
                     Error::Unauthorized => "服务器拒绝了会话，请重新登录。",
                     _ => "无法连接服务器。",
                 })),
