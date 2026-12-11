@@ -82,6 +82,8 @@ impl Browser {
             .network_session(session)
             .settings(&settings)
             .build();
+        // WebKit can paint its previous, wider frame while the assistant split resizes.
+        web.set_overflow(gtk::Overflow::Hidden);
         let credential = webkit6::Credential::new(
             crate::proxy::USER,
             password,

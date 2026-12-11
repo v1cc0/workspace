@@ -1,10 +1,12 @@
 #![cfg(target_os = "linux")]
 
 use std::{
+    cell::Cell,
     net::SocketAddr,
+    rc::Rc,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -22,31 +24,56 @@ use tokio::{
 use webkit6::prelude::*;
 
 const PASSWORD: &str = "fixture-only";
+const SIDEBAR_WIDTH: i32 = 380;
 
 static SOURCE: Mutex<String> = Mutex::new(String::new());
 static EVENTS: Mutex<Vec<(String, JsonValue)>> = Mutex::new(Vec::new());
 static ASSISTANT_COMMAND: Mutex<JsonValue> = Mutex::new(JsonValue::Null);
+static SIDEBAR: AtomicBool = AtomicBool::new(false);
+static RELOAD: AtomicI64 = AtomicI64::new(0);
 
 #[component]
 fn BrowserFixture() -> impl IntoElement {
     let src = SOURCE.lock().unwrap().clone();
     let command = signal(JsonValue::Null);
+    let sidebar = signal(SIDEBAR.load(Ordering::Relaxed));
+    let reload = signal(RELOAD.load(Ordering::Relaxed));
+    let split = element_ref();
     set_interval(Duration::from_millis(20), move || {
         command.set(ASSISTANT_COMMAND.lock().unwrap().clone());
+        reload.set(RELOAD.load(Ordering::Relaxed));
+        let next = SIDEBAR.load(Ordering::Relaxed);
+        if next != sidebar.get_untracked() {
+            split.animate_layout(nsh_core::LayoutTransition::new(
+                nsh_core::LayoutCurve::EaseInEaseOut,
+                180.0,
+            ));
+            sidebar.set(next);
+        }
     });
-    view().flex_1().child(
-        native("workspace.browser")
-            .flex_1()
-            .prop("src", JsonValue::from(src))
-            .prop("zoom", JsonValue::from(1.25))
-            .prop("assistant", move || command.get())
-            .on_native_event(|event: &NativeEvent| {
-                EVENTS
-                    .lock()
-                    .unwrap()
-                    .push((event.name.to_string(), event.data.clone()));
-            }),
-    )
+    view()
+        .element_ref(&split)
+        .flex_1()
+        .flex_row()
+        .child(
+            native("workspace.browser")
+                .flex_1()
+                .min_w_0()
+                .prop("src", JsonValue::from(src))
+                .prop("zoom", JsonValue::from(1.5))
+                .prop("reload", move || JsonValue::from(reload.get()))
+                .prop("assistant", move || command.get())
+                .on_native_event(|event: &NativeEvent| {
+                    EVENTS
+                        .lock()
+                        .unwrap()
+                        .push((event.name.to_string(), event.data.clone()));
+                }),
+        )
+        .child(when(
+            move || sidebar.get(),
+            || view().w(px(SIDEBAR_WIDTH as f32)).bg(rgb(0x224466)),
+        ))
 }
 
 fn wait_for(what: &str, condition: impl Fn() -> bool) {
@@ -61,6 +88,21 @@ fn wait_for(what: &str, condition: impl Fn() -> bool) {
             gtk::glib::MainContext::default().iteration(false);
         }
         std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn embedded_webview(window: &gtk::Window) -> webkit6::WebView {
+    let mut widgets = vec![window.child().unwrap()];
+    loop {
+        let widget = widgets.pop().expect("embedded WebKit view");
+        if let Some(web_view) = widget.downcast_ref::<webkit6::WebView>() {
+            return web_view.clone();
+        }
+        let mut child = widget.first_child();
+        while let Some(widget) = child {
+            child = widget.next_sibling();
+            widgets.push(widget);
+        }
     }
 }
 
@@ -396,19 +438,8 @@ fn native_browser_uses_quic_for_http_https_and_fails_closed() -> anyhow::Result<
             .any(|(name, _)| name == "error")
     });
     assert_eq!(network.accepts.load(Ordering::SeqCst), 0);
-    let mut widgets = vec![window.child().unwrap()];
-    let zoom = loop {
-        let widget = widgets.pop().expect("embedded WebKit view");
-        if let Some(web_view) = widget.downcast_ref::<webkit6::WebView>() {
-            break web_view.zoom_level();
-        }
-        let mut child = widget.first_child();
-        while let Some(widget) = child {
-            child = widget.next_sibling();
-            widgets.push(widget);
-        }
-    };
-    assert_eq!(zoom, 1.25);
+    let web = embedded_webview(&window);
+    assert_eq!(web.zoom_level(), 1.5);
     for (scheme, address) in [("http", network.http), ("https", network.https)] {
         network.requests.lock().unwrap().clear();
         load(
@@ -446,6 +477,52 @@ fn native_browser_uses_quic_for_http_https_and_fails_closed() -> anyhow::Result<
                 .any(|target| target == &format!("workspace.invalid:{}", address.port()))
         );
     }
+    let web = embedded_webview(&window);
+    let host = web.parent().unwrap();
+    let frame_width = || {
+        let snapshot = gtk::Snapshot::new();
+        host.snapshot_child(&web, &snapshot);
+        snapshot.to_node().map(|node| node.bounds().width())
+    };
+    wait_for("painted page", || frame_width() == Some(web.width() as f32));
+    let width = web.width();
+    assert!(width > SIDEBAR_WIDTH);
+    // Keep the old frame on screen while the assistant split first shrinks the view.
+    let armed = Rc::new(Cell::new(false));
+    web.evaluate_javascript(
+        "addEventListener('resize', () => { const end = performance.now() + 1000; while (performance.now() < end) {} }, { once: true })",
+        None,
+        None,
+        gtk::gio::Cancellable::NONE,
+        {
+            let armed = armed.clone();
+            move |result| {
+                result.expect("install resize listener");
+                armed.set(true);
+            }
+        },
+    );
+    wait_for("resize listener", || armed.get());
+    SIDEBAR.store(true, Ordering::Relaxed);
+    wait_for("shrinking WebKit allocation", || web.width() < width);
+    let painted = frame_width().expect("painted WebKit frame");
+    assert!(
+        painted <= web.width() as f32,
+        "WebKit painted {painted}px in a {}px pane",
+        web.width()
+    );
+    wait_for("open sidebar", || web.width() == width - SIDEBAR_WIDTH);
+    EVENTS.lock().unwrap().retain(|(name, _)| name != "loaded");
+    RELOAD.fetch_add(1, Ordering::Relaxed);
+    wait_for("page reload with sidebar open", || {
+        EVENTS
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(name, _)| name == "loaded")
+    });
+    SIDEBAR.store(false, Ordering::Relaxed);
+    wait_for("closed sidebar", || web.width() == width);
     load(&app, format!("http://{}/loopback", network.http));
     wait_for("proxied loopback page", || {
         EVENTS
