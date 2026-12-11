@@ -97,10 +97,10 @@ async fn github_flow_is_bound_to_workspace_and_verifier() {
         .wait_for_session(&flow, &verifier, Instant::now() + Duration::from_secs(8))
         .await
         .unwrap();
-    let (profile, tunnel) = api.confirm_login(&session.token).await.unwrap();
+    let (profile, tunnel) = api.verify_user(&session.token).await.unwrap();
     assert_eq!(profile.login, "octocat");
     assert_eq!(tunnel.unwrap().endpoint, "tunnel.example.org:4433");
-    assert_eq!(api.user(ID).await, Err(Error::Unauthorized));
+    assert_eq!(api.verify_user(ID).await, Err(Error::Unauthorized));
     api.revoke(&session.token).await.unwrap();
     server.abort();
 }

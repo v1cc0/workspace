@@ -30,7 +30,7 @@ impl Status {
             Self::Waiting => "请在系统浏览器完成 GitHub 授权。".into(),
             Self::SignedIn(profile, true) => format!("GitHub · @{}", profile.login),
             Self::SignedIn(profile, false) => format!("GitHub · @{} · 仅本次运行", profile.login),
-            Self::Unverified(_) => "暂时无法验证会话。服务恢复后会自动重试。".into(),
+            Self::Unverified(_) => "暂时无法刷新登录状态，将自动重试。".into(),
             Self::RetryLogout => "服务器未撤销会话，系统凭据也未删除。请重试。".into(),
         }
     }
@@ -49,7 +49,7 @@ impl Status {
             Self::SignedIn(_, true) => ("", ""),
             Self::SignedIn(_, false) => ("仅本次运行", "系统凭据未能保存。"),
             Self::Failed(error) => ("", *error),
-            Self::Unverified(_) => ("", "暂时无法验证会话。服务恢复后会自动重试。"),
+            Self::Unverified(_) => ("", "暂时无法连接登录服务，将自动重试。"),
             Self::RetryLogout => ("", "服务器未撤销会话，系统凭据也未删除。请重试。"),
         };
         let error = if let Some(cause) = vault_error {
@@ -74,6 +74,12 @@ impl Status {
             Some(ui::Diagnostic::new(summary, cause.detail(), suggestion))
         } else if error.is_empty() {
             None
+        } else if matches!(self, Self::Unverified(_)) {
+            Some(ui::Diagnostic::new(
+                "登录状态待确认",
+                error,
+                "不需要重新授权。应用会自动检查登录状态。",
+            ))
         } else {
             Some(ui::Diagnostic::new(
                 "账户操作未完成",
@@ -211,7 +217,9 @@ pub(crate) fn account_control() -> (impl IntoElement, impl Fn() -> ui::Feedback 
         )
         .child(ui::account_menu(
             move || match status.get() {
-                Status::SignedIn(profile, _) => format!("GitHub · @{}", profile.login),
+                Status::SignedIn(profile, _) | Status::Unverified(Some(profile)) => {
+                    format!("GitHub · @{}", profile.login)
+                }
                 other if other.has_session() => "GitHub 账户".into(),
                 _ => "主题".into(),
             },
@@ -320,7 +328,7 @@ impl Account {
         let worker = api.clone();
         let candidate = token.clone();
         let (profile, transport) =
-            network(async move { worker.confirm_login(&candidate).await }).await?;
+            network(async move { worker.verify_user(&candidate).await }).await?;
         self.status
             .set(Status::Busy("正在保存登录。如系统要求，请解锁钥匙串。"));
         let save_result = api.save(token.clone()).await;
@@ -358,7 +366,7 @@ impl Account {
     async fn verify(self, api: Api, credential: Credential) {
         let worker = api.clone();
         let token = credential.token.clone();
-        let result = network(async move { worker.user(&token).await }).await;
+        let result = network(async move { worker.verify_user(&token).await }).await;
         let Some(credential) = self
             .credential
             .get()
@@ -397,8 +405,11 @@ impl Account {
                     "登录已过期。系统凭据未能删除。"
                 }));
             }
-            Err(_) => {
-                self.close_tunnel();
+            Err(error) => {
+                // The QUIC server checks expiry and revocation without the HTTPS API.
+                if error != Error::Unavailable {
+                    self.close_tunnel();
+                }
                 let profile = match self.status.get_untracked() {
                     Status::SignedIn(profile, _) => Some(profile),
                     Status::Unverified(profile) => profile,

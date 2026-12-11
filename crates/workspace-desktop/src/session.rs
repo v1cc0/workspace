@@ -314,7 +314,7 @@ impl Api {
         Ok(Some(session))
     }
 
-    pub(crate) async fn confirm_login(
+    pub(crate) async fn verify_user(
         &self,
         token: &str,
     ) -> Result<(Profile, Option<workspace_protocol::TunnelConfig>), Error> {
@@ -327,7 +327,7 @@ impl Api {
         }
     }
 
-    pub async fn user(
+    async fn user(
         &self,
         token: &str,
     ) -> Result<(Profile, Option<workspace_protocol::TunnelConfig>), Error> {
