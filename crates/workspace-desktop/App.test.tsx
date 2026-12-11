@@ -96,6 +96,28 @@ test("selected editor text can be appended from its context menu", async () => {
   expect(app.value(editor)).toBe("一段文字🙂\n\n> 一段文字🙂");
 });
 
+test("short conversations start at the top and append each turn below the last", async () => {
+  const app = await open(".", { width: 1100, height: 760, platform: "linux", reducedMotion: true });
+  const send = "id:assistant-send";
+  const thread = "id:assistant-thread";
+  for (let i = 0; i < 5; i++) await app.keyboard.press("ctrl+=");
+  await app.waitFor(zoomValue(150));
+  for (const prompt of ["第一条聊天消息", "第二条聊天消息"]) {
+    await app.type("id:assistant-input", prompt);
+    await app.press(send);
+    await app.waitFor(`text:${prompt}`);
+    await app.waitUntil(() => !app.enabled(send));
+  }
+  const first = app.layout("text:第一条聊天消息")!;
+  const second = app.layout("text:第二条聊天消息")!;
+  const threadTop = app.layout(thread)!.y;
+  expect(first.y).toBeGreaterThanOrEqual(threadTop);
+  expect(first.y - threadTop).toBeLessThan(24);
+  expect(second.y).toBeGreaterThan(first.y + first.height);
+  expect(second.y - first.y - first.height).toBeLessThan(72);
+  expect(app.texts()).not.toContain("GPT-6.2 Sol");
+});
+
 test("image generation opens all six ratios without sending", async () => {
   const app = await open(".", { width: 800, height: 600, platform: "linux", reducedMotion: true });
   await app.type("id:assistant-input", "一只猫");

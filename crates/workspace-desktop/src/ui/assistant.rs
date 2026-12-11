@@ -494,10 +494,7 @@ fn chat(
                 })
                 .await;
                 match result {
-                    Ok(history) => {
-                        turns.set(history);
-                        follow();
-                    }
+                    Ok(history) => turns.set(history),
                     Err(_) => {
                         let message = "无法读取本机对话记录。请重开 Workspace 后重试。";
                         history_error.set(Some(message));
@@ -787,8 +784,9 @@ fn chat(
         let question_selection = signal(String::new());
         let response_selection = signal(SharedString::default());
         view()
-            .gap(zoom.size(8.0))
-            .p(zoom.size(8.0))
+            .gap(zoom.size(6.0))
+            .px(zoom.size(8.0))
+            .py(zoom.size(6.0))
             .child(
                 view().items_end().child(
                     selection_menu(
@@ -995,22 +993,8 @@ fn chat(
         .min_w_0()
         .pl(zoom.size(12.0))
         .child(
-            view()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .min_h(px(32.0))
-                .child(
-                    text("GPT-6.2 Sol")
-                        .text_size(zoom.size(14.0))
-                        .font_weight(FontWeight::SEMIBOLD),
-                ),
-        )
-        .child(
             list(move || turns.with(Vec::len), row)
                 .estimated_item_size(px(124.0))
-                .alignment(nsh_core::ListAlignment::Bottom)
-                .follow_end(px(32.0))
                 .test_id("assistant-thread")
                 .label("助手对话")
                 .focusable(true)
@@ -1258,7 +1242,6 @@ fn generated_image(
         .test_id("assistant-generated-image")
         .label("助手生成的图片")
         .w_full()
-        .max_w(zoom.size(480.0))
         .aspect_ratio(size.width.0 / size.height.0)
         .on_press(move |event: &PressEvent| {
             if event.clicks >= 2 {
@@ -1363,8 +1346,14 @@ fn generated_image(
         ));
     view()
         .items_start()
-        .gap(zoom.size(8.0))
-        .child(preview)
+        .gap(zoom.size(6.0))
+        // Cap the parent width so the list measures the image at its displayed aspect ratio.
+        .child(
+            view()
+                .w(zoom.size(480.0))
+                .max_w(relative(1.0))
+                .child(preview),
+        )
         .child(actions)
         .child(when(
             move || saved.get().is_some(),
