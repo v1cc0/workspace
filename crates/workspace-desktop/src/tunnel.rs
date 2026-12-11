@@ -2,7 +2,6 @@
 
 use std::{
     net::SocketAddr,
-    path::Path,
     sync::{Arc, LazyLock, Mutex},
     time::Duration,
 };
@@ -15,12 +14,11 @@ use rustls::{
     pki_types::{CertificateDer, pem::PemObject},
 };
 use tokio::{net::TcpListener, time::timeout};
-use turso::{Builder, params};
 use url::Host;
 use workspace_protocol::{self as wire, TunnelConfig};
 
 use crate::{
-    config,
+    local_db,
     proxy::{LocalProxy, TunnelState},
     session::{self, Error},
 };
@@ -129,30 +127,16 @@ pub(crate) async fn connect(
         return Err(Error::InvalidResponse);
     }
     let tls = client_tls(transport.trust_pem.as_deref())?;
-    let dir = config::config_dir().ok_or(Error::TunnelStorage)?;
-    std::fs::create_dir_all(&dir).map_err(|_| Error::TunnelStorage)?;
-    save_config(&dir.join("connections.db"), &scope, &transport)
+    local_db::open()
+        .await?
+        .save(
+            "tunnel",
+            &scope,
+            Some(serde_json::to_string(&transport).map_err(|_| Error::TunnelStorage)?),
+        )
         .await
         .map_err(|_| Error::TunnelStorage)?;
     dial(transport, &token, tls).await
-}
-
-async fn save_config(path: &Path, scope: &str, config: &TunnelConfig) -> anyhow::Result<()> {
-    let path = path
-        .to_str()
-        .ok_or_else(|| anyhow::anyhow!("Invalid connection database path"))?;
-    let conn = Builder::new_local(path).build().await?.connect()?;
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS tunnel (scope TEXT PRIMARY KEY NOT NULL, config TEXT NOT NULL)",
-        (),
-    )
-    .await?;
-    conn.execute(
-        "INSERT INTO tunnel (scope, config) VALUES (?1, ?2)
-         ON CONFLICT(scope) DO UPDATE SET config = excluded.config WHERE tunnel.config <> excluded.config",
-        params![scope, serde_json::to_string(config)?],
-    ).await?;
-    Ok(())
 }
 
 fn client_tls(certificate: Option<&str>) -> Result<quinn::ClientConfig, Error> {
@@ -260,39 +244,5 @@ async fn quic_trusts_configured_certificate_and_checks_server_name() -> anyhow::
         client_tls(Some("not a PEM")).err(),
         Some(Error::InvalidResponse)
     );
-    Ok(())
-}
-
-#[cfg(test)]
-#[tokio::test]
-async fn tunnel_config_persists_per_account_and_can_be_replaced() -> anyhow::Result<()> {
-    let dir = tempfile::tempdir()?;
-    let path = dir.path().join("connections.db");
-    let mut transport = TunnelConfig {
-        version: wire::VERSION,
-        endpoint: "tunnel.example.com:4433".into(),
-        server_name: "tunnel.example.com".into(),
-        trust_pem: None,
-    };
-    save_config(&path, "user-1", &transport).await?;
-    save_config(&path, "user-2", &transport).await?;
-    transport.endpoint = "new.example.com:4433".into();
-    save_config(&path, "user-1", &transport).await?;
-    let db = Builder::new_local(path.to_str().unwrap())
-        .build()
-        .await?
-        .connect()?;
-    let mut rows = db
-        .query("SELECT config FROM tunnel ORDER BY scope", ())
-        .await?;
-    let stored = |row: turso::Row| -> anyhow::Result<TunnelConfig> {
-        Ok(serde_json::from_str(&row.get::<String>(0)?)?)
-    };
-    assert_eq!(stored(rows.next().await?.unwrap())?, transport);
-    assert_eq!(
-        stored(rows.next().await?.unwrap())?.endpoint,
-        "tunnel.example.com:4433"
-    );
-    assert!(rows.next().await?.is_none());
     Ok(())
 }

@@ -1,4 +1,4 @@
-use std::{io::Write, time::Duration};
+use std::{io::Write, sync::Arc, time::Duration};
 
 use nsh_base::{h_resizable, resizable_panel, text_view, text_view::MarkdownOptions, theme};
 use nsh_core::{
@@ -19,9 +19,14 @@ use super::{
     FAST_MS, Zoom, action_button, duration, fast_duration, input_selection_menu, menu_action,
     notes::NoteAssistant, selection_menu, styled_menu, text_input,
 };
-use crate::assistant::{self, Action, GeneratedImage, ImageRatio, Message, Pdf, Tab};
 #[cfg(target_os = "linux")]
 use crate::browser::BrowserAssistant;
+use crate::{
+    account::Account,
+    assistant::{self, Action, GeneratedImage, ImageRatio, Message, Pdf, Tab},
+    local_db::{self, Conversation},
+    session::{Error, network},
+};
 
 const MIN_EDITOR: f32 = 216.0;
 const MIN_CHAT: f32 = 280.0;
@@ -33,8 +38,10 @@ pub(crate) fn split(
     content: impl IntoElement,
     browser: Signal<bool>,
     notes: NoteAssistant,
+    account: Account,
     #[cfg(target_os = "linux")] web: BrowserAssistant,
 ) -> impl IntoElement {
+    let scope = computed(move || account.conversation_scope());
     let zoom = Zoom::current();
     let expanded = signal(true);
     let panel_visible = signal(true);
@@ -157,13 +164,16 @@ pub(crate) fn split(
                                     }
                                 })
                                 .ease_out()
-                                .child(chat(
-                                    expanded,
-                                    browser,
-                                    notes,
-                                    #[cfg(target_os = "linux")]
-                                    web,
-                                )),
+                                .child(dynamic(move || {
+                                    chat(
+                                        expanded,
+                                        browser,
+                                        notes,
+                                        scope.get().map(Arc::from),
+                                        #[cfg(target_os = "linux")]
+                                        web,
+                                    )
+                                })),
                         ),
                 ),
         );
@@ -249,6 +259,82 @@ struct Turn {
     applied: Option<String>,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+struct TurnText {
+    prompt: String,
+    reply: String,
+    tab: Tab,
+    shared_page: bool,
+    pdf_name: Option<String>,
+}
+
+impl Turn {
+    fn archive(self) -> Result<Conversation, Error> {
+        let text = TurnText {
+            prompt: self.prompt.to_string(),
+            reply: self.reply.to_string(),
+            tab: self.tab,
+            shared_page: self.shared_page,
+            pdf_name: self.pdf_name.map(|name| name.to_string()),
+        };
+        Ok(Conversation {
+            text: serde_json::to_string(&text).map_err(|_| Error::LocalNotes)?,
+            prompt_png: self.prompt_image.map(|image| image.bytes.to_vec()),
+            reply_png: self.image.map(|image| image.bytes.to_vec()),
+        })
+    }
+
+    fn from_archive(turn: Conversation) -> Result<Self, Error> {
+        let text: TurnText = serde_json::from_str(&turn.text).map_err(|_| Error::LocalNotes)?;
+        let decode = |bytes: Option<Vec<u8>>| {
+            bytes
+                .map(GeneratedImage::from_png)
+                .transpose()
+                .map_err(|_| Error::LocalNotes)
+        };
+        Ok(Self {
+            prompt: text.prompt.into(),
+            reply: text.reply.into(),
+            status: None,
+            tab: text.tab,
+            shared_page: text.shared_page,
+            pdf_name: text.pdf_name.map(Into::into),
+            prompt_image: decode(turn.prompt_png)?,
+            image: decode(turn.reply_png)?,
+            // Old proposals are not valid for the current note or page.
+            proposal: None,
+            applied: None,
+        })
+    }
+}
+
+#[test]
+fn restored_turn_keeps_content_without_replaying_actions() {
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::RgbaImage::new(1, 1)
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    let image = GeneratedImage::from_png(png.into_inner()).unwrap();
+    let turn = Turn {
+        prompt: "请总结".into(),
+        reply: "这是摘要。".into(),
+        status: None,
+        tab: Tab::Notes,
+        shared_page: false,
+        pdf_name: Some("notes.pdf".into()),
+        prompt_image: None,
+        image: Some(image.clone()),
+        proposal: Some((Action::RenderNote {}, Target::Notes((0, 0)))),
+        applied: None,
+    };
+    let restored = Turn::from_archive(turn.archive().unwrap()).unwrap();
+    assert_eq!(restored.prompt.as_ref(), "请总结");
+    assert_eq!(restored.reply.as_ref(), "这是摘要。");
+    assert_eq!(restored.pdf_name.as_deref(), Some("notes.pdf"));
+    assert!(restored.image.as_ref() == Some(&image));
+    assert!(restored.proposal.is_none());
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Target {
     Notes((u64, u64)),
@@ -268,6 +354,7 @@ fn chat(
     expanded: Signal<bool>,
     browser: Signal<bool>,
     notes: NoteAssistant,
+    scope: Option<Arc<str>>,
     #[cfg(target_os = "linux")] web: BrowserAssistant,
 ) -> impl IntoElement {
     let active_tab = move || match browser.get() {
@@ -284,6 +371,9 @@ fn chat(
     let picking = signal(false);
     let attachment_error = signal(None::<&'static str>);
     let turns = signal(Vec::<Turn>::new());
+    let loading = signal(scope.is_some());
+    let scope = stored(scope);
+    let history_error = signal(None::<&'static str>);
     let busy = signal(false);
     let request = stored(None::<Spawned<()>>);
     let restore_attachment = move || {
@@ -308,6 +398,36 @@ fn chat(
             after_render(move || thread.scroll_to_end(false));
         }
     };
+    if let Some(scope) = scope.get() {
+        effect(move || {
+            let scope = scope.clone();
+            spawn(async move {
+                let result = network(async move {
+                    local_db::open()
+                        .await?
+                        .turns(&scope)
+                        .await
+                        .map_err(|_| Error::LocalNotes)?
+                        .into_iter()
+                        .map(Turn::from_archive)
+                        .collect::<Result<Vec<_>, _>>()
+                })
+                .await;
+                match result {
+                    Ok(history) => {
+                        turns.set(history);
+                        follow();
+                    }
+                    Err(_) => {
+                        let message = "无法读取本机对话记录。请重开 Workspace 后重试。";
+                        history_error.set(Some(message));
+                        announce_for_accessibility(message);
+                    }
+                }
+                loading.set(false);
+            });
+        });
+    }
     let finish = move |status: Option<&'static str>| {
         turns.update(|turns| turns.last_mut().unwrap().status = status);
         busy.set(false);
@@ -341,7 +461,7 @@ fn chat(
         }
     };
     let send = move |mode: SendMode| {
-        if busy.get_untracked() || picking.get_untracked() {
+        if busy.get_untracked() || loading.get_untracked() || picking.get_untracked() {
             return;
         }
         let tab = active_tab();
@@ -424,7 +544,28 @@ fn chat(
         busy.set(true);
         at_end.set(true);
         follow();
+        let scope = scope.get();
         let task = async move {
+            let complete = async || {
+                if let Some(scope) = scope.clone() {
+                    let turn = turns.with_untracked(|turns| turns.last().unwrap().clone());
+                    let result = network(async move {
+                        local_db::open()
+                            .await?
+                            .append_turn(&scope, turn.archive()?)
+                            .await
+                            .map_err(|_| Error::LocalNotes)
+                    })
+                    .await;
+                    if result.is_err() {
+                        let message =
+                            "这条对话未能保存到本机。关闭 Workspace 前请复制需要保留的内容。";
+                        history_error.set(Some(message));
+                        announce_for_accessibility(message);
+                    }
+                }
+                finish(None);
+            };
             if let SendMode::Image(ratio) = mode {
                 let request_prompt = prompt.clone();
                 let result = crate::session::network(async move {
@@ -435,7 +576,7 @@ fn chat(
                 match result {
                     Ok(image) => {
                         turns.update(|turns| turns.last_mut().unwrap().image = Some(image));
-                        finish(None);
+                        complete().await;
                     }
                     Err(error) => {
                         if draft.with_untracked(String::is_empty) {
@@ -550,7 +691,7 @@ fn chat(
                             apply(index);
                         }
                     }
-                    finish(None);
+                    complete().await;
                 }
                 Err(error) => {
                     restore_attachment();
@@ -858,9 +999,10 @@ fn chat(
                     },
                 ))
                 .child(when(
-                    move || attachment_error.get().is_some() || (browser.get() && pdf.with(Option::is_some)),
+                    move || attachment_error.get().is_some() || history_error.get().is_some()
+                        || (browser.get() && pdf.with(Option::is_some)),
                     move || {
-                        text(move || attachment_error.get().unwrap_or("请切回笔记后发送 PDF。"))
+                        text(move || attachment_error.get().or_else(|| history_error.get()).unwrap_or("请切回笔记后发送 PDF。"))
                             .test_id("assistant-attachment-status")
                             .text_size(zoom.size(12.0))
                             .text_color(move || theme().muted_foreground)
@@ -931,7 +1073,7 @@ fn chat(
                             ).icon(Some(IconName::Paperclip)).px(zoom.size(6.0)).h(toolbar_button_height),
                         ))
                         .child({
-                            let disabled = move || busy.get() || picking.get() || pdf.with(Option::is_some) || pending_image.with(Option::is_some) || draft.with(|value| value.trim().is_empty());
+                            let disabled = move || busy.get() || loading.get() || picking.get() || pdf.with(Option::is_some) || pending_image.with(Option::is_some) || draft.with(|value| value.trim().is_empty());
                             styled_menu(Align::End)
                                 .placement(Placement::Top)
                                 .trigger(
@@ -957,7 +1099,7 @@ fn chat(
                                         || "共享网页并发送",
                                         false,
                                         move || {
-                                            busy.get() || picking.get() || pdf.with(Option::is_some)
+                                            busy.get() || loading.get() || picking.get() || pdf.with(Option::is_some)
                                                 || pending_image.with(Option::is_some)
                                                 || web.page.get().is_none()
                                                 || draft.with(|value| value.trim().is_empty())
@@ -980,7 +1122,7 @@ fn chat(
                             "assistant-send",
                             move || if busy.get() { "停止" } else { "发送" },
                             true,
-                            move || !busy.get() && (picking.get() || if pdf.with(Option::is_some) {
+                            move || !busy.get() && (loading.get() || picking.get() || if pdf.with(Option::is_some) {
                                 active_tab() != Tab::Notes || pending_image.with(Option::is_some)
                             } else {
                                 draft.with(|value| value.trim().is_empty()) && pending_image.with(Option::is_none)

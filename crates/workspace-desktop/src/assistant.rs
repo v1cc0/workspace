@@ -22,7 +22,7 @@ pub(crate) const PROMPT_LIMIT: u32 = 12_000;
 #[cfg(target_os = "linux")]
 pub(crate) const PAGE_TEXT_LIMIT: usize = 12_000;
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Deserialize, Serialize)]
 pub(crate) enum Tab {
     Notes,
     #[cfg(target_os = "linux")]
@@ -311,6 +311,23 @@ impl PartialEq for GeneratedImage {
 }
 
 impl GeneratedImage {
+    pub(crate) fn from_png(bytes: Vec<u8>) -> Result<Self, Error> {
+        let size = nsh_core::picker::image_size(&bytes).ok_or(Error::ImageResponse)?;
+        let (width, height) = (size.width.0, size.height.0);
+        if !bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+            || !(1..=4096).contains(&width)
+            || !(1..=4096).contains(&height)
+        {
+            return Err(Error::ImageResponse);
+        }
+        Ok(Self {
+            bytes: bytes.into(),
+            width,
+            height,
+            external_path: Arc::new(std::sync::Mutex::new(None)),
+        })
+    }
+
     pub(crate) fn materialize(&self) -> std::io::Result<std::path::PathBuf> {
         let mut stored = self
             .external_path
@@ -536,20 +553,7 @@ async fn request_image(
         .as_str()
         .ok_or(Error::ImageResponse)?;
     let bytes = STANDARD.decode(data).map_err(|_| Error::ImageResponse)?;
-    let size = nsh_core::picker::image_size(&bytes).ok_or(Error::ImageResponse)?;
-    let (width, height) = (size.width.0, size.height.0);
-    if !bytes.starts_with(b"\x89PNG\r\n\x1a\n")
-        || !(1..=4096).contains(&width)
-        || !(1..=4096).contains(&height)
-    {
-        return Err(Error::ImageResponse);
-    }
-    Ok(GeneratedImage {
-        bytes: bytes.into(),
-        width,
-        height,
-        external_path: Arc::new(std::sync::Mutex::new(None)),
-    })
+    GeneratedImage::from_png(bytes)
 }
 
 fn check_status(status: StatusCode) -> Result<(), Error> {

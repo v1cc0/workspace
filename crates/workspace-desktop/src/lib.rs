@@ -6,6 +6,7 @@ mod atomic_file;
 #[cfg(target_os = "linux")]
 pub mod browser;
 mod config;
+mod local_db;
 mod note_file;
 mod note_outbox;
 mod note_pdf;
@@ -129,6 +130,7 @@ fn workspace(persist_scale: bool) -> impl IntoElement {
             content,
             browser_mode,
             note_assistant,
+            account_state,
             #[cfg(target_os = "linux")]
             browser_assistant,
         ))

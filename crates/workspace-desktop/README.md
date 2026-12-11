@@ -18,11 +18,11 @@ WORKSPACE_PUBLIC_ORIGIN=http://127.0.0.1:1 GTK_IM_MODULE=fcitx nsh test crates/w
 GTK_IM_MODULE=fcitx cargo test --locked --test browser_proxy native_browser -- --ignored --nocapture
 ```
 
-先按 [登录服务说明](../workspace-server/README.md) 建库并启动服务，再从仓库根目录运行桌面。点击「使用 GitHub 登录」，在系统浏览器授权，然后回到桌面确认 GitHub 用户名。服务默认位于 `http://127.0.0.1:8789`。
+桌面默认连接 `https://ws.studiov.top`。点击「使用 GitHub 登录」，在系统浏览器授权，再回到桌面确认 GitHub 用户名。开发或自托管时，可设置 `WORKSPACE_PUBLIC_ORIGIN` 覆盖地址，例如 `WORKSPACE_PUBLIC_ORIGIN=http://127.0.0.1:8789 workspace`。本机服务的安装见 [登录服务说明](../workspace-server/README.md)。
 
 首次运行 `workspace` 时，应用在 `~/.config/workspace/` 创建 [config.toml.example](config.toml.example)。若设置了绝对路径 `XDG_CONFIG_HOME`，应用使用 `$XDG_CONFIG_HOME/workspace/`。应用保留目录中已有的示例和配置文件。
 
-桌面依次查找 `WORKSPACE_PUBLIC_ORIGIN` 环境变量、桌面 `config.toml` 的 `public_origin`、`~/.workspace-server/config.toml` 的 `public_origin` 或 `listen`，最后使用默认地址。旧服务端配置 `server/config.toml` 仍可作为回退。连接远程服务时，可把示例复制为桌面 `config.toml`，并填入远程登录地址。修改后重启桌面。
+`config.toml` 只用于窗口缩放等本机偏好。桌面不再读取 `backend`、`public_origin` 或 `tunnel_certificate`，也不读取服务端配置。下次保存窗口缩放时会移除这些旧字段，保留其他设置。
 
 桌面在启动时从系统凭据库恢复会话，再向服务验证。Linux 登录后保存会话时，如果钥匙串已锁定，Workspace 会请求系统弹出解锁窗口。取消解锁或凭据库不可用时，登录仅在本次运行有效。可在账户菜单选择「重试保存登录」。退出登录会撤销当前服务端会话并清除已保存的凭据。若服务不可达，桌面会提示远端会话尚未撤销。
 
@@ -36,7 +36,9 @@ GTK_IM_MODULE=fcitx cargo test --locked --test browser_proxy native_browser -- -
 
 登录后选择「导入 Markdown 文件目录」，再在系统选择器中选择文件夹。Workspace 导入该目录直属的 `.md` 和 `.markdown` 文件，不扫描子目录，不修改源文件。相同路径和内容不会重复导入。文件先写入当前账户的本机库，再自动同步。窗口重开后，验证账户即可继续同步。可以在「打开本机笔记」中查看已导入的文件。
 
-每个账户的本机笔记库位于 `~/.config/workspace/notes/`，也可通过 `XDG_CONFIG_HOME` 更改配置根目录。加密密钥按服务器与账户存放在系统钥匙串中。旧版待同步草稿会复制到新库，旧库保留。断网时，若本次运行已验证过账户，仍可打开本机笔记。可用「恢复待同步笔记」找回其他草稿。
+桌面将账户资料、隧道设置、本机笔记和助手对话放在同一个加密 Turso 数据库 `~/.config/workspace/workspace.db`。数据库密钥与登录令牌都保存在系统钥匙串。断网时，如果钥匙串中的凭据与此前已验证的会话相符，仍可打开本机笔记和对话；云端服务仍需在线验证。
+
+升级后首次打开本机笔记库时，Workspace 会复制同一登录地址、同一账户的旧笔记，保留旧库。先通过「打开本机笔记」和「恢复待同步笔记」检查每个旧账户，再删除 `notes/`。旧地址的笔记不会归到新地址名下。若 `server/` 中曾有自托管数据库，请先按服务端说明迁移或备份；桌面不会把服务端数据复制到 `workspace.db`。
 
 可用「另存为 Markdown」保留正文的本地副本。手动保存已打开的本地文件时，应用检测到磁盘版本有改动会保留草稿。打开其他笔记或关闭窗口前，应用会先尝试保存；若草稿未写入本机或服务器，应用会询问是否放弃。
 
@@ -50,7 +52,7 @@ GTK_IM_MODULE=fcitx cargo test --locked --test browser_proxy native_browser -- -
 
 「笔记」和「浏览」位于窗口顶部正中。点未选中的标签可切换页面，点当前标签可打开菜单。Linux 桌面可用 `Alt+1` 和 `Alt+2` 切换。浏览器页内按 `Ctrl+L` 聚焦地址栏。服务启用 QUIC 后，登录用户可输入地址或使用「浏览」菜单中的常用网站。网站要求验证时，请按网页提示手动完成。WebKit 通过本机代理和已认证的 QUIC 连接访问网页。注销或隧道中断会关闭网页并清空地址和历史。连接恢复后可重新打开网页。
 
-登录或恢复会话时，桌面从服务器取得 QUIC 地址、TLS 名称和可选的公开信任证书。桌面按服务器和账户把这些参数保存在配置目录的 `connections.db`，不需要填写客户端隧道设置。登录令牌仍由系统钥匙串保存。远程浏览要求客户端能直接访问服务器公布的 UDP 端口。
+登录或恢复会话时，桌面从服务器取得 QUIC 地址、TLS 名称和可选的公开信任证书，并按服务器和账户保存在 `workspace.db`。旧的 `connections.db` 仅缓存这些可重新取得的设置，新版不再使用。远程浏览要求客户端能直接访问服务器公布的 UDP 端口。
 
 `tests/browser_proxy.rs` 使用正式的本机代理和受控 QUIC 测试出口，验证 HTTP、HTTPS、重定向、子资源、WebSocket 及断连后无直连。测试证书只在临时测试会话中受信任。
 
@@ -74,7 +76,7 @@ GTK_IM_MODULE=fcitx cargo test --locked --test browser_proxy native_browser -- -
 
 在 Linux 的「浏览」页，输入任务后点「共享网页并发送」，可让助手摘取或总结当前视口的可见文字。普通「发送」只传聊天消息。助手每条消息可执行一次网页操作，支持滚动主页面、查找文字、打开当前站点上的可见链接。打开链接前会显示链接文字供确认。
 
-对话只保留在当前窗口。每次发送会附带当前标签页最近 12 轮普通成功对话。共享过网页、附加过 PDF 或图片、生成过图片的对话不会随之后的请求重发，已有笔记和浏览历史也不会自动发送。请求关闭 Responses 对象存储。API 用量由配置的服务商计费。
+完成的对话（含图片）按服务器和账户保存在本机，重开后可继续。未发送的草稿、中断的回复、PDF 原件和待确认操作不保存。每次发送会附带当前标签页最近 12 轮普通成功对话。共享过网页、附加过 PDF 或图片、生成过图片的对话不会随之后的请求重发，已有笔记和浏览历史也不会自动发送。请求关闭 Responses 对象存储。API 用量由配置的服务商计费。
 
 ### 在另一台 Linux 机器构建
 

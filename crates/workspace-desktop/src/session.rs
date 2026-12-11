@@ -38,7 +38,7 @@ pub enum Error {
 impl Error {
     pub fn message(self) -> &'static str {
         match self {
-            Self::Configuration => "登录配置无效。请检查 config.toml 或 WORKSPACE_PUBLIC_ORIGIN。",
+            Self::Configuration => "登录服务地址无效。请检查 WORKSPACE_PUBLIC_ORIGIN。",
             Self::Unavailable => "无法连接登录服务，请重试。",
             Self::InvalidResponse => "登录服务返回了无效响应，请重试。",
             Self::Unauthorized | Self::Expired => "登录已过期，请重新登录。",
@@ -47,7 +47,7 @@ impl Error {
             Self::NoteConflict => "云端已有新版本，当前草稿仍保留。",
             Self::NoteTooLarge => "标题最多 120 字，正文最多 1 MiB。",
             Self::NoteDirectory => "无法读取所选目录。",
-            Self::LocalNotes => "无法访问本地加密笔记库。",
+            Self::LocalNotes => "无法访问本机加密数据库。",
             Self::TunnelUnavailable => "服务器尚未启用 QUIC 隧道。",
             Self::TunnelStorage => "无法保存服务器下发的隧道设置。",
         }
@@ -198,7 +198,7 @@ pub struct Session {
     pub token: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize, serde::Serialize)]
 pub(crate) struct Profile {
     pub id: i64,
     pub login: String,
@@ -410,7 +410,7 @@ impl Api {
         URL_SAFE_NO_PAD.encode(Sha256::digest(format!("{}#{user}", self.origin)))
     }
 
-    pub(crate) async fn notes_key(&self, scope: String, create: bool) -> Result<[u8; 32], Error> {
+    pub(crate) async fn store_key(scope: String, create: bool) -> Result<[u8; 32], Error> {
         vault(NOTES_VAULT, scope, false, move |entry| {
             match entry.get_secret() {
                 Ok(bytes) => Ok(bytes.try_into().ok()),
@@ -429,6 +429,38 @@ impl Api {
         .ok()
         .flatten()
         .ok_or(Error::LocalNotes)
+    }
+
+    pub(crate) async fn remember(&self, token: &str, profile: &Profile) -> Result<(), Error> {
+        let data = serde_json::to_string(&(token_fingerprint(token), profile))
+            .map_err(|_| Error::LocalNotes)?;
+        crate::local_db::open()
+            .await?
+            .save("auth", self.origin.as_str(), Some(data))
+            .await
+            .map_err(|_| Error::LocalNotes)
+    }
+
+    pub(crate) async fn remembered(&self, token: &str) -> Result<Option<Profile>, Error> {
+        let Some(data) = crate::local_db::open()
+            .await?
+            .state("auth", self.origin.as_str())
+            .await
+            .map_err(|_| Error::LocalNotes)?
+        else {
+            return Ok(None);
+        };
+        let (fingerprint, profile): (String, Profile) =
+            serde_json::from_str(&data).map_err(|_| Error::LocalNotes)?;
+        Ok((fingerprint == token_fingerprint(token)).then_some(profile))
+    }
+
+    pub(crate) async fn forget_profile(&self) {
+        if let Ok(db) = crate::local_db::open().await
+            && db.save("auth", self.origin.as_str(), None).await.is_err()
+        {
+            log::warn!("Could not clear the local Workspace profile");
+        }
     }
 
     pub(crate) async fn restore(&self) -> Result<Option<String>, VaultError> {
@@ -502,6 +534,10 @@ async fn decode_limited<T: DeserializeOwned>(
         body.extend_from_slice(&chunk);
     }
     serde_json::from_slice(&body).map_err(|_| Error::InvalidResponse)
+}
+
+fn token_fingerprint(token: &str) -> String {
+    URL_SAFE_NO_PAD.encode(Sha256::digest(token))
 }
 
 pub(crate) fn valid_token(token: &str) -> bool {

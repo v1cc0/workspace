@@ -1,16 +1,20 @@
 use std::{
-    fs::{self, File, OpenOptions},
+    future::Future,
     path::{Path, PathBuf},
     sync::Arc,
 };
 
+#[cfg(test)]
+use std::fs;
+
 use serde::{Deserialize, Serialize};
-use tokio::sync::Mutex;
-use turso::{Builder, Connection, EncryptionOpts, params, transaction::TransactionBehavior};
+use turso::{params, transaction::TransactionBehavior};
 use workspace_protocol::{NOTE_PAGE_SIZE, Note, NoteHead, NotePage, NoteText};
 
 use crate::{
-    config, note_file,
+    config,
+    local_db::{self, Database},
+    note_file,
     session::{Api, Error},
 };
 
@@ -45,133 +49,85 @@ impl Draft {
 }
 
 #[derive(Clone)]
-pub(crate) struct Outbox(Arc<Database>);
-
-struct Database {
-    connection: Mutex<Connection>,
-    _lock: File,
-}
+pub(crate) struct Outbox(Arc<Database>, String);
 
 impl Outbox {
     pub async fn open(api: &Api, user: i64) -> Result<Self, Error> {
         let scope = api.notes_scope(user);
         let name = format!("{scope}.db");
-        let directory = config::config_dir().ok_or(Error::LocalNotes)?.join("notes");
-        let legacy = legacy_dir().map(|directory| directory.join(&name));
-        fs::create_dir_all(&directory).map_err(|_| Error::LocalNotes)?;
-        let db = directory.join(name);
-        let lock = Self::lock(&db)?;
-        let exists = |path: &Path| path.try_exists().map_err(|_| Error::LocalNotes);
-        let legacy = match legacy {
-            Some(path) if exists(&path)? => Some(path),
-            _ => None,
+        let dir = config::config_dir().ok_or(Error::LocalNotes)?;
+        let store = Self(local_db::open().await?.clone(), scope.clone());
+        let old = dir.join("notes").join(&name);
+        // Prefer the newer notes database to avoid restoring drafts deleted after its import.
+        let source = if old.try_exists().map_err(|_| Error::LocalNotes)? {
+            Some(old)
+        } else {
+            legacy_dir().map(|directory| directory.join(name))
         };
-        let key = api
-            .notes_key(scope, !exists(&db)? && legacy.is_none())
-            .await?;
-        let store = Self::open_locked(&db, key, lock).await?;
-        store.migrate(legacy.as_deref(), key).await?;
+        if let Some(path) = source
+            && path.try_exists().map_err(|_| Error::LocalNotes)?
+        {
+            store
+                .migrate(&path, Api::store_key(scope, false))
+                .await
+                .map_err(|_| Error::LocalNotes)?;
+        }
         Ok(store)
     }
 
-    async fn migrate(&self, legacy: Option<&Path>, key: [u8; 32]) -> Result<(), Error> {
+    async fn migrate(
+        &self,
+        path: &Path,
+        key: impl Future<Output = Result<[u8; 32], Error>> + Send,
+    ) -> anyhow::Result<()> {
         let mut conn = self.0.connection.lock().await;
-        let mut rows = conn
-            .query("PRAGMA user_version", ())
-            .await
-            .map_err(|_| Error::LocalNotes)?;
-        let version: i64 = rows
-            .next()
-            .await
-            .map_err(|_| Error::LocalNotes)?
-            .ok_or(Error::LocalNotes)?
-            .get(0)
-            .map_err(|_| Error::LocalNotes)?;
-        drop(rows);
-        if version >= 1 {
-            return Ok(());
-        }
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Concurrent)
-            .await
-            .map_err(|_| Error::LocalNotes)?;
-        if let Some(path) = legacy {
-            let old = Self::open_locked(path, key, Self::lock(path)?).await?;
-            let old = old.0.connection.lock().await;
-            let mut drafts = old
-                .query("SELECT draft FROM drafts ORDER BY rowid", ())
-                .await
-                .map_err(|_| Error::LocalNotes)?;
-            while let Some(row) = drafts.next().await.map_err(|_| Error::LocalNotes)? {
-                let json: String = row.get(0).map_err(|_| Error::LocalNotes)?;
-                let draft = decode(&json)?;
-                tx.execute(
-                    "INSERT OR IGNORE INTO drafts (id, draft) VALUES (?1, ?2)",
-                    params![draft.id, json],
-                )
-                .await
-                .map_err(|_| Error::LocalNotes)?;
-            }
-        }
-        tx.execute("PRAGMA user_version = 1", ())
-            .await
-            .map_err(|_| Error::LocalNotes)?;
-        tx.commit().await.map_err(|_| Error::LocalNotes)
-    }
-
-    fn lock(path: &Path) -> Result<File, Error> {
-        let mut options = OpenOptions::new();
-        options.read(true).write(true).create(true).truncate(false);
-        #[cfg(unix)]
+            .await?;
+        if tx
+            .execute(
+                "INSERT OR IGNORE INTO imported_notes VALUES (?1)",
+                [self.1.as_str()],
+            )
+            .await?
+            == 0
         {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
+            tx.rollback().await?;
+            return Ok(());
         }
-        let lock = options
-            .open(path.with_extension("lock"))
-            .map_err(|_| Error::LocalNotes)?;
-        // Use the same owner for key creation and database writes.
-        lock.try_lock().map_err(|_| Error::LocalNotes)?;
-        Ok(lock)
+        let _lock =
+            Database::lock(path).map_err(|_| anyhow::anyhow!("Legacy note database is in use"))?;
+        let key = key
+            .await
+            .map_err(|_| anyhow::anyhow!("Legacy note database key is not available"))?;
+        let old = Database::connect(path, key).await?;
+        let mut drafts = old
+            .query("SELECT draft FROM drafts ORDER BY rowid", ())
+            .await?;
+        while let Some(row) = drafts.next().await? {
+            let json: String = row.get(0)?;
+            let draft = decode(&json).map_err(|_| anyhow::anyhow!("Invalid legacy draft"))?;
+            tx.execute(
+                "INSERT OR IGNORE INTO notes VALUES (?1, ?2, ?3)",
+                params![self.1.clone(), draft.id, json],
+            )
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
     }
 
-    async fn open_locked(path: &Path, key: [u8; 32], lock: File) -> Result<Self, Error> {
-        let conn = Builder::new_local(path.to_str().ok_or(Error::LocalNotes)?)
-            .experimental_encryption(true)
-            .with_encryption(EncryptionOpts {
-                cipher: "aegis256".into(),
-                hexkey: key.iter().map(|byte| format!("{byte:02x}")).collect(),
-            })
-            .build()
-            .await
-            .and_then(|db| db.connect())
-            .map_err(|_| Error::LocalNotes)?;
-        conn.execute("PRAGMA synchronous = FULL", ())
-            .await
-            .map_err(|_| Error::LocalNotes)?;
-        let mut mode = conn
-            .query("PRAGMA journal_mode = mvcc", ())
-            .await
-            .map_err(|_| Error::LocalNotes)?;
-        let row = mode
-            .next()
-            .await
-            .map_err(|_| Error::LocalNotes)?
-            .ok_or(Error::LocalNotes)?;
-        if row.get::<String>(0).map_err(|_| Error::LocalNotes)? != "mvcc" {
-            return Err(Error::LocalNotes);
-        }
-        drop(mode);
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS drafts (id TEXT PRIMARY KEY NOT NULL, draft TEXT NOT NULL)",
-            (),
-        )
-        .await
-        .map_err(|_| Error::LocalNotes)?;
-        Ok(Self(Arc::new(Database {
-            connection: Mutex::new(conn),
-            _lock: lock,
-        })))
+    #[cfg(test)]
+    fn lock(path: &Path) -> std::io::Result<std::fs::File> {
+        Database::lock(path)
+    }
+
+    #[cfg(test)]
+    async fn open_locked(path: &Path, key: [u8; 32], lock: std::fs::File) -> anyhow::Result<Self> {
+        Ok(Self(
+            Database::open(path, key, lock).await?,
+            "test-account".into(),
+        ))
     }
 
     pub async fn save(&self, draft: Draft) -> Result<(), Error> {
@@ -182,8 +138,8 @@ impl Outbox {
             .await
             .map_err(|_| Error::LocalNotes)?;
         tx.execute(
-            "INSERT OR REPLACE INTO drafts (id, draft) VALUES (?1, ?2)",
-            params![draft.id, json],
+            "INSERT OR REPLACE INTO notes VALUES (?1, ?2, ?3)",
+            params![self.1.clone(), draft.id, json],
         )
         .await
         .map_err(|_| Error::LocalNotes)?;
@@ -195,7 +151,10 @@ impl Outbox {
             .connection
             .lock()
             .await
-            .execute("DELETE FROM drafts WHERE id = ?1", [id])
+            .execute(
+                "DELETE FROM notes WHERE scope = ?1 AND id = ?2",
+                params![self.1.clone(), id],
+            )
             .await
             .map_err(|_| Error::LocalNotes)?;
         Ok(())
@@ -203,20 +162,23 @@ impl Outbox {
 
     pub async fn latest(&self, except: String) -> Result<Option<Draft>, Error> {
         self.read(
-            "SELECT draft FROM drafts WHERE id != ?1 AND json_extract(draft, '$.state') IS NOT 'Synced' ORDER BY rowid DESC LIMIT 1",
+            "SELECT draft FROM notes WHERE scope = ?1 AND id != ?2 AND json_extract(draft, '$.state') IS NOT 'Synced' ORDER BY rowid DESC LIMIT 1",
             except,
         )
         .await
     }
 
     pub async fn find(&self, id: String) -> Result<Option<Draft>, Error> {
-        self.read("SELECT draft FROM drafts WHERE id = ?1", id)
+        self.read("SELECT draft FROM notes WHERE scope = ?1 AND id = ?2", id)
             .await
     }
 
     async fn read(&self, sql: &str, id: String) -> Result<Option<Draft>, Error> {
         let conn = self.0.connection.lock().await;
-        let mut rows = conn.query(sql, [id]).await.map_err(|_| Error::LocalNotes)?;
+        let mut rows = conn
+            .query(sql, params![self.1.clone(), id])
+            .await
+            .map_err(|_| Error::LocalNotes)?;
         let Some(row) = rows.next().await.map_err(|_| Error::LocalNotes)? else {
             return Ok(None);
         };
@@ -256,7 +218,7 @@ impl Outbox {
 
     async fn next_import(&self, except: String) -> Result<Option<Draft>, Error> {
         self.read(
-            "SELECT draft FROM drafts WHERE id != ?1 AND json_extract(draft, '$.state') = 'Import' ORDER BY rowid LIMIT 1",
+            "SELECT draft FROM notes WHERE scope = ?1 AND id != ?2 AND json_extract(draft, '$.state') = 'Import' ORDER BY rowid LIMIT 1",
             except,
         ).await
     }
@@ -265,11 +227,12 @@ impl Outbox {
         let conn = self.0.connection.lock().await;
         let mut rows = conn
             .query(
-                "SELECT id, json_extract(draft, '$.latest.title') AS title FROM drafts
-             WHERE instr(lower(title), lower(?1)) > 0
-                OR instr(lower(json_extract(draft, '$.latest.markdown')), lower(?1)) > 0
-             ORDER BY rowid DESC LIMIT ?2 OFFSET ?3",
+                "SELECT id, json_extract(draft, '$.latest.title') AS title FROM notes
+             WHERE scope = ?1 AND (instr(lower(title), lower(?2)) > 0
+                OR instr(lower(json_extract(draft, '$.latest.markdown')), lower(?2)) > 0)
+             ORDER BY rowid DESC LIMIT ?3 OFFSET ?4",
                 params![
+                    self.1.clone(),
                     search.trim(),
                     i64::from(NOTE_PAGE_SIZE + 1),
                     i64::from(page) * i64::from(NOTE_PAGE_SIZE)
@@ -325,8 +288,8 @@ impl Outbox {
             let json = serde_json::to_string(&draft).map_err(|_| Error::LocalNotes)?;
             let changed = tx
                 .execute(
-                    "INSERT OR IGNORE INTO drafts (id, draft) VALUES (?1, ?2)",
-                    params![draft.id, json],
+                    "INSERT OR IGNORE INTO notes VALUES (?1, ?2, ?3)",
+                    params![self.1.clone(), draft.id, json],
                 )
                 .await
                 .map_err(|_| Error::LocalNotes)?;
@@ -477,11 +440,12 @@ async fn imports_markdown_before_sending_and_retains_the_local_copy() {
     edited.latest.markdown.push_str("\n断线时修改");
     let latest = edited.latest.clone();
     store.save(edited).await.unwrap();
-    let other = dir.path().join("other.db");
-    let other = Outbox::open_locked(&other, [0x25; 32], Outbox::lock(&other).unwrap())
-        .await
-        .unwrap();
+    let other = Outbox(store.0.clone(), "other-account".into());
     assert!(other.find(id.clone()).await.unwrap().is_none());
+    assert!(other.notes(0, "").await.unwrap().notes.is_empty());
+    other.delete(id.clone()).await.unwrap();
+    assert!(store.find(id.clone()).await.unwrap().is_some());
+    drop(other);
     drop(store);
 
     let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -594,12 +558,16 @@ async fn migrates_legacy_drafts_once_without_removing_the_old_database() {
     let new_path = directory.path().join("notes.db");
     let key = [0x31; 32];
     let id = "x".repeat(43);
-    let old = Outbox::open_locked(&old_path, key, Outbox::lock(&old_path).unwrap())
-        .await
-        .unwrap();
+    let old = Database::connect(&old_path, key).await.unwrap();
     {
         // Databases from older releases have no state field.
-        let conn = old.0.connection.lock().await;
+        old.execute(
+            "CREATE TABLE drafts (id TEXT PRIMARY KEY NOT NULL, draft TEXT NOT NULL)",
+            (),
+        )
+        .await
+        .unwrap();
+        let conn = &old;
         let json = serde_json::json!({"id": id, "revision": 1, "pending": null,
             "latest": {"title": "Earlier draft", "markdown": "pending"}})
         .to_string();
@@ -614,7 +582,14 @@ async fn migrates_legacy_drafts_once_without_removing_the_old_database() {
     let store = Outbox::open_locked(&new_path, key, Outbox::lock(&new_path).unwrap())
         .await
         .unwrap();
-    store.migrate(Some(&old_path), key).await.unwrap();
+    assert!(
+        store
+            .migrate(&old_path, async { Err(Error::LocalNotes) })
+            .await
+            .is_err()
+    );
+    assert!(store.find(id.clone()).await.unwrap().is_none());
+    store.migrate(&old_path, async { Ok(key) }).await.unwrap();
     assert_eq!(store.latest(String::new()).await.unwrap().unwrap().id, id);
     store
         .save(Draft::synced(id.clone(), 2, NoteText::default()))
@@ -625,7 +600,10 @@ async fn migrates_legacy_drafts_once_without_removing_the_old_database() {
         .await
         .unwrap();
     let old_lock = Outbox::lock(&old_path).unwrap();
-    store.migrate(Some(&old_path), key).await.unwrap();
+    store
+        .migrate(&old_path, async { panic!("Migration already completed") })
+        .await
+        .unwrap();
     drop(old_lock);
     assert!(old_path.exists());
     assert!(store.latest(String::new()).await.unwrap().is_none());

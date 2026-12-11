@@ -1,19 +1,16 @@
 use std::{
     env, fs,
     io::{self, ErrorKind, Write},
-    net::SocketAddr,
     ops::RangeInclusive,
     path::{Path, PathBuf},
 };
-
-use serde::Deserialize;
 
 use crate::{atomic_file, session::Error};
 
 const EXAMPLE_NAME: &str = "config.toml.example";
 const CONFIG_NAME: &str = "config.toml";
 const EXAMPLE: &str = include_str!("../config.toml.example");
-const DEFAULT_ORIGIN: &str = "http://127.0.0.1:8789";
+const DEFAULT_ORIGIN: &str = "https://ws.studiov.top";
 pub(crate) const DEFAULT_WINDOW_SCALE: i32 = 100;
 pub(crate) const WINDOW_SCALE_RANGE: RangeInclusive<i32> = 80..=200;
 
@@ -99,48 +96,18 @@ fn save_window_scale_in(dir: &Path, scale: i32) -> io::Result<()> {
         *value.decor_mut() = existing.decor().clone();
     }
     document["window_scale"] = toml_edit::Item::Value(value);
+    document.remove("backend");
+    document.remove("public_origin");
+    document.remove("tunnel_certificate");
     atomic_file::save(&path, &document.to_string(), previous.as_deref())
-}
-
-#[derive(Default, Deserialize)]
-struct Config {
-    public_origin: Option<String>,
 }
 
 pub(crate) fn public_origin() -> Result<String, Error> {
     match env::var("WORKSPACE_PUBLIC_ORIGIN") {
         Ok(origin) => Ok(origin),
-        Err(env::VarError::NotPresent) => match config_dir() {
-            Some(dir) => read_origin(&dir, env::home_dir().as_deref()),
-            None => Ok(DEFAULT_ORIGIN.into()),
-        },
+        Err(env::VarError::NotPresent) => Ok(DEFAULT_ORIGIN.into()),
         Err(_) => Err(Error::Configuration),
     }
-}
-
-#[derive(Default, Deserialize)]
-struct ServerConfig {
-    public_origin: Option<String>,
-    listen: Option<SocketAddr>,
-}
-
-fn read_origin(dir: &Path, home: Option<&Path>) -> Result<String, Error> {
-    let desktop: Config = read_config(&dir.join(CONFIG_NAME))?;
-    if let Some(origin) = desktop.public_origin {
-        return Ok(origin);
-    }
-    let current = home.map(|home| home.join(".workspace-server/config.toml"));
-    let path = match current {
-        Some(path) if path.try_exists().map_err(|_| Error::Configuration)? => path,
-        _ => dir.join("server/config.toml"),
-    };
-    let server: ServerConfig = read_config(&path)?;
-    Ok(server.public_origin.unwrap_or_else(|| {
-        server.listen.map_or_else(
-            || DEFAULT_ORIGIN.into(),
-            |listen| format!("http://{listen}"),
-        )
-    }))
 }
 
 fn read_config<T: Default + serde::de::DeserializeOwned>(path: &Path) -> Result<T, Error> {
@@ -165,13 +132,7 @@ mod tests {
         write_example_in(&dir)?;
         assert_eq!(fs::read_to_string(&example)?, EXAMPLE);
         assert!(!config.exists());
-        assert_eq!(
-            toml::from_str::<Config>(EXAMPLE)
-                .unwrap()
-                .public_origin
-                .as_deref(),
-            Some(DEFAULT_ORIGIN)
-        );
+        assert_eq!(toml::from_str::<toml::Table>(EXAMPLE).unwrap().len(), 1);
 
         fs::write(&example, "# edited example\n")?;
         fs::write(&config, "# personal settings\n")?;
@@ -190,7 +151,7 @@ mod tests {
         save_window_scale_in(&dir, 130)?;
         assert_eq!(read_window_scale(&dir), 130);
 
-        let config = "# My settings\npublic_origin = \"http://127.0.0.1:8790\" # login\nwindow_scale  = 130 # zoom\n\n[other]\nlegacy = true\n";
+        let config = "# My settings\nwindow_scale  = 130 # zoom\n\n[other]\nlegacy = true\n";
         let without_scale = config.replace("window_scale  = 130 # zoom\n", "");
         fs::write(&path, &without_scale)?;
         save_window_scale_in(&dir, 200)?;
@@ -200,11 +161,15 @@ mod tests {
             without_scale
         );
 
-        fs::write(&path, config)?;
+        fs::write(
+            &path,
+            format!(
+                "backend = \"192.168.11.11\"\npublic_origin = \"https://ws.studiov.top\"\ntunnel_certificate = \"ca.pem\"\n{config}"
+            ),
+        )?;
         save_window_scale_in(&dir, 100)?;
         assert_eq!(read_window_scale(&dir), 100);
         assert_eq!(fs::read_to_string(&path)?, config.replace("130", "100"));
-        assert_eq!(read_origin(&dir, None).unwrap(), "http://127.0.0.1:8790");
         Ok(())
     }
 
@@ -216,7 +181,6 @@ mod tests {
         for value in ["\"130\"", "130.0", "79", "201", "9223372036854775807"] {
             fs::write(&path, format!("window_scale = {value}\n"))?;
             assert_eq!(read_window_scale(dir), 100);
-            assert_eq!(read_origin(dir, None).unwrap(), DEFAULT_ORIGIN);
         }
         for config in ["[incomplete\n", "[window_scale]\ncustom = 1\n"] {
             fs::write(&path, config)?;
@@ -227,44 +191,6 @@ mod tests {
             );
             assert_eq!(fs::read_to_string(&path)?, config);
         }
-        Ok(())
-    }
-
-    #[test]
-    fn reads_current_setting_and_accepts_legacy_keys() -> io::Result<()> {
-        let temp = tempfile::tempdir()?;
-        let dir = temp.path();
-        let config = dir.join("config.toml");
-        assert_eq!(read_origin(dir, Some(dir)).unwrap(), DEFAULT_ORIGIN);
-        fs::write(&config, "legacy = true\n")?;
-        let server_dir = dir.join("server");
-        fs::create_dir(&server_dir)?;
-        let server_config = server_dir.join("config.toml");
-        fs::write(&server_config, "listen = \"127.0.0.1:8790\"\n")?;
-        assert_eq!(
-            read_origin(dir, Some(dir)).unwrap(),
-            "http://127.0.0.1:8790"
-        );
-        let current_server_dir = dir.join(".workspace-server");
-        fs::create_dir(&current_server_dir)?;
-        fs::write(
-            current_server_dir.join("config.toml"),
-            "public_origin = \"https://server.example.org\"\n",
-        )?;
-        assert_eq!(
-            read_origin(dir, Some(dir)).unwrap(),
-            "https://server.example.org"
-        );
-        fs::write(
-            &config,
-            "public_origin = \"https://workspace.example.org\"\n",
-        )?;
-        assert_eq!(
-            read_origin(dir, Some(dir)).unwrap(),
-            "https://workspace.example.org"
-        );
-        fs::write(&config, "public_origin = 123\n")?;
-        assert_eq!(read_origin(dir, Some(dir)), Err(Error::Configuration));
         Ok(())
     }
 }
