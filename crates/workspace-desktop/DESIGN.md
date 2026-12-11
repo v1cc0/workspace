@@ -2,7 +2,18 @@
 
 ## Scandinavian desktop
 
-A single top bar centers the page tabs, with the editable note title on the left and account actions on the right. Press an inactive tab to switch pages. Press the selected tab to open its actions. The account menu controls light, dark and system appearance and keeps sign-out last. The bottom bar holds context on the left, scale in the center and errors on the right. The browser groups address, history and bookmarks above its page. The embedded page owns its colors.
+A single top bar centers the page tabs, with the editable note title on the left and a zoom ruler, appearance menu and account actions on the right. Press an inactive tab to switch pages. Press the selected tab to open its actions. Appearance starts at the system setting; sign-out remains in the account menu. The bottom bar holds context on the left, workspace search in the center and errors on the right. The browser groups address, history and bookmarks above its page. The embedded page owns its colors.
+
+### Workspace tools motion inventory
+
+| State change | Motion and reduced motion |
+| --- | --- |
+| Ruler hover, press, focus and value changes | Thumb color transitions at `instant`; focus ring and tick snapping are immediate. Drag follows the pointer without smoothing. With reduced motion, only the color duration goes to zero. |
+| Appearance menu and search popup | Shared `instant` ease-out fade, with immediate focus; Escape restores focus to the trigger. No fade with reduced motion. |
+| Search trigger, result and pagination buttons | Shared hover and press colors at `instant`, immediate focus ring. Zero duration with reduced motion. |
+| Search awaiting results, empty, error or results received | Immediate text and row updates; no spinner or layout animation. |
+| Search result opened | Reuse the existing note/browser tab or assistant expansion motion; scroll to the matched conversation turn immediately. Existing reduced-motion behavior applies. |
+| Note image preview | Preserve the intrinsic aspect ratio, fit the column, and scroll the document normally. No animated resize. |
 
 Notes open in a full-document Markdown editor. The Notes menu offers Render Note, Open, Save, Save As and Vim. The same render action returns to the source. The system folder chooser imports Markdown into the active account's local library. Open Cloud Note and Open Local Note share the keyboard-dismissible picker. The title is a single-line field in the top bar. The bottom bar reports import results and save errors. Native confirmation protects the draft before replacing it or closing the window. UI text uses the system font and raw Markdown uses monospace. Window zoom scales the chrome, document and web page.
 

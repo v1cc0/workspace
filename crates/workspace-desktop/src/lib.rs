@@ -54,6 +54,7 @@ fn workspace(persist_scale: bool) -> impl IntoElement {
     let draft = signal(SAMPLE.to_owned());
     let browser_mode = signal(false);
     let (account, account_status, account_state) = account::account_control();
+    let chat_search = ui::assistant::ChatSearch::new();
     let (editor, note_actions, title, notes_status, note_assistant) =
         ui::notes(draft, browser_mode, account_state);
     #[cfg(target_os = "linux")]
@@ -103,7 +104,19 @@ fn workspace(persist_scale: bool) -> impl IntoElement {
                 .border_color(move || theme().border)
                 .child(left)
                 .child(navigation)
-                .child(view().flex_1().min_w_0().items_end().child(account)),
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w_0()
+                        .flex_row()
+                        .flex_wrap()
+                        .justify_end()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(zoom.ruler())
+                        .child(ui::appearance_menu())
+                        .child(account),
+                ),
         );
     let page = |browser| {
         let inactive = move || browser_mode.get() != browser;
@@ -131,6 +144,7 @@ fn workspace(persist_scale: bool) -> impl IntoElement {
             browser_mode,
             note_assistant,
             account_state,
+            chat_search,
             #[cfg(target_os = "linux")]
             browser_assistant,
         ))
@@ -139,5 +153,6 @@ fn workspace(persist_scale: bool) -> impl IntoElement {
             account_status,
             browser_status,
             notes_status,
+            ui::search::workspace_search(browser_mode, note_assistant, chat_search, account_state),
         ))
 }

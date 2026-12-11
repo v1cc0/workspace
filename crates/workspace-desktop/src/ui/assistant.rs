@@ -39,11 +39,12 @@ pub(crate) fn split(
     browser: Signal<bool>,
     notes: NoteAssistant,
     account: Account,
+    search: ChatSearch,
     #[cfg(target_os = "linux")] web: BrowserAssistant,
 ) -> impl IntoElement {
     let scope = computed(move || account.conversation_scope());
     let zoom = Zoom::current();
-    let expanded = signal(true);
+    let expanded = search.expanded;
     let panel_visible = signal(true);
     let split_frame = element_ref();
     let available = signal(0.0_f32);
@@ -170,6 +171,7 @@ pub(crate) fn split(
                                         browser,
                                         notes,
                                         scope.get().map(Arc::from),
+                                        search,
                                         #[cfg(target_os = "linux")]
                                         web,
                                     )
@@ -350,11 +352,77 @@ enum SendMode {
     Image(ImageRatio),
 }
 
+#[derive(Clone, Copy, PartialEq)]
+struct History {
+    turns: Signal<Vec<Turn>>,
+    thread: ElementRef,
+    loading: Signal<bool>,
+    error: Signal<Option<&'static str>>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ChatSearch {
+    history: Signal<Option<History>>,
+    expanded: Signal<bool>,
+}
+
+impl ChatSearch {
+    pub(crate) fn new() -> Self {
+        Self {
+            history: signal(None),
+            expanded: signal(true),
+        }
+    }
+
+    pub(super) fn status(self) -> Option<&'static str> {
+        let history = self.history.get()?;
+        if history.loading.get() {
+            Some("正在读取助手对话…")
+        } else {
+            history.error.get()
+        }
+    }
+
+    pub(super) fn matches(self, query: &str, skip: usize, limit: usize) -> Vec<(usize, String)> {
+        let Some(history) = self.history.get() else {
+            return Vec::new();
+        };
+        history.turns.with(|turns| {
+            turns
+                .iter()
+                .enumerate()
+                .rev()
+                .filter_map(|(index, turn)| {
+                    [&turn.prompt, &turn.reply]
+                        .into_iter()
+                        .find_map(|message| super::search::excerpt(message, query))
+                        .map(|snippet| (index, snippet))
+                })
+                .skip(skip)
+                .take(limit)
+                .collect()
+        })
+    }
+
+    pub(super) fn reveal(self, index: usize) {
+        let Some(history) = self.history.get_untracked() else {
+            return;
+        };
+        self.expanded.set(true);
+        after_render(move || {
+            history
+                .thread
+                .scroll_to_index(index as u32, Percentage(0.0), px(0.0), false)
+        });
+    }
+}
+
 fn chat(
     expanded: Signal<bool>,
     browser: Signal<bool>,
     notes: NoteAssistant,
     scope: Option<Arc<str>>,
+    search: ChatSearch,
     #[cfg(target_os = "linux")] web: BrowserAssistant,
 ) -> impl IntoElement {
     let active_tab = move || match browser.get() {
@@ -390,6 +458,18 @@ fn chat(
         }
     };
     let thread = element_ref();
+    let history = History {
+        turns,
+        thread,
+        loading,
+        error: history_error,
+    };
+    search.history.set(Some(history));
+    cleanup(move || {
+        if search.history.try_get().flatten() == Some(history) {
+            search.history.try_set(None);
+        }
+    });
     let input = element_ref();
     let input_selection = stored(nsh_core::element::Selection::default());
     let at_end = signal(true);

@@ -197,12 +197,7 @@ pub(crate) fn account_control() -> (impl IntoElement, impl Fn() -> ui::Feedback 
     effect(move || announce_for_accessibility(status.get().text()));
 
     let control = view()
-        .w_full()
-        .flex_row()
-        .flex_wrap()
-        .justify_end()
-        .items_center()
-        .gap(ui::Zoom::current().size(8.0))
+        .flex_shrink_0()
         .child(
             ui::action_button(
                 "account-action",
@@ -213,22 +208,28 @@ pub(crate) fn account_control() -> (impl IntoElement, impl Fn() -> ui::Feedback 
                 },
                 move || account.press(),
             )
-            .style_when(move || status.with(Status::has_session), |s| s.hidden()),
+            .style_when(
+                move || status.with(Status::has_session),
+                |s| s.hidden().pointer_events(PointerEvents::None),
+            ),
         )
-        .child(ui::account_menu(
-            move || match status.get() {
-                Status::SignedIn(profile, _) | Status::Unverified(Some(profile)) => {
-                    format!("GitHub · @{}", profile.login)
-                }
-                other if other.has_session() => "GitHub 账户".into(),
-                _ => "主题".into(),
-            },
+        .child(when(
             move || status.with(Status::has_session),
-            move || status.get().action(),
-            move || account.press(),
-            move || matches!(status.get(), Status::SignedIn(_, false)),
-            move || account.saving.get(),
-            move || account.retry_save(),
+            move || {
+                ui::account_menu(
+                    move || match status.get() {
+                        Status::SignedIn(profile, _) | Status::Unverified(Some(profile)) => {
+                            format!("GitHub · @{}", profile.login)
+                        }
+                        _ => "GitHub 账户".into(),
+                    },
+                    move || status.get().action(),
+                    move || account.press(),
+                    move || matches!(status.get(), Status::SignedIn(_, false)),
+                    move || account.saving.get(),
+                    move || account.retry_save(),
+                )
+            },
         ));
     (
         control,

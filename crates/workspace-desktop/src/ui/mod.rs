@@ -2,9 +2,10 @@ pub(crate) mod assistant;
 mod note_files;
 mod note_picker;
 mod notes;
+pub(crate) mod search;
 mod vim;
 
-use nsh_base::{button, context_menu, input, menu, menu_item, menu_separator, popover, theme};
+use nsh_base::{SliderValue, button, context_menu, input, menu, menu_item, popover, slider, theme};
 use nsh_core::{
     LayoutTransition,
     element::{AdaptiveColor, ClipboardWrite, ElementRef, Selection, SharedString, Spring},
@@ -27,49 +28,42 @@ const FAST_MS: f32 = 180.0;
 pub(crate) struct Zoom {
     percent: Signal<i32>,
     save_failed: Signal<Option<Diagnostic>>,
+    persist: bool,
 }
 
 impl Zoom {
     pub(crate) fn install(persist: bool) -> Self {
-        let percent = signal(if persist {
-            config::window_scale()
-        } else {
-            DEFAULT_WINDOW_SCALE
-        });
-        let save_failed = signal(None::<Diagnostic>);
+        let zoom = Self {
+            percent: signal(if persist {
+                config::window_scale()
+            } else {
+                DEFAULT_WINDOW_SCALE
+            }),
+            save_failed: signal(None),
+            persist,
+        };
         let set_percent = move |next| {
-            if next == percent.get_untracked() && save_failed.with_untracked(Option::is_none) {
+            if next == zoom.percent.get_untracked()
+                && zoom.save_failed.with_untracked(Option::is_none)
+            {
                 return;
             }
-            percent.set(next);
-            if persist {
-                save_failed.set(config::save_window_scale(next).err().map(|error| {
-                    eprintln!("Workspace: could not save window_scale: {error}");
-                    Diagnostic::new(
-                        "缩放比例未保存",
-                        format!("写入 window_scale 失败（{:?}）", error.kind()),
-                        "检查 config.toml 和所在目录的写入权限，再调整缩放比例。",
-                    )
-                }));
-            }
+            zoom.percent.set(next);
+            zoom.save();
         };
         let options = KeyOptions {
             when: When::Always,
             ..Default::default()
         };
         on_key_with("ctrl+-", options, move |_| {
-            set_percent((percent.get_untracked() - 10).max(*WINDOW_SCALE_RANGE.start()));
+            set_percent((zoom.percent.get_untracked() - 10).max(*WINDOW_SCALE_RANGE.start()));
         });
         on_key_with("ctrl+=", options, move |_| {
-            set_percent((percent.get_untracked() + 10).min(*WINDOW_SCALE_RANGE.end()));
+            set_percent((zoom.percent.get_untracked() + 10).min(*WINDOW_SCALE_RANGE.end()));
         });
         on_key_with("ctrl+0", options, move |_| {
             set_percent(DEFAULT_WINDOW_SCALE)
         });
-        let zoom = Self {
-            percent,
-            save_failed,
-        };
         provide_context(zoom);
         zoom
     }
@@ -86,10 +80,86 @@ impl Zoom {
         move || px(points * self.factor()).into()
     }
 
-    pub(crate) fn status(self) -> nsh_core::element::Text {
-        status_text("workspace-zoom", move || {
-            format!("缩放 {}%", self.percent.get())
-        })
+    fn save(self) {
+        if self.persist {
+            self.save_failed.set(
+                config::save_window_scale(self.percent.get_untracked())
+                    .err()
+                    .map(|error| {
+                        eprintln!("Workspace: could not save window_scale: {error}");
+                        Diagnostic::new(
+                            "缩放比例未保存",
+                            format!("写入 window_scale 失败（{:?}）", error.kind()),
+                            "检查 config.toml 和所在目录的写入权限，再调整缩放比例。",
+                        )
+                    }),
+            );
+        }
+    }
+
+    pub(crate) fn ruler(self) -> impl IntoElement {
+        let min = *WINDOW_SCALE_RANGE.start();
+        let max = *WINDOW_SCALE_RANGE.end();
+        view()
+            .flex_row()
+            .items_center()
+            .gap_1()
+            .flex_shrink_0()
+            .child(
+                view()
+                    .relative()
+                    .w(px(142.0))
+                    .child(
+                        view()
+                            .absolute()
+                            .inset_0()
+                            .px(px(5.5))
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .pointer_events(PointerEvents::None)
+                            .accessibility_elements_hidden(true)
+                            .children((min..=max).step_by(10).map(|tick| {
+                                view()
+                                    .w(px(1.0))
+                                    .h(px(if matches!(tick, 50 | 100 | 150 | 200) {
+                                        12.0
+                                    } else {
+                                        6.0
+                                    }))
+                                    .bg(move || theme().muted_foreground)
+                            })),
+                    )
+                    .child(
+                        slider()
+                            .test_id("workspace-zoom-ruler")
+                            .accessibility_label("窗口缩放百分比")
+                            .min(f64::from(min))
+                            .max(f64::from(max))
+                            .step(10.0)
+                            .value(move || SliderValue::Single(f64::from(self.percent.get())))
+                            .on_change(move |value: &SliderValue| {
+                                self.percent.set(value.end() as i32)
+                            })
+                            .on_change_end(move |_: &SliderValue| self.save())
+                            .track_style(|s| s.h(px(32.0)).px(px(6.0)).justify_center())
+                            .indicator_style(|s| s.h(px(16.0)))
+                            .thumb_class("hover:bg-foreground active:bg-foreground focus-visible:outline-2 focus-visible:outline-ring")
+                            .thumb_style(|s| {
+                                s.w(px(4.0)).h_full().rounded_full().bg(active_underline)
+                                    .transition_colors().duration(duration).ease_out()
+                            }),
+                    ),
+            )
+            .child(
+                text(move || format!("{}%", self.percent.get()))
+                    .test_id("workspace-zoom")
+                    .w(px(36.0))
+                    .text_size(px(12.0))
+                    .text_right()
+                    .tabular_nums()
+                    .text_color(move || theme().muted_foreground),
+            )
     }
 }
 
@@ -378,6 +448,7 @@ pub(crate) fn status_bar(
     account: impl Fn() -> Feedback + Copy + 'static,
     remote: impl Fn() -> Feedback + Copy + 'static,
     notes: impl Fn() -> Feedback + Copy + 'static,
+    search: impl IntoElement,
 ) -> impl IntoElement {
     let zoom = Zoom::current();
     let side = || view().flex_1().min_w_0();
@@ -405,7 +476,7 @@ pub(crate) fn status_bar(
             };
             joined(&context, &account().message)
         })))
-        .child(zoom.status().flex_shrink_0())
+        .child(search)
         .child(side().items_end().child(when(
             move || !errors().is_empty(),
             move || error_details(errors),
@@ -538,25 +609,16 @@ fn status_text(
         .text_color(move || theme().muted_foreground)
 }
 
-pub(crate) fn account_menu(
-    label: impl Fn() -> String + 'static,
-    signed_in: impl Fn() -> bool + Copy + 'static,
-    logout_label: impl Fn() -> &'static str + Copy + 'static,
-    logout: impl Fn() + Copy + 'static,
-    unsaved: impl Fn() -> bool + Copy + 'static,
-    saving: impl Fn() -> bool + Copy + 'static,
-    retry_save: impl Fn() + Copy + 'static,
-) -> impl IntoElement {
+pub(crate) fn appearance_menu() -> impl IntoElement {
     let zoom = Zoom::current();
     let appearance = signal(Appearance::System);
-    dropdown("account-menu", label, Align::End)
-        .child(
-            text("主题")
-                .px(zoom.size(8.0))
-                .py_1()
-                .text_size(zoom.size(13.0))
-                .text_color(move || theme().muted_foreground),
-        )
+    // Lucide's Eclipse glyph (ISC); this release of nsh-shadcn does not bundle it.
+    let eclipse = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="10"/><path d="M12 2a7 7 0 1 0 10 10"/></svg>"#;
+    styled_menu(Align::End)
+        .trigger(view().test_id("appearance-menu").label("主题")
+            .app_class("size-8 items-center justify-center rounded-md hover:bg-accent active:bg-input focus-visible:outline-2 focus-visible:outline-ring")
+            .transition_colors().duration(duration).ease_out()
+            .child(svg(nsh_core::element::ImageSrc::svg_markup(eclipse)).size(px(16.0)).accessibility_elements_hidden(true)))
         .children(
             [
                 (Appearance::System, "跟随系统", "theme-system"),
@@ -591,41 +653,44 @@ pub(crate) fn account_menu(
                     .child(text(name).text_size(zoom.size(13.0)))
             }),
         )
-        .child(when(signed_in, move || {
-            view()
-                .child(
-                    menu_separator()
-                        .h(px(1.0))
-                        .my_1()
-                        .bg(move || theme().border),
-                )
-                .child(when(unsaved, move || {
-                    menu_action(
-                        "account-retry-save",
-                        move || {
-                            if saving() {
-                                "正在保存登录…"
-                            } else {
-                                "重试保存登录"
-                            }
-                        },
-                        saving,
-                        retry_save,
-                    )
-                }))
-                .child(
-                    menu_row()
-                        .test_id("account-logout")
-                        .disabled(saving)
-                        .disabled_style(|style| style.opacity(0.55))
-                        .on_select(logout)
-                        .child(
-                            text(logout_label)
-                                .text_size(zoom.size(13.0))
-                                .text_color(move || theme().destructive),
-                        ),
-                )
+}
+
+pub(crate) fn account_menu(
+    label: impl Fn() -> String + 'static,
+    logout_label: impl Fn() -> &'static str + Copy + 'static,
+    logout: impl Fn() + Copy + 'static,
+    unsaved: impl Fn() -> bool + Copy + 'static,
+    saving: impl Fn() -> bool + Copy + 'static,
+    retry_save: impl Fn() + Copy + 'static,
+) -> impl IntoElement {
+    let zoom = Zoom::current();
+    dropdown("account-menu", label, Align::End)
+        .child(when(unsaved, move || {
+            menu_action(
+                "account-retry-save",
+                move || {
+                    if saving() {
+                        "正在保存登录…"
+                    } else {
+                        "重试保存登录"
+                    }
+                },
+                saving,
+                retry_save,
+            )
         }))
+        .child(
+            menu_row()
+                .test_id("account-logout")
+                .disabled(saving)
+                .disabled_style(|style| style.opacity(0.55))
+                .on_select(logout)
+                .child(
+                    text(logout_label)
+                        .text_size(zoom.size(13.0))
+                        .text_color(move || theme().destructive),
+                ),
+        )
 }
 
 pub(crate) fn dropdown(

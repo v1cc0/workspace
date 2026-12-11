@@ -1,4 +1,4 @@
 # Workspace appearance settings. Copy to config.toml to change the window scale.
 
-# Last desktop zoom in percent (80 to 200). Zoom shortcuts update this value.
+# Last desktop zoom in percent (50 to 200). The zoom ruler and shortcuts update it.
 window_scale = 100

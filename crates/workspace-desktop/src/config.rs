@@ -12,7 +12,7 @@ const CONFIG_NAME: &str = "config.toml";
 const EXAMPLE: &str = include_str!("../config.toml.example");
 const DEFAULT_ORIGIN: &str = "https://ws.studiov.top";
 pub(crate) const DEFAULT_WINDOW_SCALE: i32 = 100;
-pub(crate) const WINDOW_SCALE_RANGE: RangeInclusive<i32> = 80..=200;
+pub(crate) const WINDOW_SCALE_RANGE: RangeInclusive<i32> = 50..=200;
 
 pub(crate) fn config_dir() -> Option<PathBuf> {
     env::var_os("XDG_CONFIG_HOME")
@@ -148,6 +148,8 @@ mod tests {
         let dir = temp.path().join("workspace");
         let path = dir.join(CONFIG_NAME);
         assert_eq!(read_window_scale(&dir), 100);
+        save_window_scale_in(&dir, 50)?;
+        assert_eq!(read_window_scale(&dir), 50);
         save_window_scale_in(&dir, 130)?;
         assert_eq!(read_window_scale(&dir), 130);
 
@@ -178,7 +180,7 @@ mod tests {
         let temp = tempfile::tempdir()?;
         let dir = temp.path();
         let path = dir.join(CONFIG_NAME);
-        for value in ["\"130\"", "130.0", "79", "201", "9223372036854775807"] {
+        for value in ["\"130\"", "130.0", "49", "201", "9223372036854775807"] {
             fs::write(&path, format!("window_scale = {value}\n"))?;
             assert_eq!(read_window_scale(dir), 100);
         }

@@ -2,6 +2,7 @@ import { expect, open, test } from "nsh/test";
 
 const editor = "id:markdown-editor";
 const title = "id:note-title";
+const zoomValue = (value: number) => `text:${value}%`;
 const status = (texts: string[], value: string) => texts.some((text) => text.includes(value));
 const content = "# 新笔记\n\n中文实时预览\n\n| 列名 |\n| --- |\n| 内容 |\n\n~~已删除~~\n\n```rust\nlet value = 1;\n```\n\n```mermaid\nflowchart LR\n  A[Start] --> B[Done]\n```\n\n~~~mermaid\nsequenceDiagram\n  Alice->>Bob: Hello\n~~~\n\n```mermaid\ninvalid diagram\n```\n\n![封面](https://example.com/cover.png)\n";
 
@@ -109,10 +110,15 @@ test("image generation opens all six ratios without sending", async () => {
 test("notes preview embedded PNG without loading external images", async () => {
   const app = await open(".", { width: 800, height: 600, platform: "linux", reducedMotion: true });
   await app.clear(editor);
-  await app.type(editor, "![图](data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+flfoAAAAASUVORK5CYII=)");
+  const portrait = "iVBORw0KGgoAAAANSUhEUgAAAPAAAAPAAQAAAAAjvMkPAAAAYElEQVR42u3aMREAAAgDsfo3DQ7YuC75NRY+cxaMMcYYY4wxxhhjjDHGGGOMMcYYY4wxxviFJUmSJEmSJEmSJEmSJElqZOvDGGOMMcYYY4wxxhhjjDHGGGOMMcYYY1zgBZJZuVeU07IkAAAAAElFTkSuQmCC";
+  await app.type(editor, `![图](data:image/png;base64,${portrait})`);
   await app.press("id:tab-notes");
   await app.press("id:note-render");
   await app.waitFor("id:note-inline-png");
+  const image = app.layout("id:note-inline-png")!;
+  expect(image.height).toBeGreaterThan(100);
+  expect(image.height).toBeLessThanOrEqual(600);
+  expect(Math.abs(image.height / image.width - 4)).toBeLessThan(0.05);
 });
 
 test("notes render on demand and return to the unchanged Markdown source", async () => {
@@ -150,7 +156,7 @@ test("the preview scales ordinary Markdown text with the interface", async () =>
   await app.waitFor(line);
   const initial = app.layout(line)!.height;
   for (let i = 0; i < 10; i++) await app.keyboard.press("ctrl+=");
-  await app.waitFor("text:缩放 200%");
+  await app.waitFor(zoomValue(200));
   expect(app.layout(line)!.height).toBeGreaterThan(initial * 1.8);
 });
 
@@ -165,18 +171,63 @@ test("long drafts remain editable with reduced motion in a small dark window", a
   expect(app.value(editor)).toBe("长文后继续编辑");
 });
 
-test("the account menu switches themes and dismisses on Escape", async () => {
+test("the zoom ruler drags across 50 to 200 percent", async () => {
+  const app = await open(".", { width: 800, height: 600, platform: "linux", reducedMotion: true });
+  const thumb = "role:adjustable[窗口缩放百分比]";
+  await app.drag(thumb, { x: -55, y: 0 });
+  await app.waitFor(zoomValue(50));
+  await app.drag(thumb, { x: 145, y: 0 });
+  await app.waitFor(zoomValue(200));
+});
+
+test("the eclipse menu defaults to system and switches themes outside the account menu", async () => {
   const app = await open(".", { platform: "linux", reducedMotion: true });
-  await app.press("id:account-menu");
-  await app.waitFor("id:theme-dark");
+  const menu = "id:appearance-menu";
+  await app.press(menu);
+  expect(app.accessibility("id:theme-system")?.checked).toBe("true");
   await app.press("id:theme-dark");
-  await app.press("id:account-menu");
-  await app.waitFor("id:theme-light");
+  await app.press(menu);
+  expect(app.accessibility("id:theme-dark")?.checked).toBe("true");
   await app.press("id:theme-light");
-  await app.press("id:account-menu");
-  await app.waitFor("id:theme-system");
+  await app.press(menu);
+  expect(app.accessibility("id:theme-light")?.checked).toBe("true");
+  await app.press("id:theme-system");
+  await app.press(menu);
   await app.keyboard.press("escape");
   expect(app.texts()).not.toContain("跟随系统");
+});
+
+test("workspace search finds draft text and assistant turns and can reopen the pane", async () => {
+  const app = await open(".", { width: 1100, height: 760, platform: "linux", reducedMotion: true });
+  const search = "id:workspace-search";
+  const field = "id:workspace-search-input";
+  await app.type(editor, "桌面搜索词在笔记正文");
+  await app.type("id:assistant-input", "桌面搜索词在助手历史");
+  await app.press("id:assistant-send");
+  await app.waitFor("id:assistant-question");
+  await app.press("id:assistant-toggle");
+  await app.press("id:tab-browser");
+  await app.press(search);
+  await app.waitFor(field);
+  await app.type(field, "桌面搜索词");
+  await app.keyboard.press("enter");
+  await app.waitFor("id:workspace-search-current-note");
+  await app.waitFor("id:workspace-search-chat-result");
+  await app.press("id:workspace-search-chat-result");
+  await app.waitFor("id:assistant-question");
+  await app.press(search);
+  await app.type(field, "桌面搜索词");
+  await app.press("id:workspace-search-submit");
+  await app.press("id:workspace-search-current-note");
+  await app.waitFor(editor);
+  expect(app.value(editor)?.includes("桌面搜索词在笔记正文")).toBe(true);
+  await app.press(search);
+  await app.type(field, "没有这串字");
+  await app.keyboard.press("enter");
+  await app.waitFor("没有匹配的笔记");
+  await app.waitFor("没有匹配的助手对话");
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => !app.shows(field));
 });
 
 test("centered tabs switch pages on the first press and open the menu on the second", async () => {
@@ -283,13 +334,13 @@ test("Ctrl zoom is bounded and resets while the editor has focus", async () => {
   await app.clear("id:markdown-editor");
   await app.type("id:markdown-editor", "缩放时保留这段文字");
   await app.keyboard.press("ctrl+=");
-  await app.waitFor("text:缩放 110%");
+  await app.waitFor(zoomValue(110));
   for (let i = 0; i < 10; i++) await app.keyboard.press("ctrl+=");
-  await app.waitFor("text:缩放 200%");
+  await app.waitFor(zoomValue(200));
   const titleField = app.layout(title)!;
   const notes = app.layout("id:tab-notes")!;
   const browse = app.layout("id:tab-browser")!;
-  const account = app.layout("id:account-menu")!;
+  const account = app.layout("id:account-action")!;
   const windowWidth = app.layout("id:workspace-status")!.width;
   expect(Math.abs((notes.x + browse.x + browse.width - windowWidth) / 2)).toBeLessThan(2);
   expect(titleField.x + titleField.width).toBeLessThan(notes.x);
@@ -318,11 +369,11 @@ test("Ctrl zoom is bounded and resets while the editor has focus", async () => {
   await app.keyboard.press("alt+1");
   await app.waitFor(editor);
   await app.keyboard.press("ctrl+-");
-  await app.waitFor("text:缩放 190%");
+  await app.waitFor(zoomValue(190));
   await app.keyboard.press("ctrl+0");
-  await app.waitFor("text:缩放 100%");
-  for (let i = 0; i < 3; i++) await app.keyboard.press("ctrl+-");
-  await app.waitFor("text:缩放 80%");
+  await app.waitFor(zoomValue(100));
+  for (let i = 0; i < 6; i++) await app.keyboard.press("ctrl+-");
+  await app.waitFor(zoomValue(50));
   expect(app.value("id:markdown-editor")).toBe("缩放时保留这段文字");
 });
 

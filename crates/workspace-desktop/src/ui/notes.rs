@@ -25,7 +25,7 @@ const NOTE_TEXT_SIZE: f32 = 15.0;
 
 #[derive(Clone, Copy)]
 pub(crate) struct NoteAssistant {
-    files: NoteFiles,
+    pub(super) files: NoteFiles,
     rendered: Signal<bool>,
 }
 
@@ -480,6 +480,7 @@ fn render_note_image(InContext(source, _): &InContext<Image, TextViewImageContex
             .text_color(move || theme().muted_foreground)
             .into_element();
     }
+    let ratio = width as f32 / height as f32;
     image(ImageSrc::from(source.src.clone()).size(Size::new(px(width as f32), px(height as f32))))
         .test_id("note-inline-png")
         .label(if source.alt.is_empty() {
@@ -487,8 +488,10 @@ fn render_note_image(InContext(source, _): &InContext<Image, TextViewImageContex
         } else {
             source.alt.clone()
         })
-        .w_full()
-        .max_h(px(600.0))
+        .w(px((width as f32).min(600.0 * ratio)))
+        .max_w(relative(1.0))
+        .aspect_ratio(ratio)
+        .object_fit(nsh_core::ResizeMode::Contain)
         .into_element()
 }
 
