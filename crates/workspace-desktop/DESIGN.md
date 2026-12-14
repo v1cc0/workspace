@@ -138,6 +138,7 @@ Linux NSH keeps the account controls visible above the browser or notes. The URL
 | URL field focus | Same `instant` border transition and keyboard focus ring as the editor. Zero with reduced motion |
 | Notes/browser selection, connection, loading and errors | Immediate label and content changes so access loss is visible at once. No animated page transition or spinner |
 | Sites menu and error details | Shared popup opacity transition and keyboard dismissal. Zero with reduced motion |
+| Open in the default browser | The menu row uses the shared hover and press styles. It dismisses like a bookmark and hands the address to the OS. A system dialog reports a launch failure. |
 
 NSH owns the browser frame and lifetime. WebKit owns page layout, keyboard focus and interaction. The `workspace.browser` component uses the authenticated proxy. The `workspace.browser.local` component opens direct connections. Each creates an ephemeral network session before it opens a page. Both accept HTTP and HTTPS navigation and send their loading and error events to the engine.
 

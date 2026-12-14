@@ -310,6 +310,28 @@ test("browser network switches from the first menu item and works signed out", a
   expect(app.shows(item)).toBe(false);
 });
 
+test("the default browser opens a valid address only in local mode", async () => {
+  const app = await open(".", { width: 800, height: 600, platform: "linux", reducedMotion: true });
+  const tab = "id:tab-browser";
+  const address = "id:browser-address";
+  const item = "id:browser-open-external";
+  await app.press(tab);
+  await app.type(address, "example.test/watch?v=1");
+  await app.press(tab);
+  expect(app.enabled(item)).toBe(false);
+  await app.press("id:browser-network");
+  await app.press(tab);
+  await app.waitFor("label:在默认浏览器打开");
+  await app.keyboard.press("home");
+  await app.keyboard.press("down");
+  await app.keyboard.press("enter");
+  expect(app.openedUrls()).toEqual(["https://example.test/watch?v=1"]);
+  await app.clear(address);
+  await app.type(address, "file:///etc/passwd");
+  await app.press(tab);
+  expect(app.enabled(item)).toBe(false);
+});
+
 test("the title can be clicked and edited after switching back to notes", async () => {
   const app = await open(".", { platform: "linux", reducedMotion: true });
   await app.waitUntil(() => status(app.texts(), "草稿仅保留在此窗口 · 未登录"));

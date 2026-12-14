@@ -910,6 +910,17 @@ pub(crate) fn menu_action_icon(
 }
 
 #[cfg(target_os = "linux")]
+pub(crate) async fn external_browser_error() {
+    let _ = nsh_base::alert_dialog()
+        .title("无法启动默认浏览器")
+        .description("请在系统设置中检查默认浏览器，或复制地址栏中的网址手动打开。")
+        .action("ok", "知道了")
+        .close_on_escape(true)
+        .show()
+        .await;
+}
+
+#[cfg(target_os = "linux")]
 pub(crate) fn browser_network_action(
     local: Signal<bool>,
     press: impl Fn() + 'static,

@@ -8,7 +8,7 @@ use crate::{
     tunnel::{self, TunnelStatus},
     ui::{
         Diagnostic, Feedback, Zoom, action_button, browser_address, browser_network_action,
-        menu_action_icon,
+        external_browser_error, menu_action_icon,
     },
 };
 
@@ -173,6 +173,29 @@ pub(crate) fn browser_view(
             }
         });
     });
+    let owner = Owner::current();
+    let open_external = menu_action_icon(
+        "browser-open-external",
+        || "在默认浏览器打开",
+        IconName::ExternalLink,
+        move || !local.get() || address.with(|value| normalize_url(value).is_none()),
+        move || {
+            if !local.get_untracked() {
+                return;
+            }
+            let Some(url) = normalize_url(&address.get_untracked()) else {
+                return;
+            };
+            let opened = open_url(url);
+            owner.run(|| {
+                spawn(async move {
+                    if !opened.await {
+                        external_browser_error().await;
+                    }
+                });
+            });
+        },
+    );
     let sites = [
         ("Google", "https://www.google.com/"),
         ("Twitter", "https://twitter.com/"),
@@ -340,7 +363,7 @@ pub(crate) fn browser_view(
         ));
     (
         content,
-        [network_action].into_iter().chain(sites),
+        [network_action, open_external].into_iter().chain(sites),
         feedback,
         assistant,
     )
