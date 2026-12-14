@@ -32,8 +32,6 @@ use crate::{
 const DISABLED: ApiError = ApiError(StatusCode::SERVICE_UNAVAILABLE, "model_disabled");
 const PNG: &[u8] = b"\x89PNG\r\n\x1a\n";
 const TEXT_STREAM_BYTES: usize = 4 * 1024 * 1024;
-const ASSISTANT_RPM: usize = 6;
-const IMAGE_RPM: usize = 3;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -45,6 +43,8 @@ pub(crate) struct Settings {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AssistantSettings {
+    #[serde(rename = "GLOBAL_RPM_ASSISTANT")]
+    rpm: Option<String>,
     #[serde(rename = "OPENAI_API_URL")]
     url: String,
     #[serde(rename = "OPENAI_API_KEY")]
@@ -58,6 +58,8 @@ struct AssistantSettings {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ImageSettings {
+    #[serde(rename = "GLOBAL_RPM_IMAGE")]
+    rpm: Option<String>,
     #[serde(rename = "OPENAI_IMAGE_URL")]
     url: String,
     #[serde(rename = "OPENAI_IMAGE_KEY")]
@@ -66,16 +68,33 @@ struct ImageSettings {
     model: String,
 }
 
+fn configured_rpm(value: Option<String>, default: usize, key: &str) -> StartupResult<usize> {
+    let Some(value) = value else {
+        return Ok(default);
+    };
+    value
+        .parse::<usize>()
+        .ok()
+        .filter(|rpm| *rpm > 0)
+        .ok_or_else(|| format!("{key} must be a positive integer").into())
+}
+
 struct Provider {
     base: Url,
     key: String,
     model: String,
+    requests_per_minute: usize,
     // shortcut: keep quota in this process, use shared state if we run more than one instance.
     recent_requests: Mutex<Vec<Instant>>,
 }
 
 impl Provider {
-    fn new(url: String, key: String, model: String) -> StartupResult<Self> {
+    fn new(
+        url: String,
+        key: String,
+        model: String,
+        requests_per_minute: usize,
+    ) -> StartupResult<Self> {
         let invalid = "Invalid model provider settings: use an HTTPS API base URL on port 443, a model name and a valid key";
         let mut base = Url::parse(&url).map_err(|_| invalid)?;
         if base.scheme() != "https"
@@ -103,15 +122,16 @@ impl Provider {
             base,
             key,
             model,
+            requests_per_minute,
             recent_requests: Mutex::default(),
         })
     }
 
-    fn admit(&self, requests_per_minute: usize) -> ApiResult<()> {
+    fn admit(&self) -> ApiResult<()> {
         let mut requests = self.recent_requests.lock().unwrap();
         let now = Instant::now();
         requests.retain(|started| now.duration_since(*started) < Duration::from_secs(60));
-        if requests.len() >= requests_per_minute {
+        if requests.len() >= self.requests_per_minute {
             return Err(ApiError(StatusCode::TOO_MANY_REQUESTS, "model_rate_limit"));
         }
         requests.push(now);
@@ -141,12 +161,16 @@ impl Providers {
                 }) {
                     return Err("Invalid OPENAI_MODEL_THINKING_EFFORT in [model.assistant]".into());
                 }
-                Ok((Provider::new(s.url, s.key, s.model)?, s.effort))
+                let rpm = configured_rpm(s.rpm, 6, "GLOBAL_RPM_ASSISTANT")?;
+                Ok((Provider::new(s.url, s.key, s.model, rpm)?, s.effort))
             })
             .transpose()?;
         let image = settings
             .image
-            .map(|s| Provider::new(s.url, s.key, s.model))
+            .map(|s| {
+                let rpm = configured_rpm(s.rpm, 3, "GLOBAL_RPM_IMAGE")?;
+                Provider::new(s.url, s.key, s.model, rpm)
+            })
             .transpose()?;
         let http = Client::builder()
             .https_only(true)
@@ -241,7 +265,7 @@ async fn respond(permit: Permit, Json(input): Json<Chat>) -> ApiResult<impl Into
         .post(&providers.http, "responses")
         .header("accept", "text/event-stream")
         .json(&payload);
-    provider.admit(ASSISTANT_RPM)?;
+    provider.admit()?;
     Ok(sse(async_stream::try_stream! {
         let _permit = permit;
         let response = send(request).await?;
@@ -307,7 +331,7 @@ async fn image(permit: Permit, Json(input): Json<Image>) -> ApiResult<impl IntoR
     } else {
         provider.post(&providers.http, "images/generations").json(&json!({"model":provider.model,"prompt":input.prompt,"n":1,"size":size,"output_format":"png"}))
     };
-    provider.admit(IMAGE_RPM)?;
+    provider.admit()?;
     Ok(sse(async_stream::try_stream! {
         let _permit = permit;
         let mut response = send(request).await?;
@@ -470,6 +494,19 @@ mod tests {
     const OTHER: &str = "workspace_session_fixture_token_bbbbbbbbbbb";
     const EXPIRED: &str = "workspace_session_fixture_token_ccccccccccc";
 
+    #[test]
+    fn rejects_invalid_rpm() {
+        let key = "GLOBAL_RPM_ASSISTANT";
+        assert_eq!(configured_rpm(None, 6, key).unwrap(), 6);
+        for value in ["0", "-1", "1.5", "", "999999999999999999999999999999"] {
+            let err = configured_rpm(Some(value.into()), 6, key).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "GLOBAL_RPM_ASSISTANT must be a positive integer"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn serves_models_to_any_active_session() -> StartupResult<()> {
         let upstream = TcpListener::bind("127.0.0.1:0").await?;
@@ -518,11 +555,13 @@ mod tests {
         let settings: Settings = toml::from_str(
             r#"
             [assistant]
+            GLOBAL_RPM_ASSISTANT = "5"
             OPENAI_API_URL = "https://text.invalid/custom/v1"
             OPENAI_API_KEY = "text-fixture"
             OPENAI_BASE_MODEL = "text-model"
             OPENAI_MODEL_THINKING_EFFORT = "xhigh"
             [image]
+            GLOBAL_RPM_IMAGE = "2"
             OPENAI_IMAGE_URL = "https://image.invalid/custom/v1/"
             OPENAI_IMAGE_KEY = "image-fixture"
             OPENAI_IMAGE_MODEL = "image-model"
@@ -541,7 +580,8 @@ mod tests {
             Provider::new(
                 "https://x.invalid:8443".into(),
                 "key".into(),
-                "model".into()
+                "model".into(),
+                1,
             )
             .is_err()
         );
@@ -616,7 +656,6 @@ mod tests {
             ),
             (OTHER, "write a note", ["hello", "render_note"]),
             (TOKEN, "write a note", ["hello", "render_note"]),
-            (OTHER, "write a note", ["hello", "render_note"]),
         ] {
             let result = post(wire::RESPOND_PATH)
                 .bearer_auth(token)
@@ -646,7 +685,6 @@ mod tests {
                 ImageRatio::PortraitNineSixteen,
                 Some(PNG_DATA.into()),
             ),
-            (OTHER, "a cat", ImageRatio::LandscapeSixteenNine, None),
         ] {
             let result = post(wire::IMAGE_PATH)
                 .bearer_auth(token)

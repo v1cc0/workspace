@@ -20,12 +20,14 @@ cargo run --release --locked -p workspace-server -- serve
 
 ```toml
 [model.assistant]
+GLOBAL_RPM_ASSISTANT = "15"
 OPENAI_API_URL = "https://api.example.org/v1"
 OPENAI_API_KEY = "replace-with-text-key"
 OPENAI_BASE_MODEL = "gpt-6.2-sol"
 OPENAI_MODEL_THINKING_EFFORT = "xhigh"
 
 [model.image]
+GLOBAL_RPM_IMAGE = "10"
 OPENAI_IMAGE_URL = "https://api.example.org/v1"
 OPENAI_IMAGE_KEY = "replace-with-image-key"
 OPENAI_IMAGE_MODEL = "gpt-image-2.6-flare"
@@ -33,7 +35,7 @@ OPENAI_IMAGE_MODEL = "gpt-image-2.6-flare"
 
 API 地址填 HTTPS 443 端口的基础地址，例如 `https://api.example.org/v1`。只填写域名时默认使用 `/v1`。两个模型段可以分别配置，思考等级可省略。保存后重启 `workspace-server`。
 
-桌面使用 Workspace 会话调用 `POST /v1/assistant/respond` 和 `POST /v1/assistant/image`。所有登录 Workspace 的 GitHub 账户均可调用配置好的模型。所有账户共享滚动一分钟的限额。文字助手最多 6 次，图片生成和改图合计最多 3 次。超过限额返回 HTTP `429`。服务器同时处理最多四条请求，每个账户最多一条。用量由服务器配置的模型账号承担。反向代理须支持流式 SSE 和至少 28 MiB 请求体，以容纳编码后的 20 MiB PDF。Workspace 桌面继续将完成的对话保存在本机。发送的提示词、选中的附件和主动共享的网页文字会交给配置的供应商。
+桌面使用 Workspace 会话调用 `POST /v1/assistant/respond` 和 `POST /v1/assistant/image`。所有登录 Workspace 的 GitHub 账户均可调用配置好的模型。所有账户共享滚动一分钟的限额。`GLOBAL_RPM_ASSISTANT` 设置文字助手限额，`GLOBAL_RPM_IMAGE` 设置图片生成和改图的合计限额。填写带引号的正整数。省略时，文字助手默认 6 次，图片默认 3 次。超过限额返回 HTTP `429`。服务器同时处理最多四条请求，每个账户最多一条。用量由服务器配置的模型账号承担。反向代理须支持流式 SSE 和至少 28 MiB 请求体，以容纳编码后的 20 MiB PDF。Workspace 桌面继续将完成的对话保存在本机。发送的提示词、选中的附件和主动共享的网页文字会交给配置的供应商。
 
 ## 微信登录的接入前置（待实现）
 
