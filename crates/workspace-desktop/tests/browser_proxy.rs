@@ -26,7 +26,7 @@ use webkit6::prelude::*;
 const PASSWORD: &str = "fixture-only";
 const SIDEBAR_WIDTH: i32 = 380;
 
-static SOURCE: Mutex<String> = Mutex::new(String::new());
+static NAVIGATION: Mutex<(String, bool)> = Mutex::new((String::new(), false));
 static EVENTS: Mutex<Vec<(String, JsonValue)>> = Mutex::new(Vec::new());
 static ASSISTANT_COMMAND: Mutex<JsonValue> = Mutex::new(JsonValue::Null);
 static SIDEBAR: AtomicBool = AtomicBool::new(false);
@@ -34,7 +34,7 @@ static RELOAD: AtomicI64 = AtomicI64::new(0);
 
 #[component]
 fn BrowserFixture() -> impl IntoElement {
-    let src = SOURCE.lock().unwrap().clone();
+    let (src, local) = NAVIGATION.lock().unwrap().clone();
     let command = signal(JsonValue::Null);
     let sidebar = signal(SIDEBAR.load(Ordering::Relaxed));
     let reload = signal(RELOAD.load(Ordering::Relaxed));
@@ -56,19 +56,23 @@ fn BrowserFixture() -> impl IntoElement {
         .flex_1()
         .flex_row()
         .child(
-            native("workspace.browser")
-                .flex_1()
-                .min_w_0()
-                .prop("src", JsonValue::from(src))
-                .prop("zoom", JsonValue::from(1.5))
-                .prop("reload", move || JsonValue::from(reload.get()))
-                .prop("assistant", move || command.get())
-                .on_native_event(|event: &NativeEvent| {
-                    EVENTS
-                        .lock()
-                        .unwrap()
-                        .push((event.name.to_string(), event.data.clone()));
-                }),
+            native(if local {
+                "workspace.browser.local"
+            } else {
+                "workspace.browser"
+            })
+            .flex_1()
+            .min_w_0()
+            .prop("src", JsonValue::from(src))
+            .prop("zoom", JsonValue::from(1.5))
+            .prop("reload", move || JsonValue::from(reload.get()))
+            .prop("assistant", move || command.get())
+            .on_native_event(|event: &NativeEvent| {
+                EVENTS
+                    .lock()
+                    .unwrap()
+                    .push((event.name.to_string(), event.data.clone()));
+            }),
         )
         .child(when(
             move || sidebar.get(),
@@ -107,7 +111,7 @@ fn embedded_webview(window: &gtk::Window) -> webkit6::WebView {
 }
 
 fn load(app: &AppView, src: String) {
-    *SOURCE.lock().unwrap() = src;
+    *NAVIGATION.lock().unwrap() = (src, false);
     EVENTS.lock().unwrap().clear();
     app.load(App::Rust(Root::of::<BrowserFixture>()));
 }
@@ -698,5 +702,65 @@ fn native_browser_uses_quic_for_http_https_and_fails_closed() -> anyhow::Result<
     println!(
         "Browser routes, assistant viewport and actions, and strict proxy failure checks passed"
     );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a Linux display and WebKitGTK 6; run with GTK_IM_MODULE=fcitx and --ignored"]
+fn native_browser_switches_between_quic_and_direct_requests() -> anyhow::Result<()> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    gtk::init()?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    let mut network = runtime.block_on(Network::start())?;
+    let components = Components::default();
+    let session = browser::session(network.proxy);
+    let password = proxy::session_password(PASSWORD, network.tunnel.snapshot().0);
+    browser::register(&components, &session, network.proxy, password);
+    let app = AppView::new(AppOptions {
+        components,
+        ..Default::default()
+    });
+    let window = gtk::Window::builder().child(&app.widget()).build();
+    window.present();
+    let url = format!("http://{}/start", network.http);
+    let ready =
+        || {
+            EVENTS.lock().unwrap().iter().any(|(name, value)| {
+                name == "titleChanged" && value.as_str() == Some("ready-http:")
+            })
+        };
+
+    load(&app, url.clone());
+    wait_for("page and subresources over QUIC", ready);
+    let tunnel_requests = network.targets.lock().unwrap().len();
+    assert!(tunnel_requests > 0);
+
+    network.tunnel.set(None);
+    let origin_connections = network.accepts.load(Ordering::SeqCst);
+    load(&app, url.clone());
+    wait_for("cloud load to finish without a tunnel", || {
+        EVENTS
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(name, _)| matches!(name.as_str(), "loaded" | "error" | "interrupted"))
+    });
+    assert_eq!(network.accepts.load(Ordering::SeqCst), origin_connections);
+
+    network.proxy_task.abort();
+    let _ = runtime.block_on(&mut network.proxy_task);
+    *NAVIGATION.lock().unwrap() = (url, true);
+    EVENTS.lock().unwrap().clear();
+    app.load(App::Rust(Root::of::<BrowserFixture>()));
+    wait_for("direct page and subresources without a tunnel", ready);
+    assert!(network.accepts.load(Ordering::SeqCst) > origin_connections);
+    assert_eq!(network.targets.lock().unwrap().len(), tunnel_requests);
+    assert!(
+        embedded_webview(&window)
+            .network_session()
+            .unwrap()
+            .is_ephemeral()
+    );
+    window.close();
     Ok(())
 }

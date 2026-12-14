@@ -20,7 +20,7 @@ In an isolated Linux window, light and dark captures show the tab, search and co
 
 Notes open in a full-document Markdown editor. The Notes menu offers Render Note, Open, Save, Save As and Vim. The same render action returns to the source. The system folder chooser imports Markdown into the active account's local library. Open Cloud Note and Open Local Note share the keyboard-dismissible picker. The title is a single-line field in the top bar. The bottom bar reports import results and save errors. Native confirmation protects the draft before replacing it or closing the window. UI text uses the system font and raw Markdown uses monospace. Window zoom scales the chrome, document and web page.
 
-The Browse tab opens the sites menu when selected. The page has one row for history and address controls. The bottom-right error button opens an anchored panel showing each current diagnostic and the next action.
+The Browse tab opens the sites menu when selected. Its first action changes the browser network for this window. The blue globe action selects the local network. The orange cloud action selects the authenticated tunnel. The page has one row for history and address controls. The bottom-right error button opens an anchored panel showing each current diagnostic and the next action.
 
 | State change | Motion | Reduced motion |
 | --- | --- | --- |
@@ -30,6 +30,7 @@ The Browse tab opens the sites menu when selected. The page has one row for hist
 | Notes and Browser switch | The active page fades in over 180 ms, ease-out. The previous page stops taking input immediately and keeps its state | Immediate |
 | Markdown preview and server status | Immediate update. The note retains the source and reading position | Same |
 | Account and selected-tab menus | 120 ms opacity transition, ease-out. The menu owns dismissal and focus return | Immediate |
+| Browser network change | Shared menu row hover and press colors. Selecting closes the menu with its usual fade. The label, icon and status update immediately. The browser opens the current address in a fresh session when the selected network is available | Immediate |
 | Keychain unlock | The system displays its own prompt. Workspace shows a status update while waiting | System setting |
 | Error details opens or closes | 120 ms opacity transition, ease-out. Focus enters on Close. Escape returns focus to the trigger | Immediate |
 | Delete note | The tab menu uses a Lucide trash icon. The native dialog names the note and returns focus on cancel. The status bar reports the result | System dialogs follow platform settings |
@@ -127,9 +128,9 @@ The editor header shows the current account and one account action. Editing rema
 
 Official NSH 0.6.0 still logs `a kept row is gone` five times in both the existing headless bulk-typing test and an independent input + TextView reproducer. In an isolated copy, carrying the row owner on `RegionElement::Kept` allows both the kept prefix and general matching code to reject disposed rows. The reproducer reported zero errors and all 1,772 enabled NSH core tests passed (15 ignored). The candidate is not applied to app dependencies, and its fast-path performance has not been measured. Do not treat paced typing or final content assertions as a fix.
 
-## Remote browser
+## Browser networking
 
-Linux NSH keeps the account controls visible above the browser or notes. The URL field and its open button share one row. A single line reports login, tunnel and page state. The page fills the remaining area. Notes retain their draft when switching views. The browser replaces the page with its empty state when the account or tunnel becomes unavailable.
+Linux NSH keeps the account controls visible above the browser or notes. The URL field and its open button share one row. A single line reports the active network and page state. The page fills the remaining area. Notes retain their draft when switching views. The cloud browser replaces the page with its empty state when the account or tunnel becomes unavailable.
 
 | Change | Motion and reduced motion |
 | --- | --- |
@@ -138,11 +139,13 @@ Linux NSH keeps the account controls visible above the browser or notes. The URL
 | Notes/browser selection, connection, loading and errors | Immediate label and content changes so access loss is visible at once. No animated page transition or spinner |
 | Sites menu and error details | Shared popup opacity transition and keyboard dismissal. Zero with reduced motion |
 
-The browser is a Linux native component registered as `workspace.browser`. NSH owns its frame and lifecycle, while WebKit owns page layout, keyboard focus and page interaction. The embedding app configures a dedicated ephemeral network session with an explicit HTTP proxy before constructing any WebView. The URL is a reactive input, never replaced with a fixed homepage. Only HTTP/HTTPS navigation is allowed. Loading/error events cross to the engine as values; no page bridge or account credential is exposed.
+NSH owns the browser frame and lifetime. WebKit owns page layout, keyboard focus and interaction. The `workspace.browser` component uses the authenticated proxy. The `workspace.browser.local` component opens direct connections. Each creates an ephemeral network session before it opens a page. Both accept HTTP and HTTPS navigation and send their loading and error events to the engine.
 
-The desktop creates a fresh WebKit session for each tunnel. A tunnel change clears the address and history, and the local proxy rejects credentials issued to earlier WebViews. WebRTC and DNS prefetch are disabled. Page content follows its own browser behavior.
+Switching networks opens the current page in a fresh session when the selected network is available. Browser history and site sign-in state reset. In cloud mode, a tunnel change clears the address and history. The proxy rejects credentials issued to earlier views. Both modes disable WebRTC and DNS prefetch.
 
 Acceptance: real WebKit HTTP/HTTPS, redirect/subresource/WebSocket traffic must traverse the local proxy and QUIC fixture; closing QUIC must fail closed in strict mode, and closing the proxy must not cause WebKit to connect directly. Test-only TLS trust is scoped to the fixture's certificate and hostname. Production TLS verification stays enabled.
+
+Light and dark Linux captures show the blue globe and orange cloud at the top of the existing menu. The new row shares the bookmark rows' type, spacing, alignment, radius and hover fill. The native menu test covers clicking, keyboard activation, focus through the menu, the two accessible labels and immediate reduced-motion updates. A separate WebKit test loads a redirect, subresources and a WebSocket over QUIC, verifies that cloud mode stops reaching the origin after disconnect, and loads the same page directly after stopping the proxy. Full screen-reader traversal and exact press and animation timing remain open.
 
 `tests/browser_proxy.rs` passes these checks with real WebKit: HTTP/HTTPS, redirects, CSS, SVG image, script, fetch and WS/WSS all reach a restricted local QUIC egress fixture. A loopback URL also traverses QUIC. A server-initiated QUIC close leaves the stale connection in tunnel state; subsequent HTTP and HTTPS produce no origin TCP connections. Stopping the local proxy also fails without direct origin connections. Invalid file URLs are rejected. These checks establish this session's tested request paths, not whole-device routing or public-server readiness.
 

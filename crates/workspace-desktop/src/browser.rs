@@ -1,4 +1,4 @@
-//! Linux browser hosting with an explicitly proxied WebKit network session.
+//! Linux browser hosting with separate direct and tunneled WebKit sessions.
 
 use std::{
     cell::{Cell, RefCell},
@@ -18,17 +18,20 @@ mod view;
 pub(crate) use assistant::BrowserAssistant;
 pub(crate) use view::browser_view;
 
+const CLOUD_BROWSER: &str = "workspace.browser";
+const LOCAL_BROWSER: &str = "workspace.browser.local";
+
 pub fn initialize(components: &Components) -> std::io::Result<()> {
+    register_local(components);
     let tunnel = crate::tunnel::local()?;
     components.register(
-        "workspace.browser",
+        CLOUD_BROWSER,
         Rc::new(move |context| {
             let (generation, address, password) = tunnel.browser_proxy();
             Box::new(Browser::new(
                 &session(address),
                 context,
-                address,
-                &password,
+                Some((address, &password)),
                 Some(generation),
             ))
         }),
@@ -36,13 +39,29 @@ pub fn initialize(components: &Components) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Creates an ephemeral session whose requests use the local HTTP/CONNECT proxy.
-pub fn session(proxy: SocketAddr) -> NetworkSession {
+fn ephemeral_session() -> NetworkSession {
     let session = NetworkSession::new_ephemeral();
-    let settings = NetworkProxySettings::new(Some(&format!("http://{proxy}")), &[]);
-    session.set_proxy_settings(NetworkProxyMode::Custom, Some(&settings));
     session.set_persistent_credential_storage_enabled(false);
     session
+}
+
+/// Creates an ephemeral session whose requests use the local HTTP/CONNECT proxy.
+pub fn session(proxy: SocketAddr) -> NetworkSession {
+    let session = ephemeral_session();
+    let settings = NetworkProxySettings::new(Some(&format!("http://{proxy}")), &[]);
+    session.set_proxy_settings(NetworkProxyMode::Custom, Some(&settings));
+    session
+}
+
+fn register_local(components: &Components) {
+    components.register(
+        LOCAL_BROWSER,
+        Rc::new(|context| {
+            let session = ephemeral_session();
+            session.set_proxy_settings(NetworkProxyMode::NoProxy, None);
+            Box::new(Browser::new(&session, context, None, None))
+        }),
+    );
 }
 
 pub fn register(
@@ -51,10 +70,18 @@ pub fn register(
     proxy: SocketAddr,
     password: String,
 ) {
+    register_local(components);
     let session = session.clone();
     components.register(
-        "workspace.browser",
-        Rc::new(move |context| Box::new(Browser::new(&session, context, proxy, &password, None))),
+        CLOUD_BROWSER,
+        Rc::new(move |context| {
+            Box::new(Browser::new(
+                &session,
+                context,
+                Some((proxy, &password)),
+                None,
+            ))
+        }),
     );
 }
 
@@ -71,8 +98,7 @@ impl Browser {
     fn new(
         session: &NetworkSession,
         context: ComponentContext,
-        proxy: SocketAddr,
-        password: &str,
+        proxy: Option<(SocketAddr, &str)>,
         generation: Option<u64>,
     ) -> Self {
         let settings = webkit6::Settings::new();
@@ -84,26 +110,28 @@ impl Browser {
             .build();
         // WebKit can paint its previous, wider frame while the assistant split resizes.
         web.set_overflow(gtk::Overflow::Hidden);
-        let credential = webkit6::Credential::new(
-            crate::proxy::USER,
-            password,
-            webkit6::CredentialPersistence::ForSession,
-        );
-        web.connect_authenticate(move |_, request| {
-            if !request.is_for_proxy() {
-                return false;
-            }
-            if !request.is_retry()
-                && request.realm().as_deref() == Some(crate::proxy::REALM)
-                && request.host().as_deref() == Some("127.0.0.1")
-                && request.port() == u32::from(proxy.port())
-            {
-                request.authenticate(Some(&credential));
-            } else {
-                request.cancel();
-            }
-            true
-        });
+        if let Some((proxy, password)) = proxy {
+            let credential = webkit6::Credential::new(
+                crate::proxy::USER,
+                password,
+                webkit6::CredentialPersistence::ForSession,
+            );
+            web.connect_authenticate(move |_, request| {
+                if !request.is_for_proxy() {
+                    return false;
+                }
+                if !request.is_retry()
+                    && request.realm().as_deref() == Some(crate::proxy::REALM)
+                    && request.host().as_deref() == Some("127.0.0.1")
+                    && request.port() == u32::from(proxy.port())
+                {
+                    request.authenticate(Some(&credential));
+                } else {
+                    request.cancel();
+                }
+                true
+            });
+        }
         web.connect_decide_policy(|_, decision, kind| {
             if matches!(
                 kind,

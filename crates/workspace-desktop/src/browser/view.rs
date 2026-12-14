@@ -6,8 +6,17 @@ use url::Url;
 
 use crate::{
     tunnel::{self, TunnelStatus},
-    ui::{Diagnostic, Feedback, Zoom, action_button, browser_address, menu_action_icon},
+    ui::{
+        Diagnostic, Feedback, Zoom, action_button, browser_address, browser_network_action,
+        menu_action_icon,
+    },
 };
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum NetworkRoute {
+    Local,
+    Cloud(u64),
+}
 
 #[derive(Clone, PartialEq)]
 enum PageStatus {
@@ -44,40 +53,61 @@ pub(crate) fn browser_view(
     let navigation = signal((String::new(), 0_u64));
     let page = signal(PageStatus::Idle);
     let selection_feedback = signal(None::<&'static str>);
+    let local = signal(false);
     let generation = signal(tunnel::generation());
-    let ready = move || generation.get().is_some();
+    let route = move || {
+        if local.get() {
+            Some(NetworkRoute::Local)
+        } else {
+            generation.get().map(NetworkRoute::Cloud)
+        }
+    };
+    let ready = move || route().is_some();
     let status = signal(tunnel::status());
     let history = signal((false, false));
     let back = signal(0_i64);
     let forward = signal(0_i64);
     let reload = signal(0_i64);
+    let loaded_url = stored(None::<String>);
+    let reset_page = move || {
+        history.set((false, false));
+        back.set(0);
+        forward.set(0);
+        reload.set(0);
+        page.set(PageStatus::Idle);
+        assistant.page.set(None);
+        selection_feedback.set(None);
+        loaded_url.replace(None);
+    };
 
     set_interval(Duration::from_millis(500), move || {
         let current = tunnel::generation();
         if generation.get_untracked() != current {
-            address.set(String::new());
-            navigation.set((String::new(), 0));
-            history.set((false, false));
-            page.set(PageStatus::Idle);
+            if !local.get_untracked() {
+                address.set(String::new());
+                navigation.set((String::new(), 0));
+                reset_page();
+            }
             generation.set(current);
-            assistant.page.set(None);
         }
         status.set(tunnel::status());
     });
     let feedback = move || {
-        let tunnel = status.get();
         let page = page.get();
+        let tunnel = (!local.get()).then(|| status.get());
         let message = match tunnel {
-            TunnelStatus::SignedOut => "请先使用 GitHub 登录。",
-            TunnelStatus::Connecting => "正在连接服务器…",
-            TunnelStatus::Connected if page == PageStatus::Loading => {
+            None if page == PageStatus::Loading => "本机网络 · 正在加载网页…",
+            None => selection_feedback.get().unwrap_or("正在使用本机网络"),
+            Some(TunnelStatus::SignedOut) => "请先使用 GitHub 登录。",
+            Some(TunnelStatus::Connecting) => "正在连接服务器…",
+            Some(TunnelStatus::Connected) if page == PageStatus::Loading => {
                 "服务器已连接 · 正在加载网页…"
             }
-            TunnelStatus::Connected => selection_feedback.get().unwrap_or("服务器已连接"),
-            TunnelStatus::Failed(_) => "",
+            Some(TunnelStatus::Connected) => selection_feedback.get().unwrap_or("服务器已连接"),
+            Some(TunnelStatus::Failed(_)) => "",
         };
         let error = match (tunnel, page) {
-            (TunnelStatus::Failed(summary), _) => Some(Diagnostic::new(
+            (Some(TunnelStatus::Failed(summary)), _) => Some(Diagnostic::new(
                 "服务器连接异常",
                 summary,
                 "应用会自动重试。如果仍无法连接，请联系管理员。",
@@ -101,13 +131,14 @@ pub(crate) fn browser_view(
     });
 
     let navigate = move |value: &str| {
-        let Some(current) = generation.get_untracked() else {
-            return;
-        };
-        if tunnel::generation() != Some(current) {
-            return;
+        if !local.get_untracked() {
+            let current = generation.get_untracked();
+            if current.is_none() || tunnel::generation() != current {
+                return;
+            }
         }
         if let Some(url) = normalize_url(value) {
+            loaded_url.replace(None);
             address.set(url.clone());
             navigation.update(|entry| *entry = (url, entry.1.wrapping_add(1)));
             page.set(PageStatus::Loading);
@@ -120,6 +151,28 @@ pub(crate) fn browser_view(
         }
     };
 
+    let network_action = browser_network_action(local, move || {
+        let use_local = !local.get_untracked();
+        let current = tunnel::generation();
+        let url = loaded_url
+            .get()
+            .unwrap_or_else(|| navigation.get_untracked().0);
+        batch(|| {
+            reset_page();
+            generation.set(current);
+            status.set(tunnel::status());
+            local.set(use_local);
+            if !url.is_empty() {
+                address.set(url.clone());
+            }
+            if !url.is_empty() && (use_local || current.is_some()) {
+                navigation.set((url, 0));
+                page.set(PageStatus::Loading);
+            } else {
+                navigation.set((String::new(), 0));
+            }
+        });
+    });
     let sites = [
         ("Google", "https://www.google.com/"),
         ("Twitter", "https://twitter.com/"),
@@ -201,25 +254,31 @@ pub(crate) fn browser_view(
         )
         .child(each(
             move || {
-                generation
-                    .get()
+                route()
                     .filter(|_| !navigation.get().0.is_empty())
                     .into_iter()
                     .collect::<Vec<_>>()
             },
-            |generation| *generation,
-            move |id, _| {
-                let id = id.get_untracked();
-                native("workspace.browser")
+            |route| *route,
+            move |network, _| {
+                let network = network.get_untracked();
+                let component = match network {
+                    NetworkRoute::Local => super::LOCAL_BROWSER,
+                    NetworkRoute::Cloud(_) => super::CLOUD_BROWSER,
+                };
+                native(component)
                     .flex_1()
                     .min_h_0()
                     .prop("src", move || {
                         let (url, revision) = navigation.get();
-                        if url.is_empty() {
-                            JsonValue::Null
-                        } else {
-                            serde_json::json!([url, revision, id])
+                        if route() != Some(network) || url.is_empty() {
+                            return JsonValue::Null;
                         }
+                        let generation = match network {
+                            NetworkRoute::Local => None,
+                            NetworkRoute::Cloud(id) => Some(id),
+                        };
+                        serde_json::json!([url, revision, generation])
                     })
                     .prop("zoom", move || JsonValue::from(f64::from(zoom.factor())))
                     .prop("back", move || JsonValue::from(back.get()))
@@ -227,7 +286,7 @@ pub(crate) fn browser_view(
                     .prop("reload", move || JsonValue::from(reload.get()))
                     .prop("assistant", move || assistant.props())
                     .on_native_event(move |event: &NativeEvent| {
-                        if generation.get_untracked() != Some(id) {
+                        if untracked(route) != Some(network) {
                             return;
                         }
                         match event.name.as_ref() {
@@ -249,6 +308,7 @@ pub(crate) fn browser_view(
                             "loaded" => {
                                 page.set(PageStatus::Idle);
                                 if let Some(uri) = event.data.as_str() {
+                                    loaded_url.replace(Some(uri.to_owned()));
                                     address.set(uri.to_owned());
                                 }
                             }
@@ -271,14 +331,19 @@ pub(crate) fn browser_view(
                                     .as_str()
                                     .unwrap_or("WebKit 未提供错误码")
                                     .to_owned(),
-                                "检查网址后刷新。如果其他网站也打不开，请检查服务器连接。",
+                                "检查网址和当前网络连接，然后刷新。",
                             ))),
                             _ => {}
                         }
                     })
             },
         ));
-    (content, sites, feedback, assistant)
+    (
+        content,
+        [network_action].into_iter().chain(sites),
+        feedback,
+        assistant,
+    )
 }
 
 fn normalize_url(value: &str) -> Option<String> {
@@ -336,7 +401,7 @@ fn http_diagnostic(status: u64) -> Diagnostic {
         404 => ("网站找不到此页面", "检查网址，或从网站首页重新打开。"),
         500..=599 => (
             "服务器暂时无法加载网页",
-            "稍后刷新。如果其他网站也打不开，请检查服务器连接。",
+            "稍后刷新。如果其他网站也打不开，请检查当前网络连接。",
         ),
         _ => ("网站返回错误", "按页面提示操作，或检查网址后重试。"),
     };

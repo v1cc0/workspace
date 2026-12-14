@@ -909,6 +909,45 @@ pub(crate) fn menu_action_icon(
         .child(text(label).text_size(zoom.size(13.0)))
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn browser_network_action(
+    local: Signal<bool>,
+    press: impl Fn() + 'static,
+) -> nsh_base::MenuItemElement {
+    use nsh_core::element::ImageSrc;
+
+    const GLOBE: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3 12h18"/></svg>"#;
+    const CLOUD: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><path d="M2 17a4 4 0 0 1 4-4h1a6 6 0 0 1 11.7-.6L16 17H2Zm15.5 0 2.3-4a4 4 0 0 1 2.7 4h-5Z"/><path d="M2 18.5h20v1H2z"/></svg>"#;
+    let zoom = Zoom::current();
+    let label = move || {
+        if local.get() {
+            "使用云端网络浏览"
+        } else {
+            "使用本机网络浏览"
+        }
+    };
+    let ink = move || {
+        let theme = theme();
+        theme
+            .color(if local.get() {
+                "browser-cloud"
+            } else {
+                "browser-local"
+            })
+            .unwrap_or(theme.foreground)
+    };
+    menu_action_row("browser-network", label, || false, press)
+        .gap(zoom.size(8.0))
+        .child(
+            svg(move || ImageSrc::svg_markup(if local.get() { CLOUD } else { GLOBE }))
+                .size(zoom.size(16.0))
+                .flex_shrink_0()
+                .text_color(ink)
+                .accessibility_elements_hidden(true),
+        )
+        .child(text(label).text_size(zoom.size(13.0)).text_color(ink))
+}
+
 fn menu_action_row(
     id: &'static str,
     label: impl Fn() -> &'static str + 'static,

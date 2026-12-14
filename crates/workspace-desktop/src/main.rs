@@ -26,7 +26,7 @@ fn main() -> impl std::process::Termination {
     };
     #[cfg(target_os = "linux")]
     if let Err(error) = nsh_app_workspace::browser::initialize(&options.components) {
-        log::error!("Remote browser could not start: {error}");
+        log::error!("Browser tunnel proxy could not start: {error}");
     }
     platform::run_app(platform::AppSource::Rust(workspace_root()), options)
 }

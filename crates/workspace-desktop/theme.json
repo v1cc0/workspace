@@ -18,6 +18,8 @@
       "primary": "#1c1c1c",
       "primary-foreground": "#ffffff",
       "destructive": "#a82020",
+      "browser-local": "#0958b5",
+      "browser-cloud": "#9c4100",
       "selection": "#c9c9c9"
     },
     "dark": {
@@ -33,6 +35,8 @@
       "primary": "#ededed",
       "primary-foreground": "#111111",
       "destructive": "#ff9a9a",
+      "browser-local": "#83c4ff",
+      "browser-cloud": "#ffab62",
       "selection": "#555555"
     }
   }

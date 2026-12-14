@@ -284,6 +284,32 @@ test("centered tabs switch pages on the first press and open the menu on the sec
   await app.waitFor(editor);
 });
 
+test("browser network switches from the first menu item and works signed out", async () => {
+  const app = await open(".", { width: 800, height: 600, platform: "linux", reducedMotion: true });
+  const tab = "id:tab-browser";
+  const item = "id:browser-network";
+  const openPage = "id:browser-open";
+  await app.press(tab);
+  await app.waitFor("请先使用 GitHub 登录。 · 未登录");
+  expect(app.enabled(openPage)).toBe(false);
+  await app.press(tab);
+  await app.waitFor("label:使用本机网络浏览");
+  expect(app.layout(item)!.y).toBeLessThan(app.layout("id:Google")!.y);
+  await app.press(item);
+  await app.waitFor("正在使用本机网络 · 未登录");
+  expect(app.enabled(openPage)).toBe(true);
+  expect(app.shows(item)).toBe(false);
+
+  await app.press(tab);
+  await app.waitFor("label:使用云端网络浏览");
+  expect(app.enabled("id:Google")).toBe(true);
+  await app.keyboard.press("home");
+  await app.keyboard.press("enter");
+  await app.waitFor("请先使用 GitHub 登录。 · 未登录");
+  expect(app.enabled(openPage)).toBe(false);
+  expect(app.shows(item)).toBe(false);
+});
+
 test("the title can be clicked and edited after switching back to notes", async () => {
   const app = await open(".", { platform: "linux", reducedMotion: true });
   await app.waitUntil(() => status(app.texts(), "草稿仅保留在此窗口 · 未登录"));

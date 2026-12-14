@@ -15,7 +15,9 @@ nsh check crates/workspace-desktop
 WORKSPACE_PUBLIC_ORIGIN=http://127.0.0.1:1 nsh test crates/workspace-desktop
 WORKSPACE_PUBLIC_ORIGIN=http://127.0.0.1:1 GTK_IM_MODULE=fcitx nsh test crates/workspace-desktop --target linux
 # 需要 Linux 显示会话的真实浏览器路由测试
-GTK_IM_MODULE=fcitx cargo test --locked --test browser_proxy native_browser -- --ignored --nocapture
+# Run each WebKit test in a separate GTK process.
+GTK_IM_MODULE=fcitx cargo test --locked --test browser_proxy native_browser_uses_quic -- --ignored --nocapture
+GTK_IM_MODULE=fcitx cargo test --locked --test browser_proxy native_browser_switches -- --ignored --nocapture
 ```
 
 桌面默认连接 `https://ws.studiov.top`。点击「使用 GitHub 登录」，在系统浏览器授权，再回到桌面确认 GitHub 用户名。开发或自托管时，可设置 `WORKSPACE_PUBLIC_ORIGIN` 覆盖地址，例如 `WORKSPACE_PUBLIC_ORIGIN=http://127.0.0.1:8789 workspace`。本机服务的安装见 [登录服务说明](../workspace-server/README.md)。
@@ -52,11 +54,15 @@ GTK_IM_MODULE=fcitx cargo test --locked --test browser_proxy native_browser -- -
 
 在「笔记」菜单中选择「启用 Vim」。普通模式可用 `h` `j` `k` `l` 移动，`0` 和 `$` 跳到行首、行尾。`i` 在当前位置插入，`a` 在下一个位置插入，`Esc` 返回普通模式。在同一菜单选择「关闭 Vim」。
 
-「笔记」和「浏览」位于窗口顶部正中。点未选中的标签可切换页面，点当前标签可打开菜单。Linux 桌面可用 `Alt+1` 和 `Alt+2` 切换。浏览器页内按 `Ctrl+L` 聚焦地址栏。服务启用 QUIC 后，登录用户可输入地址或使用「浏览」菜单中的常用网站。网站要求验证时，请按网页提示手动完成。WebKit 通过本机代理和已认证的 QUIC 连接访问网页。注销、服务端撤销会话或隧道中断会关闭网页并清空地址和历史。登录服务暂时不可用时，已连接且仍由服务器验证的 QUIC 隧道不会被桌面断开。隧道连接恢复后可重新打开网页。
+「笔记」和「浏览」位于窗口顶部正中。点未选中的标签可切换页面，点当前标签可打开菜单。Linux 桌面可用 `Alt+1` 和 `Alt+2` 切换。浏览器页内按 `Ctrl+L` 聚焦地址栏。
+
+「浏览」菜单第一项用于切换网络。默认使用云端，点蓝色地球「使用本机网络浏览」可直接从本机访问网页，无需登录。点橙色云朵「使用云端网络浏览」切回已认证的 QUIC 隧道。切换时用新会话重新打开当前网页，之前的网页历史和网站登录状态会清空。网站要求验证时，请按网页提示手动完成。
+
+云端模式要求登录且隧道可用。注销、服务端撤销会话或隧道中断会关闭云端网页并清空其地址和历史。登录服务暂时不可用时，已连接且仍由服务器验证的 QUIC 隧道继续工作。隧道连接恢复后可重新打开网页。
 
 登录或恢复会话时，桌面从服务器取得 QUIC 地址、TLS 名称和可选的公开信任证书，并按服务器和账户保存在 `workspace.db`。旧的 `connections.db` 仅缓存这些可重新取得的设置，新版不再使用。远程浏览要求客户端能直接访问服务器公布的 UDP 端口。
 
-`tests/browser_proxy.rs` 使用正式的本机代理和受控 QUIC 测试出口，验证 HTTP、HTTPS、重定向、子资源、WebSocket 及断连后无直连。测试证书只在临时测试会话中受信任。
+`tests/browser_proxy.rs` 使用正式的本机代理和受控 QUIC 测试出口，验证 HTTP、HTTPS、重定向、子资源、WebSocket 及断连后无直连。它也验证隧道和代理关闭后，本机模式可直连。测试证书只在临时测试会话中受信任。
 
 根目录的 `cargo build --release` 生成 `workspace`（NSH 桌面）和 `workspace-server`（登录服务）。二进制位于 Cargo 构建目录的 `release/` 下，本项目默认路径为 `target/release/`。如果 Cargo 配置了自定义构建目录，运行 `cargo metadata --no-deps --format-version 1` 查看 `target_directory`。要直接输入 `workspace` 启动，请将对应的 `release/` 目录加入 `PATH`。
 
