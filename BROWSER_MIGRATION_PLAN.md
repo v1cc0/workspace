@@ -1,4 +1,16 @@
-# CloakBrowser 迁移评估
+# 桌面浏览器迁移
+
+## GPUI + Servo
+
+Workspace 计划在 Windows 和 Linux 上使用 GPUI 宿主和 Servo 浏览引擎。GPUI Fast 与 Servo 0.9.0 的 SpiderMonkey 要求不同的 ICU 2.x 版本。Cargo 在同一依赖图中无法解析这组约束。Servo 原型将用独立的 Cargo 工作区构建，通过独立进程把画面和输入接到 Workspace 窗口。
+
+Linux 已验证 GPUI 宿主可打开和关闭 Workspace。Servo 官方 Linux 演示包已通过受控 HTTP 页面测试。测试页的外链脚本能通过带认证的 CONNECT 代理加载。代理拒绝认证或关闭时，源站收到零请求。
+
+1. 先在 Windows x64 和 Linux 上用同一受控网页验收导航、画面、鼠标和键盘。
+2. 接回现有本机／云端切换。验证代理认证、重定向、子资源、网络断开和子进程退出时无直连回退。
+3. 验证实际站点、中文输入、读屏和 Windows 安装后，再切换默认浏览器。
+
+## CloakBrowser 历史评估
 
 先在 Linux 上把 CloakBrowser 作为按需打开的独立浏览窗口。它提供跨平台的 Chromium 引擎和 Playwright 控制接口。Workspace 继续负责登录与浏览隧道。等实际页面、代理隔离和内存预算都通过，再决定是否将它设为默认浏览器。
 

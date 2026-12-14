@@ -201,7 +201,9 @@ pub(crate) fn fast_duration() -> f32 {
 pub(crate) fn navigation_tabs(
     selected: Signal<bool>,
     notes: impl IntoIterator<Item = impl IntoElement>,
-    #[cfg(target_os = "linux")] sites: impl IntoIterator<Item = impl IntoElement>,
+    #[cfg(all(target_os = "linux", not(feature = "gpui")))] sites: impl IntoIterator<
+        Item = impl IntoElement,
+    >,
 ) -> impl IntoElement {
     let zoom = Zoom::current();
     let refs = [element_ref(), element_ref()];
@@ -214,7 +216,7 @@ pub(crate) fn navigation_tabs(
         .gap(zoom.size(4.0))
         .pb(px(4.0))
         .child(nav_tab("tab-notes", "笔记", false, selected, refs, notes));
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(feature = "gpui")))]
     let navigation = navigation.child(nav_tab("tab-browser", "浏览", true, selected, refs, sites));
     navigation.child(
         view()
@@ -252,7 +254,7 @@ fn nav_tab(
         }
     });
     // A Tab in a Menu trigger slot does not join NSH's Tabs focus group.
-    if cfg!(target_os = "linux") {
+    if cfg!(all(target_os = "linux", not(feature = "gpui"))) {
         effect(move || {
             if !focused.get() || open.get() {
                 return;
@@ -367,6 +369,7 @@ pub(crate) fn action_button<L: Into<SharedString>>(
         .child(text(move || label().into()).truncate())
 }
 
+#[cfg(all(target_os = "linux", not(feature = "gpui")))]
 pub(crate) fn browser_address(
     handle: ElementRef,
     value: impl Fn() -> String + 'static,
@@ -909,7 +912,7 @@ pub(crate) fn menu_action_icon(
         .child(text(label).text_size(zoom.size(13.0)))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(feature = "gpui")))]
 pub(crate) async fn external_browser_error() {
     let _ = nsh_base::alert_dialog()
         .title("无法启动默认浏览器")
@@ -920,7 +923,7 @@ pub(crate) async fn external_browser_error() {
         .await;
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(feature = "gpui")))]
 pub(crate) fn browser_network_action(
     local: Signal<bool>,
     press: impl Fn() + 'static,

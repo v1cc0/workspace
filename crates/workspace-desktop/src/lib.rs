@@ -3,7 +3,7 @@
 mod account;
 mod assistant;
 mod atomic_file;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(feature = "gpui")))]
 pub mod browser;
 mod config;
 mod local_db;
@@ -50,6 +50,13 @@ pub fn App(props: AppProps) -> impl IntoElement {
         .content(move || workspace(persist_scale))
 }
 
+/// Mounts Workspace content in the main window owned by the GPUI host.
+#[cfg(all(feature = "gpui", any(target_os = "linux", target_os = "windows")))]
+#[component]
+pub fn HostedApp(props: AppProps) -> impl IntoElement {
+    workspace(props.persist_scale)
+}
+
 fn workspace(persist_scale: bool) -> impl IntoElement {
     let zoom = ui::Zoom::install(persist_scale);
     let draft = signal(SAMPLE.to_owned());
@@ -58,14 +65,14 @@ fn workspace(persist_scale: bool) -> impl IntoElement {
     let chat_search = ui::assistant::ChatSearch::new();
     let (editor, note_actions, title, notes_status, note_assistant) =
         ui::notes(draft, browser_mode, account_state);
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(feature = "gpui")))]
     let (browser, sites_menu, browser_status, browser_assistant) =
         browser::browser_view(browser_mode, move |selected| {
             note_assistant.append_selection(selected)
         });
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(all(target_os = "linux", not(feature = "gpui"))))]
     let browser_status = ui::Feedback::default;
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(feature = "gpui")))]
     {
         let options = KeyOptions {
             when: nsh_core::keymap::When::Always,
@@ -85,7 +92,7 @@ fn workspace(persist_scale: bool) -> impl IntoElement {
     let navigation = ui::navigation_tabs(
         browser_mode,
         note_actions,
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", not(feature = "gpui")))]
         sites_menu,
     );
     let shell = view()
@@ -137,7 +144,7 @@ fn workspace(persist_scale: bool) -> impl IntoElement {
         .min_h_0()
         .min_w_0()
         .child(page(false).child(editor));
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(feature = "gpui")))]
     let content = content.child(page(true).child(browser));
     shell
         .child(ui::assistant::split(
@@ -146,7 +153,7 @@ fn workspace(persist_scale: bool) -> impl IntoElement {
             note_assistant,
             account_state,
             chat_search,
-            #[cfg(target_os = "linux")]
+            #[cfg(all(target_os = "linux", not(feature = "gpui")))]
             browser_assistant,
         ))
         .child(ui::status_bar(

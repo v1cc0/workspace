@@ -1,17 +1,21 @@
-//! Runs the Rust application directly on the machine's native backend.
+//! Runs the Rust application on the selected desktop backend.
 
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
-#[cfg(target_os = "linux")]
+#[cfg(not(all(feature = "gpui", any(target_os = "linux", target_os = "windows"))))]
+use nsh_app_workspace::App as RootComponent;
+#[cfg(all(not(feature = "gpui"), target_os = "linux"))]
 use nsh_platform_linux as platform;
 #[cfg(target_os = "macos")]
 use nsh_platform_macos as platform;
-#[cfg(target_os = "windows")]
+#[cfg(all(not(feature = "gpui"), target_os = "windows"))]
 use nsh_platform_windows as platform;
+#[cfg(all(feature = "gpui", any(target_os = "linux", target_os = "windows")))]
+use {nsh_app_workspace::HostedApp as RootComponent, nsh_platform_gpui as platform};
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 fn main() -> impl std::process::Termination {
-    #[cfg(target_os = "linux")]
+    #[cfg(all(not(feature = "gpui"), target_os = "linux"))]
     if std::env::var_os("GSK_RENDERER").is_none() {
         // Set the renderer before GTK or any worker thread starts.
         unsafe { std::env::set_var("GSK_RENDERER", "gl") };
@@ -24,7 +28,7 @@ fn main() -> impl std::process::Termination {
         app_id: "com.v1cc0.workspace".to_owned(),
         ..Default::default()
     };
-    #[cfg(target_os = "linux")]
+    #[cfg(all(not(feature = "gpui"), target_os = "linux"))]
     if let Err(error) = nsh_app_workspace::browser::initialize(&options.components) {
         log::error!("Browser tunnel proxy could not start: {error}");
     }
@@ -36,10 +40,22 @@ fn workspace_root() -> platform::Root {
     // The run command has no nsh.json host to install the theme before the first frame.
     let tokens = nsh_base::tokens_of(Some(include_str!("../theme.json")))
         .expect("valid bundled Workspace theme");
-    platform::Root::new::<nsh_app_workspace::App>(|| nsh_app_workspace::AppProps {
+    let root = platform::Root::new::<RootComponent>(|| nsh_app_workspace::AppProps {
         persist_scale: true,
     })
-    .tokens(tokens)
+    .tokens(tokens);
+    #[cfg(all(feature = "gpui", any(target_os = "linux", target_os = "windows")))]
+    let root = {
+        let mut window = nsh_core::desktop::MainWindowOptions::default();
+        window.default_size = Some(nsh_core::geometry::size(
+            nsh_core::Points(1100.0),
+            nsh_core::Points(760.0),
+        ));
+        window.attributes.title = Some("Workspace".to_owned());
+        window.attributes.close_on_press = Some(false);
+        root.main_window(window)
+    };
+    root
 }
 
 #[cfg(test)]
@@ -53,6 +69,20 @@ fn standalone_root_starts_with_the_pink_tab_underline() {
             .and_then(|tokens| tokens.color("active-underline")),
         Some(AdaptiveColor::rgb(0xF511B6, 0xF511B6)),
     );
+}
+
+#[cfg(all(
+    test,
+    feature = "gpui",
+    any(target_os = "linux", target_os = "windows")
+))]
+#[test]
+fn gpui_root_keeps_the_window_open_until_the_draft_check_finishes() {
+    let root = workspace_root();
+    let window = root
+        .main_window_ref()
+        .expect("GPUI owns the Workspace window");
+    assert_eq!(window.attributes.close_on_press, Some(false));
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]

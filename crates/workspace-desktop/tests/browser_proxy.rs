@@ -1,4 +1,4 @@
-#![cfg(target_os = "linux")]
+#![cfg(all(target_os = "linux", not(feature = "gpui")))]
 
 use std::{
     cell::Cell,

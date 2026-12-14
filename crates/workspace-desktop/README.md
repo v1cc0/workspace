@@ -20,6 +20,14 @@ GTK_IM_MODULE=fcitx cargo test --locked --test browser_proxy native_browser_uses
 GTK_IM_MODULE=fcitx cargo test --locked --test browser_proxy native_browser_switches -- --ignored --nocapture
 ```
 
+### GPUI 开发版
+
+在 Linux 或 Windows 上可构建 GPUI 宿主。它提供笔记和助手界面，内嵌浏览仍在迁移中。Linux 上默认构建继续提供 WebKitGTK 浏览器。GPUI 开发版在 Linux 上需要可用的 Vulkan 驱动，Windows 上使用 MSVC 工具链。
+
+```sh
+cargo run --locked -p nsh-app-workspace --no-default-features --features gpui --bin workspace
+```
+
 桌面默认连接 `https://ws.studiov.top`。点击「使用 GitHub 登录」，在系统浏览器授权，再回到桌面确认 GitHub 用户名。开发或自托管时，可设置 `WORKSPACE_PUBLIC_ORIGIN` 覆盖地址，例如 `WORKSPACE_PUBLIC_ORIGIN=http://127.0.0.1:8789 workspace`。本机服务的安装见 [登录服务说明](../workspace-server/README.md)。
 
 首次运行 `workspace` 时，应用在 `~/.config/workspace/` 创建 [config.toml.example](config.toml.example)。若设置了绝对路径 `XDG_CONFIG_HOME`，应用使用 `$XDG_CONFIG_HOME/workspace/`。应用保留目录中已有的示例和配置文件。

@@ -47,7 +47,7 @@ pub(crate) struct LocalTunnel {
 }
 
 impl LocalTunnel {
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(feature = "gpui")))]
     pub fn browser_proxy(&self) -> (u64, SocketAddr, String) {
         let (generation, _) = self.state.snapshot();
         (
@@ -87,6 +87,7 @@ pub(crate) fn set_status(status: TunnelStatus) {
     *STATUS.lock().unwrap() = status;
 }
 
+#[cfg(all(target_os = "linux", not(feature = "gpui")))]
 pub(crate) fn status() -> TunnelStatus {
     let status = *STATUS.lock().unwrap();
     if status == TunnelStatus::Connected && !connected() {

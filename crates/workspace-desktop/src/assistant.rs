@@ -12,7 +12,7 @@ use reqwest::{RequestBuilder, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(feature = "gpui")))]
 pub(crate) use wire::PAGE_TEXT_LIMIT;
 pub(crate) use wire::{ImageRatio, PROMPT_LIMIT, Role};
 use workspace_protocol::model as wire;
@@ -40,15 +40,15 @@ pub(crate) enum Action {
         preview: bool,
     },
     RenderNote {},
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(feature = "gpui")))]
     ScrollPage {
         down: bool,
     },
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(feature = "gpui")))]
     FindOnPage {
         text: String,
     },
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(feature = "gpui")))]
     OpenPageLink {
         label: String,
     },
@@ -69,9 +69,9 @@ impl Tab {
                 Ok(action)
             }
             (Action::RenderNote {}, Self::Notes) => Ok(action),
-            #[cfg(target_os = "linux")]
+            #[cfg(all(target_os = "linux", not(feature = "gpui")))]
             (Action::ScrollPage { .. }, Self::Browser) => Ok(action),
-            #[cfg(target_os = "linux")]
+            #[cfg(all(target_os = "linux", not(feature = "gpui")))]
             (Action::FindOnPage { text } | Action::OpenPageLink { label: text }, Self::Browser)
                 if !text.trim().is_empty()
                     && text.chars().count() <= 200
@@ -679,7 +679,7 @@ mod tests {
                 .action("render_note", r#"{"path":"other.md"}"#)
                 .is_err()
         );
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", not(feature = "gpui")))]
         {
             assert!(
                 Tab::Notes

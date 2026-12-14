@@ -4,9 +4,17 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
+[features]
+default = ["native-desktop"]
+native-desktop = ["dep:webkit6", "dep:nsh-platform-linux", "dep:nsh-platform-windows", "dep:nsh-platform-macos"]
+gpui = ["dep:nsh-platform-gpui"]
+
 [[bin]]
 name = "workspace"
 path = "src/main.rs"
+
+[target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]
+nsh-platform-gpui = { version = "0.9.0", default-features = false, features = ["shader", "editor", "emoji-picker", "highlight", "math", "plot", "rich-editor", "term", "svg", "net"], optional = true }
 
 [dependencies]
 anyhow = "1"
@@ -46,11 +54,11 @@ tokio = { version = "1.54.1", features = ["macros", "net"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 secret-service = { version = "6.0.0", features = ["crypto-rust"] }
-webkit6 = "0.6.1"
-nsh-platform-linux = { version = "0.9.0", default-features = false, features = ["shader", "editor", "emoji-picker", "highlight", "math", "plot", "rich-editor", "term", "webp"] }
+webkit6 = { version = "0.6.1", optional = true }
+nsh-platform-linux = { version = "0.9.0", default-features = false, features = ["shader", "editor", "emoji-picker", "highlight", "math", "plot", "rich-editor", "term", "webp"], optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-nsh-platform-macos = { version = "0.9.0", default-features = false, features = ["shader", "editor", "emoji-picker", "highlight", "math", "plot", "rich-editor", "term"] }
+nsh-platform-macos = { version = "0.9.0", default-features = false, features = ["shader", "editor", "emoji-picker", "highlight", "math", "plot", "rich-editor", "term"], optional = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-nsh-platform-windows = { version = "0.9.0", default-features = false, features = ["shader", "editor", "emoji-picker", "highlight", "math", "plot", "rich-editor", "term", "webp"] }
+nsh-platform-windows = { version = "0.9.0", default-features = false, features = ["shader", "editor", "emoji-picker", "highlight", "math", "plot", "rich-editor", "term", "webp"], optional = true }

@@ -1,0 +1,33 @@
+name: Windows GPUI
+
+on:
+  push:
+    paths:
+      - '.github/workflows/windows-gpui.yml'
+      - 'Cargo.*'
+      - 'crates/**'
+      - 'vendor/**'
+  pull_request:
+    paths:
+      - '.github/workflows/windows-gpui.yml'
+      - 'Cargo.*'
+      - 'crates/**'
+      - 'vendor/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2025
+    env:
+      AWS_LC_SYS_PREBUILT_NASM: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Update the stable MSVC toolchain
+        run: rustup update stable-x86_64-pc-windows-msvc
+      - name: Build the desktop app with GPUI
+        run: cargo +stable-x86_64-pc-windows-msvc build --locked --package nsh-app-workspace --no-default-features --features gpui --bin workspace
+      - name: Test the desktop root
+        run: cargo +stable-x86_64-pc-windows-msvc test --locked --package nsh-app-workspace --no-default-features --features gpui --bin workspace
