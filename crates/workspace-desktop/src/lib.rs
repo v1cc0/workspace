@@ -5,6 +5,9 @@ mod assistant;
 mod atomic_file;
 #[cfg(all(target_os = "linux", not(feature = "gpui")))]
 pub mod browser;
+#[cfg(all(feature = "gpui", any(target_os = "linux", target_os = "windows")))]
+#[path = "browser/servo.rs"]
+pub mod browser;
 mod config;
 mod local_db;
 mod note_file;
@@ -70,9 +73,11 @@ fn workspace(persist_scale: bool) -> impl IntoElement {
         browser::browser_view(browser_mode, move |selected| {
             note_assistant.append_selection(selected)
         });
-    #[cfg(not(all(target_os = "linux", not(feature = "gpui"))))]
+    #[cfg(all(feature = "gpui", any(target_os = "linux", target_os = "windows")))]
+    let (browser, sites_menu, browser_status, ()) = browser::browser_view(browser_mode);
+    #[cfg(not(any(target_os = "linux", all(target_os = "windows", feature = "gpui"))))]
     let browser_status = ui::Feedback::default;
-    #[cfg(all(target_os = "linux", not(feature = "gpui")))]
+    #[cfg(any(target_os = "linux", all(target_os = "windows", feature = "gpui")))]
     {
         let options = KeyOptions {
             when: nsh_core::keymap::When::Always,
@@ -92,7 +97,7 @@ fn workspace(persist_scale: bool) -> impl IntoElement {
     let navigation = ui::navigation_tabs(
         browser_mode,
         note_actions,
-        #[cfg(all(target_os = "linux", not(feature = "gpui")))]
+        #[cfg(any(target_os = "linux", all(target_os = "windows", feature = "gpui")))]
         sites_menu,
     );
     let shell = view()
@@ -144,7 +149,7 @@ fn workspace(persist_scale: bool) -> impl IntoElement {
         .min_h_0()
         .min_w_0()
         .child(page(false).child(editor));
-    #[cfg(all(target_os = "linux", not(feature = "gpui")))]
+    #[cfg(any(target_os = "linux", all(target_os = "windows", feature = "gpui")))]
     let content = content.child(page(true).child(browser));
     shell
         .child(ui::assistant::split(

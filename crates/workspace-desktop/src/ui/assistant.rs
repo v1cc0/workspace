@@ -185,6 +185,7 @@ pub(crate) fn split(
         .relative()
         .flex_1()
         .min_h_0()
+        .overflow_hidden()
         .child(split)
         .child(
             nsh_base::button()
@@ -428,7 +429,7 @@ fn chat(
     #[cfg(all(target_os = "linux", not(feature = "gpui")))] web: BrowserAssistant,
 ) -> impl IntoElement {
     let active_tab = move || match browser.get() {
-        #[cfg(all(target_os = "linux", not(feature = "gpui")))]
+        #[cfg(any(target_os = "linux", all(target_os = "windows", feature = "gpui")))]
         true => Tab::Browser,
         _ => Tab::Notes,
     };
@@ -777,7 +778,9 @@ fn chat(
                                 target,
                             ));
                         });
-                    } else if let Some(action) = action {
+                    } else if let Some(action) = action.filter(|_| {
+                        tab == Tab::Notes || cfg!(all(target_os = "linux", not(feature = "gpui")))
+                    }) {
                         let needs_confirmation = match action {
                             Action::WriteNote { replace, .. } => replace,
                             #[cfg(all(target_os = "linux", not(feature = "gpui")))]

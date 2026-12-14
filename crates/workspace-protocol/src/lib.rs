@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use url::{Host, Url};
 
 pub mod model;
+pub mod servo;
 
 pub const VERSION: u8 = 1;
 pub const TOKEN_LEN: usize = 43;

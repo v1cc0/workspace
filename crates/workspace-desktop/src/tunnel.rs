@@ -87,7 +87,7 @@ pub(crate) fn set_status(status: TunnelStatus) {
     *STATUS.lock().unwrap() = status;
 }
 
-#[cfg(all(target_os = "linux", not(feature = "gpui")))]
+#[cfg(any(target_os = "linux", all(target_os = "windows", feature = "gpui")))]
 pub(crate) fn status() -> TunnelStatus {
     let status = *STATUS.lock().unwrap();
     if status == TunnelStatus::Connected && !connected() {

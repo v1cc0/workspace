@@ -34,6 +34,8 @@ fn main() -> impl std::process::Termination {
     if let Err(error) = nsh_app_workspace::browser::initialize(&options.components) {
         log::error!("Browser tunnel proxy could not start: {error}");
     }
+    #[cfg(all(feature = "gpui", any(target_os = "linux", target_os = "windows")))]
+    nsh_app_workspace::browser::initialize(&options.components);
     platform::run_app(platform::AppSource::Rust(workspace_root()), options)
 }
 

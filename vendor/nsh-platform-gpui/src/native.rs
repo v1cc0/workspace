@@ -230,9 +230,10 @@ impl ComponentContext {
     /// for its element (from any thread).
     pub fn redraw(&self) {
         let key = self.surface;
+        let id = self.id;
         crate::rt::invoke(move || {
             if let Some(surface) = Surface::by_key(key) {
-                surface.invalidate();
+                crate::window::invalidate_view_window(&surface, id);
             }
         });
     }

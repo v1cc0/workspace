@@ -2,13 +2,14 @@
 
 ## GPUI + Servo
 
-Workspace 计划在 Windows 和 Linux 上使用 GPUI 宿主和 Servo 浏览引擎。GPUI Fast 与 Servo 0.9.0 的 SpiderMonkey 要求不同的 ICU 2.x 版本。Cargo 在同一依赖图中无法解析这组约束。Servo 原型将用独立的 Cargo 工作区构建，通过独立进程把画面和输入接到 Workspace 窗口。
+Workspace 的 GPUI 开发版已在 Windows 和 Linux 的「浏览」页内嵌入 Servo 0.9.0。GPUI Fast 与 Servo 的 SpiderMonkey 依赖不同版本的 ICU 2.x，因此 Servo 使用独立的 Cargo 工作区和子进程。Workspace 负责窗口和工具栏，Servo 负责离屏渲染，双方通过管道交换像素和输入事件。
 
-Linux 已验证 GPUI 宿主可打开和关闭 Workspace。Servo 官方 Linux 演示包已通过受控 HTTP 页面测试。测试页的外链脚本能通过带认证的 CONNECT 代理加载。代理拒绝认证或关闭时，源站收到零请求。
+Linux Wayland 和 `x1c` 的 Windows 11 x64 已使用受控网页验证同窗显示、网页按钮和英文键盘输入。Windows 使用 ANGLE，还验证了前进、后退、切回云端时回收本机进程，以及正常退出。默认 Linux 桌面继续使用 WebKitGTK。
 
-1. 先在 Windows x64 和 Linux 上用同一受控网页验收导航、画面、鼠标和键盘。
-2. 接回现有本机／云端切换。验证代理认证、重定向、子资源、网络断开和子进程退出时无直连回退。
-3. 验证实际站点、中文输入、读屏和 Windows 安装后，再切换默认浏览器。
+Servo 云端入口保持禁用。Servo 0.9.0 的 HTTP(S) 代理可通过带认证的 CONNECT 加载受控网页，但 WebSocket 加载器直接建立 TCP 连接。接入已有 QUIC 隧道前，需要在两种系统上限制 Servo 子进程出站，并用可直连的测试源站验证失败时无请求到达。
+
+1. 复用已有回环代理和 QUIC 出口。覆盖认证、重定向、子资源、WebSocket、断连和会话更换。
+2. 验证实际站点、视频、中文输入、读屏、网页助手和 Windows 安装，再切换默认浏览器。
 
 ## CloakBrowser 历史评估
 

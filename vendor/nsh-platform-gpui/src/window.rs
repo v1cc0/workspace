@@ -182,6 +182,17 @@ pub(crate) fn focused_root(surface: &Surface) -> NodeId {
         .map_or(ROOT_ID, |w| w.id)
 }
 
+/// Redraw the window that contains this view after a hosted component changes.
+pub(crate) fn invalidate_view_window(surface: &Surface, id: NodeId) {
+    if let Some(view) = surface.view(id) {
+        if let Some(window) = get(surface, root_of(surface, &view)) {
+            window.invalidate();
+        } else {
+            surface.invalidate();
+        }
+    }
+}
+
 /// Every window of the app's own draws again (what changed draws nothing:
 /// accessibility follows it).
 pub(crate) fn invalidate_all(surface: &Surface) {

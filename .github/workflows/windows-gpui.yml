@@ -31,3 +31,6 @@ jobs:
         run: cargo +stable-x86_64-pc-windows-msvc build --locked --package nsh-app-workspace --no-default-features --features gpui --bin workspace
       - name: Test the desktop root
         run: cargo +stable-x86_64-pc-windows-msvc test --locked --package nsh-app-workspace --no-default-features --features gpui --bin workspace
+      - name: Build the Servo browser with ANGLE
+        run: cargo +stable-x86_64-pc-windows-msvc build --locked
+        working-directory: crates/workspace-servo

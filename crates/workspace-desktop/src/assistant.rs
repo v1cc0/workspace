@@ -22,7 +22,7 @@ use crate::session::Api;
 #[derive(Clone, Copy, PartialEq, Deserialize, Serialize)]
 pub(crate) enum Tab {
     Notes,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", all(target_os = "windows", feature = "gpui")))]
     Browser,
 }
 
@@ -326,8 +326,6 @@ pub(crate) async fn stream(
     output: mpsc::Sender<String>,
 ) -> Result<Option<Action>, Error> {
     let (api, token) = session;
-    #[cfg(not(target_os = "linux"))]
-    let _ = page_text;
     let history = if pdf.is_some() {
         history
             .last()
@@ -339,14 +337,13 @@ pub(crate) async fn stream(
     let request = wire::Chat {
         tab: match tab {
             Tab::Notes => wire::Tab::Notes,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", all(target_os = "windows", feature = "gpui")))]
             Tab::Browser => wire::Tab::Browser,
         },
         messages: history.iter().map(Into::into).collect(),
-        #[cfg(target_os = "linux")]
-        page_text: page_text.filter(|_| tab == Tab::Browser).map(str::to_owned),
-        #[cfg(not(target_os = "linux"))]
-        page_text: None,
+        page_text: page_text
+            .filter(|_| !matches!(tab, Tab::Notes))
+            .map(str::to_owned),
         pdf: pdf.map(Pdf::input),
     };
     let events = events(

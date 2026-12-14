@@ -53,6 +53,8 @@ Linux GTK captures at 800×600 show the editable title, cloud picker and pink ta
 
 Linux GTK captures in `.nsh/mermaid-{title,editor,preview}-{light,dark}.png` show square field edges, bold italic titles, aligned insets and readable diagrams. Pixel checks confirmed the two-point pink underline spans the focused field in both appearances. Native input tests covered editing, opening the preview and returning to the same source. The compositor supplied a 1920×2120 viewport. The related menu hover and pressed styles were not re-tested, and complete screen-reader navigation remains open.
 
+The GPUI Servo preview uses the same tab, menu, address field, navigation controls and status text. Its webpage fills the existing content region. Frames replace each other immediately, including during resize. The web renderer owns document focus and scrolling. The preview starts with the cloud route selected and displays its availability in the status bar.
+
 ## AI assistant
 
 Notes and Browser share the conversation on the right. A native divider separates it from the active workspace. A keyboard-focusable arrow moves from the divider to the window edge when the panel closes. Closing the panel gives its width to the active page. Reopening restores the width, conversation and unsent message. The transcript has no model-name header. It starts at the top and stacks chronological turns at their content height, above the fixed multiline composer. The panel retains its muted user bubbles and unframed model replies. See the [AI Elements Chat](https://ui.shadcn.com/docs/ai-elements/base/chat) and [Prompt Input](https://ui.shadcn.com/docs/ai-elements/base/prompt-input) patterns.

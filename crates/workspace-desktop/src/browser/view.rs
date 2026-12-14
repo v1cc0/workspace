@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use nsh_core::{JsonValue, prelude::*};
 use nsh_shadcn::IconName;
-use url::Url;
+use workspace_protocol::servo::normalize_url;
 
 use crate::{
     tunnel::{self, TunnelStatus},
@@ -25,17 +25,25 @@ enum PageStatus {
     Failed(Diagnostic),
 }
 
+#[cfg(feature = "gpui")]
+type BrowserAssistant = ();
+#[cfg(not(feature = "gpui"))]
+use super::BrowserAssistant;
+
 pub(crate) fn browser_view(
     selected: Signal<bool>,
-    insert_selection: impl Fn(&str) -> &'static str + Copy + 'static,
+    #[cfg(not(feature = "gpui"))] insert_selection: impl Fn(&str) -> &'static str + Copy + 'static,
 ) -> (
     impl IntoElement,
     impl IntoIterator<Item = impl IntoElement>,
     impl Fn() -> Feedback + Copy,
-    super::BrowserAssistant,
+    BrowserAssistant,
 ) {
     let zoom = Zoom::current();
-    let assistant = super::BrowserAssistant::new();
+    #[cfg(not(feature = "gpui"))]
+    let assistant = BrowserAssistant::new();
+    #[cfg(feature = "gpui")]
+    let assistant = ();
     let field = element_ref();
     effect(move || {
         if selected.get() {
@@ -54,7 +62,7 @@ pub(crate) fn browser_view(
     let page = signal(PageStatus::Idle);
     let selection_feedback = signal(None::<&'static str>);
     let local = signal(false);
-    let generation = signal(tunnel::generation());
+    let generation = signal(browser_generation());
     let route = move || {
         if local.get() {
             Some(NetworkRoute::Local)
@@ -75,13 +83,14 @@ pub(crate) fn browser_view(
         forward.set(0);
         reload.set(0);
         page.set(PageStatus::Idle);
+        #[cfg(not(feature = "gpui"))]
         assistant.page.set(None);
         selection_feedback.set(None);
         loaded_url.replace(None);
     };
 
     set_interval(Duration::from_millis(500), move || {
-        let current = tunnel::generation();
+        let current = browser_generation();
         if generation.get_untracked() != current {
             if !local.get_untracked() {
                 address.set(String::new());
@@ -96,22 +105,31 @@ pub(crate) fn browser_view(
         let page = page.get();
         let tunnel = (!local.get()).then(|| status.get());
         let message = match tunnel {
+            #[cfg(feature = "gpui")]
+            Some(_) => "Servo 云端网络暂不可用。可在「浏览」菜单切换到本机网络。",
             None if page == PageStatus::Loading => "本机网络 · 正在加载网页…",
             None => selection_feedback.get().unwrap_or("正在使用本机网络"),
+            #[cfg(not(feature = "gpui"))]
             Some(TunnelStatus::SignedOut) => "请先使用 GitHub 登录。",
+            #[cfg(not(feature = "gpui"))]
             Some(TunnelStatus::Connecting) => "正在连接服务器…",
+            #[cfg(not(feature = "gpui"))]
             Some(TunnelStatus::Connected) if page == PageStatus::Loading => {
                 "服务器已连接 · 正在加载网页…"
             }
+            #[cfg(not(feature = "gpui"))]
             Some(TunnelStatus::Connected) => selection_feedback.get().unwrap_or("服务器已连接"),
+            #[cfg(not(feature = "gpui"))]
             Some(TunnelStatus::Failed(_)) => "",
         };
         let error = match (tunnel, page) {
-            (Some(TunnelStatus::Failed(summary)), _) => Some(Diagnostic::new(
-                "服务器连接异常",
-                summary,
-                "应用会自动重试。如果仍无法连接，请联系管理员。",
-            )),
+            (Some(TunnelStatus::Failed(summary)), _) if !cfg!(feature = "gpui") => {
+                Some(Diagnostic::new(
+                    "服务器连接异常",
+                    summary,
+                    "应用会自动重试。如果仍无法连接，请联系管理员。",
+                ))
+            }
             (_, PageStatus::Failed(error)) => Some(error),
             _ => None,
         };
@@ -133,7 +151,7 @@ pub(crate) fn browser_view(
     let navigate = move |value: &str| {
         if !local.get_untracked() {
             let current = generation.get_untracked();
-            if current.is_none() || tunnel::generation() != current {
+            if current.is_none() || browser_generation() != current {
                 return;
             }
         }
@@ -153,7 +171,7 @@ pub(crate) fn browser_view(
 
     let network_action = browser_network_action(local, move || {
         let use_local = !local.get_untracked();
-        let current = tunnel::generation();
+        let current = browser_generation();
         let url = loaded_url
             .get()
             .unwrap_or_else(|| navigation.get_untracked().0);
@@ -168,6 +186,9 @@ pub(crate) fn browser_view(
             if !url.is_empty() && (use_local || current.is_some()) {
                 navigation.set((url, 0));
                 page.set(PageStatus::Loading);
+            } else if cfg!(feature = "gpui") {
+                // Keep the address for switching back while the cloud route is unavailable.
+                navigation.set((url, 0));
             } else {
                 navigation.set((String::new(), 0));
             }
@@ -289,9 +310,10 @@ pub(crate) fn browser_view(
                     NetworkRoute::Local => super::LOCAL_BROWSER,
                     NetworkRoute::Cloud(_) => super::CLOUD_BROWSER,
                 };
-                native(component)
+                let view = native(component)
                     .flex_1()
                     .min_h_0()
+                    .label("网页")
                     .prop("src", move || {
                         let (url, revision) = navigation.get();
                         if route() != Some(network) || url.is_empty() {
@@ -306,59 +328,69 @@ pub(crate) fn browser_view(
                     .prop("zoom", move || JsonValue::from(f64::from(zoom.factor())))
                     .prop("back", move || JsonValue::from(back.get()))
                     .prop("forward", move || JsonValue::from(forward.get()))
-                    .prop("reload", move || JsonValue::from(reload.get()))
-                    .prop("assistant", move || assistant.props())
-                    .on_native_event(move |event: &NativeEvent| {
-                        if untracked(route) != Some(network) {
-                            return;
+                    .prop("reload", move || JsonValue::from(reload.get()));
+                #[cfg(not(feature = "gpui"))]
+                let view = view.prop("assistant", move || assistant.props());
+                view.on_native_event(move |event: &NativeEvent| {
+                    if untracked(route) != Some(network) {
+                        return;
+                    }
+                    match event.name.as_ref() {
+                        #[cfg(not(feature = "gpui"))]
+                        "assistantPage" => assistant.page.set(event.data.as_u64()),
+                        #[cfg(not(feature = "gpui"))]
+                        "assistantResult" => assistant.result(&event.data),
+                        #[cfg(not(feature = "gpui"))]
+                        "selectionForNote" => {
+                            if selected.get_untracked()
+                                && let Some(text) = event.data.as_str()
+                            {
+                                selection_feedback.set(Some(insert_selection(text)));
+                            }
                         }
-                        match event.name.as_ref() {
-                            "assistantPage" => assistant.page.set(event.data.as_u64()),
-                            "assistantResult" => assistant.result(&event.data),
-                            "selectionForNote" => {
-                                if selected.get_untracked()
-                                    && let Some(text) = event.data.as_str()
-                                {
-                                    selection_feedback.set(Some(insert_selection(text)));
-                                }
-                            }
-                            "historyChanged" => {
-                                history.set((
-                                    event.data["back"].as_bool().unwrap_or(false),
-                                    event.data["forward"].as_bool().unwrap_or(false),
-                                ));
-                            }
-                            "loaded" => {
-                                page.set(PageStatus::Idle);
-                                if let Some(uri) = event.data.as_str() {
-                                    loaded_url.replace(Some(uri.to_owned()));
-                                    address.set(uri.to_owned());
-                                }
-                            }
-                            "loading" => {
-                                selection_feedback.set(None);
-                                page.set(PageStatus::Loading);
-                            }
-                            "interrupted" if page.get_untracked() == PageStatus::Loading => {
-                                page.set(PageStatus::Idle);
-                            }
-                            "httpError" => {
-                                if let Some(status) = event.data.as_u64() {
-                                    page.set(PageStatus::Failed(http_diagnostic(status)));
-                                }
-                            }
-                            "error" => page.set(PageStatus::Failed(Diagnostic::new(
-                                "网页加载失败",
-                                event
-                                    .data
-                                    .as_str()
-                                    .unwrap_or("WebKit 未提供错误码")
-                                    .to_owned(),
-                                "检查网址和当前网络连接，然后刷新。",
-                            ))),
-                            _ => {}
+                        "historyChanged" => {
+                            history.set((
+                                event.data["back"].as_bool().unwrap_or(false),
+                                event.data["forward"].as_bool().unwrap_or(false),
+                            ));
                         }
-                    })
+                        "location" => {
+                            if let Some(uri) = event.data.as_str() {
+                                loaded_url.replace(Some(uri.to_owned()));
+                                address.set(uri.to_owned());
+                            }
+                        }
+                        "loaded" => {
+                            page.set(PageStatus::Idle);
+                            if let Some(uri) = event.data.as_str() {
+                                loaded_url.replace(Some(uri.to_owned()));
+                                address.set(uri.to_owned());
+                            }
+                        }
+                        "loading" => {
+                            selection_feedback.set(None);
+                            page.set(PageStatus::Loading);
+                        }
+                        "interrupted" if page.get_untracked() == PageStatus::Loading => {
+                            page.set(PageStatus::Idle);
+                        }
+                        "httpError" => {
+                            if let Some(status) = event.data.as_u64() {
+                                page.set(PageStatus::Failed(http_diagnostic(status)));
+                            }
+                        }
+                        "error" => page.set(PageStatus::Failed(Diagnostic::new(
+                            "网页加载失败",
+                            event
+                                .data
+                                .as_str()
+                                .unwrap_or("浏览引擎未提供错误信息")
+                                .to_owned(),
+                            "检查网址和当前网络连接，然后刷新。",
+                        ))),
+                        _ => {}
+                    }
+                })
             },
         ));
     (
@@ -369,46 +401,12 @@ pub(crate) fn browser_view(
     )
 }
 
-fn normalize_url(value: &str) -> Option<String> {
-    let value = value.trim();
-    if value.is_empty() || value.chars().any(|c| c.is_control() || c == '\\') {
-        return None;
-    }
-    let value = if value.contains("://") {
-        value.to_owned()
-    } else {
-        format!("https://{value}")
-    };
-    let url = Url::parse(&value).ok()?;
-    (matches!(url.scheme(), "http" | "https")
-        && url.host().is_some()
-        && url.username().is_empty()
-        && url.password().is_none())
-    .then_some(url.into())
-}
-
-#[cfg(test)]
-#[test]
-fn normalizes_browser_address() {
-    assert_eq!(
-        normalize_url("example.com"),
-        Some("https://example.com/".into())
-    );
-    assert_eq!(
-        normalize_url("http://example.com/a?b=1"),
-        Some("http://example.com/a?b=1".into())
-    );
-    for value in [
-        "",
-        "javascript:alert(1)",
-        "file:///etc/passwd",
-        "ftp://example.com",
-        "user:secret@example.com",
-        "https://",
-        "https://example.com\\@evil.com",
-    ] {
-        assert!(normalize_url(value).is_none());
-    }
+fn browser_generation() -> Option<u64> {
+    // Cloud stays unavailable until Servo's requests are constrained to the tunnel.
+    #[cfg(feature = "gpui")]
+    return None;
+    #[cfg(not(feature = "gpui"))]
+    tunnel::generation()
 }
 
 fn http_diagnostic(status: u64) -> Diagnostic {
