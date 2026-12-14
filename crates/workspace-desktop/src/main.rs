@@ -2,16 +2,18 @@
 
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
-#[cfg(not(all(feature = "gpui", any(target_os = "linux", target_os = "windows"))))]
+#[cfg(not(all(feature = "gpui", target_os = "linux")))]
 use nsh_app_workspace::App as RootComponent;
+#[cfg(all(feature = "gpui", target_os = "linux"))]
+use nsh_app_workspace::HostedApp as RootComponent;
+#[cfg(all(feature = "gpui", any(target_os = "linux", target_os = "windows")))]
+use nsh_platform_gpui as platform;
 #[cfg(all(not(feature = "gpui"), target_os = "linux"))]
 use nsh_platform_linux as platform;
 #[cfg(target_os = "macos")]
 use nsh_platform_macos as platform;
 #[cfg(all(not(feature = "gpui"), target_os = "windows"))]
 use nsh_platform_windows as platform;
-#[cfg(all(feature = "gpui", any(target_os = "linux", target_os = "windows")))]
-use {nsh_app_workspace::HostedApp as RootComponent, nsh_platform_gpui as platform};
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 fn main() -> impl std::process::Termination {
@@ -44,7 +46,8 @@ fn workspace_root() -> platform::Root {
         persist_scale: true,
     })
     .tokens(tokens);
-    #[cfg(all(feature = "gpui", any(target_os = "linux", target_os = "windows")))]
+    // GPUI for Linux shows its host window. Windows uses the window declared by App.
+    #[cfg(all(feature = "gpui", target_os = "linux"))]
     let root = {
         let mut window = nsh_core::desktop::MainWindowOptions::default();
         window.default_size = Some(nsh_core::geometry::size(
@@ -71,11 +74,7 @@ fn standalone_root_starts_with_the_pink_tab_underline() {
     );
 }
 
-#[cfg(all(
-    test,
-    feature = "gpui",
-    any(target_os = "linux", target_os = "windows")
-))]
+#[cfg(all(test, feature = "gpui", target_os = "linux"))]
 #[test]
 fn gpui_root_keeps_the_window_open_until_the_draft_check_finishes() {
     let root = workspace_root();

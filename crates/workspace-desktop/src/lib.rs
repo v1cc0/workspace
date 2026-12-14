@@ -50,8 +50,8 @@ pub fn App(props: AppProps) -> impl IntoElement {
         .content(move || workspace(persist_scale))
 }
 
-/// Mounts Workspace content in the main window owned by the GPUI host.
-#[cfg(all(feature = "gpui", any(target_os = "linux", target_os = "windows")))]
+/// Mounts Workspace content in the visible GPUI host window on Linux.
+#[cfg(all(feature = "gpui", target_os = "linux"))]
 #[component]
 pub fn HostedApp(props: AppProps) -> impl IntoElement {
     workspace(props.persist_scale)
