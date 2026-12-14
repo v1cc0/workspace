@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/workspace-desktop", "crates/workspace-protocol", "crates/workspace-server"]
-exclude = ["vendor/nsh-platform-linux", "vendor/nsh-platform-gpui"]
+exclude = ["vendor/gpui-fast-windows", "vendor/nsh-platform-linux", "vendor/nsh-platform-gpui"]
 
 [workspace.dependencies]
 workspace-protocol = { path = "crates/workspace-protocol" }
@@ -13,6 +13,8 @@ quinn = { version = "0.11.12", default-features = false, features = ["runtime-to
 nsh-platform-linux = { path = "vendor/nsh-platform-linux" }
 # NSH 0.9.0 predates GPUI Fast 0.1.23's font feature and wheel event APIs.
 nsh-platform-gpui = { path = "vendor/nsh-platform-gpui" }
+# shortcut: ship the Windows frame-wake fix locally until GPUI Fast releases it.
+gpui-fast-windows = { path = "vendor/gpui-fast-windows" }
 
 [workspace.metadata.project]
 name = "workspace"
