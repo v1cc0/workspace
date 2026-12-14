@@ -16,5 +16,9 @@ workspace-protocol = { path = "../workspace-protocol" }
 [target.'cfg(windows)'.dependencies]
 servo = { version = "=0.9.0", default-features = false, features = ["no-wgl"] }
 
+[patch.crates-io]
+# shortcut: remove when xml5ever ships the duplicate xmlns fix.
+xml5ever = { path = "../../vendor/xml5ever" }
+
 [profile.dev]
 debug = 0

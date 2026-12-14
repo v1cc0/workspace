@@ -1,0 +1,43 @@
+[package]
+edition = "2021"
+rust-version = "1.85"
+name = "xml5ever"
+version = "0.40.0"
+authors = ["The xml5ever project developers"]
+build = false
+exclude = ["xml5lib-tests/*"]
+autolib = false
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+description = "Push based streaming parser for XML."
+homepage = "https://github.com/servo/html5ever/blob/main/xml5ever/README.md"
+documentation = "https://docs.rs/xml5ever"
+readme = "README.md"
+keywords = [
+    "xml",
+    "xml5",
+    "parser",
+    "parsing",
+]
+categories = [
+    "parser-implementations",
+    "web-programming",
+]
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/servo/html5ever"
+
+[features]
+serde = ["markup5ever/serde"]
+trace_tokenizer = []
+
+[lib]
+name = "xml5ever"
+path = "src/lib.rs"
+
+[dependencies.log]
+version = "0.4"
+
+[dependencies.markup5ever]
+version = "0.40"
