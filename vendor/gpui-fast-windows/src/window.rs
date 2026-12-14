@@ -545,9 +545,13 @@ impl WindowsWindow {
         .or_else(WindowsDisplay::primary_monitor)
         .context("failed to find any monitor")?;
         let appearance = system_appearance().unwrap_or_default();
-        let restore_bounds = restore_bounds(display, params.window_bounds.get_bounds());
         let border_offset =
             WindowBorderOffset::new(dwstyle, dwexstyle, display.dpi(), hide_title_bar)?;
+        let mut restore_bounds = restore_bounds(display, params.window_bounds.get_bounds());
+        if params.kind != WindowKind::PopUp {
+            let work_area = display.visible_bounds().to_device_pixels(display.scale_factor());
+            restore_bounds = fit_client_to_work_area(restore_bounds, work_area, &border_offset);
+        }
         let window_rect = calculate_window_rect(restore_bounds, &border_offset);
         let fullscreen = matches!(params.window_bounds, WindowBounds::Fullscreen(_));
         let monitor = display.physical_bounds();
@@ -1806,6 +1810,24 @@ fn restore_bounds(display: WindowsDisplay, requested: Bounds<Pixels>) -> Bounds<
     bounds.to_device_pixels(display.scale_factor())
 }
 
+/// Fit the client bounds after reserving space for the title bar and resize borders.
+fn fit_client_to_work_area(
+    mut client: Bounds<DevicePixels>,
+    work_area: Bounds<DevicePixels>,
+    frame: &WindowBorderOffset,
+) -> Bounds<DevicePixels> {
+    let (left, top, right, bottom) = frame.sides();
+    let min_x = work_area.left() + DevicePixels(left);
+    let min_y = work_area.top() + DevicePixels(top);
+    let max_x = work_area.right() - DevicePixels(right);
+    let max_y = work_area.bottom() - DevicePixels(bottom);
+    client.size.width = client.size.width.min(max_x - min_x).max(DevicePixels(1));
+    client.size.height = client.size.height.min(max_y - min_y).max(DevicePixels(1));
+    client.origin.x = client.origin.x.min(max_x - client.size.width).max(min_x);
+    client.origin.y = client.origin.y.min(max_y - client.size.height).max(min_y);
+    client
+}
+
 fn dwm_set_window_composition_attribute(hwnd: HWND, windows_build_number: u32, backdrop_type: u32) {
     // DWMWA_SYSTEMBACKDROP_TYPE is available only on version 22621 or later
     // using SetWindowCompositionAttributeType as a fallback
@@ -1930,7 +1952,7 @@ fn is_cloaked(hwnd: HWND) -> bool {
 mod tests {
     use super::{
         ClickState, WindowBorderOffset, calculate_client_rect, calculate_window_rect,
-        drop_files_global,
+        drop_files_global, fit_client_to_work_area,
     };
     use gpui::{Bounds, DevicePixels, FileDragPaths, MouseButton, point, px, size};
     use std::{cell::Cell, path::PathBuf, time::Duration};
@@ -1977,6 +1999,27 @@ mod tests {
             assert_eq!(client.origin, point(px(200.), px(150.)));
             assert_eq!(client.size, size(px(360.), px(240.)));
         }
+    }
+
+    #[test]
+    fn test_startup_reserves_space_for_the_frame_in_the_work_area() {
+        let work_area = Bounds::new(
+            point(DevicePixels(-2560), DevicePixels(20)),
+            size(DevicePixels(2560), DevicePixels(1356)),
+        );
+        let frame = border(20, 64, 10, 54);
+        let fitted = fit_client_to_work_area(work_area, work_area, &frame);
+        let outer = calculate_window_rect(fitted, &frame);
+        assert_eq!(
+            (outer.left, outer.top, outer.right, outer.bottom),
+            (-2560, 20, 0, 1376)
+        );
+
+        let inside = Bounds::new(
+            point(DevicePixels(-1800), DevicePixels(150)),
+            size(DevicePixels(1200), DevicePixels(1000)),
+        );
+        assert_eq!(fit_client_to_work_area(inside, work_area, &frame), inside);
     }
 
     #[test]
