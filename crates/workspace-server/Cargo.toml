@@ -21,7 +21,6 @@ tempfile = "3.27.0"
 tokio = { version = "1.54.1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring"] }
 workspace-protocol.workspace = true
-quinn.workspace = true
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
 url = "2.5"
 

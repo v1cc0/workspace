@@ -639,190 +639,12 @@ async fn notes_upgrade_and_persist_per_account_without_overwriting_newer_edits()
     }
 }
 
-#[tokio::test]
-async fn quic_checks_certificate_session_and_egress_and_closes_at_logout() {
-    use quinn::Endpoint;
-    use rustls::{RootCertStore, pki_types::PrivateKeyDer};
-    use workspace_protocol as wire;
-
-    let mut db = open(":memory:").await.unwrap();
-    migrate(&mut db).await.unwrap();
-    db.execute("INSERT INTO users VALUES (42, 'octocat')", ())
-        .await
-        .unwrap();
-    let token = "a".repeat(wire::TOKEN_LEN);
-    let expired = "b".repeat(wire::TOKEN_LEN);
-    for (value, expires) in [(&token, now() + 300), (&expired, now() - 1)] {
-        db.execute(
-            "INSERT INTO sessions VALUES (?1, 42, ?2)",
-            params![digest(value), expires],
-        )
-        .await
-        .unwrap();
-    }
-    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-    let der = cert.cert.der().clone();
-    let key = PrivateKeyDer::Pkcs8(cert.signing_key.serialize_der().into());
-    let tls = tunnel::tls_config(vec![der.clone()], key).unwrap();
-    let endpoint = tunnel::bind_quic("127.0.0.1:0".parse().unwrap(), tls).unwrap();
-    let address = endpoint.local_addr().unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let origin = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
-    let mut app = App::new(db, origin.clone(), Url::parse(GATEWAY).unwrap()).unwrap();
-    app.tunnel_config = Some(wire::TunnelConfig {
-        version: wire::VERSION,
-        endpoint: address.to_string(),
-        server_name: "localhost".into(),
-        trust_pem: Some(cert.cert.pem()),
-    });
-    let app = Arc::new(app);
-    let http_task = serve(listener, app.clone().routes()).await;
-    let quic_task = tokio::spawn(tunnel::serve(endpoint, app.clone(), None));
-    let config_url = origin.join("/v1/tunnel/config").unwrap();
-    assert_eq!(
-        app.http
-            .get(config_url.clone())
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::UNAUTHORIZED
-    );
-    let config: wire::TunnelConfig = app
-        .http
-        .get(config_url)
-        .bearer_auth(&token)
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(config.endpoint, address.to_string());
-    let profile: Value = app
-        .http
-        .get(origin.join("/v1/me").unwrap())
-        .bearer_auth(&token)
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(profile["id"], 42);
-    assert_eq!(profile["tunnel"], json!(config));
-    assert_eq!(config.trust_pem.as_deref(), Some(cert.cert.pem().as_str()));
-
-    let mut roots = RootCertStore::empty();
-    roots.add(der).unwrap();
-    let mut client = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
-    client.set_default_client_config(
-        quinn::ClientConfig::with_root_certificates(Arc::new(roots)).unwrap(),
-    );
-    tokio::time::timeout(Duration::from_secs(5), async {
-        assert!(
-            client
-                .connect(address, "wrong.invalid")
-                .unwrap()
-                .await
-                .is_err()
-        );
-        let unauthenticated = client.connect(address, "localhost").unwrap().await.unwrap();
-        let (mut send, mut recv) = unauthenticated.open_bi().await.unwrap();
-        send.write_all(b"\0\x0c127.0.0.1:80").await.unwrap();
-        send.finish().unwrap();
-        assert!(recv.read_to_end(32).await.is_err());
-        for invalid in [&expired, &"c".repeat(wire::TOKEN_LEN)] {
-            assert_eq!(quic_auth(&client, address, invalid).await.1, wire::REJECTED);
-        }
-        let (connection, result) = quic_auth(&client, address, &token).await;
-        assert_eq!(result, wire::OK);
-        for target in [
-            "127.0.0.1:80",
-            "169.254.169.254:80",
-            "8.8.8.8:22",
-            "[::ffff:127.0.0.1]:443",
-        ] {
-            let (mut send, mut recv) = connection.open_bi().await.unwrap();
-            send.write_all(&(target.len() as u16).to_be_bytes())
-                .await
-                .unwrap();
-            send.write_all(target.as_bytes()).await.unwrap();
-            send.finish().unwrap();
-            let mut ack = [0];
-            recv.read_exact(&mut ack).await.unwrap();
-            assert_eq!(ack, [wire::REJECTED]);
-        }
-        let attempts = (0..8)
-            .map(|_| {
-                let client = client.clone();
-                let token = token.clone();
-                tokio::spawn(async move { racing_quic_auth(&client, address, &token).await })
-            })
-            .collect::<Vec<_>>();
-        let response = app
-            .http
-            .post(origin.join("/v1/auth/logout").unwrap())
-            .bearer_auth(&token)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::NO_CONTENT);
-        connection.closed().await;
-        for attempt in attempts {
-            if let Ok(Ok((attempt, wire::OK))) = attempt.await {
-                tokio::time::timeout(Duration::from_secs(1), attempt.closed())
-                    .await
-                    .unwrap();
-            }
-        }
-        assert_eq!(quic_auth(&client, address, &token).await.1, wire::REJECTED);
-    })
-    .await
-    .unwrap();
-    quic_task.abort();
-    http_task.abort();
-}
-
-async fn racing_quic_auth(
-    client: &quinn::Endpoint,
-    address: std::net::SocketAddr,
-    token: &str,
-) -> anyhow::Result<(quinn::Connection, u8)> {
-    let connection = client.connect(address, "localhost")?.await?;
-    let (mut send, mut recv) = connection.open_bi().await?;
-    send.write_all(&[workspace_protocol::VERSION]).await?;
-    send.write_all(token.as_bytes()).await?;
-    send.finish()?;
-    let mut status = [0];
-    recv.read_exact(&mut status).await?;
-    Ok((connection, status[0]))
-}
-
-async fn quic_auth(
-    client: &quinn::Endpoint,
-    address: std::net::SocketAddr,
-    token: &str,
-) -> (quinn::Connection, u8) {
-    let connection = client.connect(address, "localhost").unwrap().await.unwrap();
-    let (mut send, mut recv) = connection.open_bi().await.unwrap();
-    send.write_all(&[workspace_protocol::VERSION])
-        .await
-        .unwrap();
-    send.write_all(token.as_bytes()).await.unwrap();
-    send.finish().unwrap();
-    let mut status = [0];
-    recv.read_exact(&mut status).await.unwrap();
-    (connection, status[0])
-}
-
 mod xray {
     use super::*;
-    use rustls::{RootCertStore, pki_types::ServerName};
+    use rustls::{
+        RootCertStore,
+        pki_types::{CertificateDer, ServerName, pem::PemObject},
+    };
     use std::net::SocketAddr;
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
@@ -832,18 +654,17 @@ mod xray {
     use tokio_rustls::{TlsAcceptor, TlsConnector, client::TlsStream};
     use workspace_protocol as wire;
 
-    fn settings(address: &str) -> tunnel::Settings {
-        toml::from_str(&format!(
+    fn settings(listen: &str, endpoint: &str) -> String {
+        format!(
             r#"
-            listen = "127.0.0.1:0"
-            endpoint = "localhost:4433"
+            listen = {listen:?}
+            endpoint = {endpoint:?}
             server_name = "localhost"
             certificate = "cert.pem"
             private_key = "key.pem"
-            {address}
+            trust_certificate = "cert.pem"
             "#
-        ))
-        .unwrap()
+        )
     }
 
     async fn setup() -> (TestServer, TcpListener, TlsAcceptor, TlsConnector) {
@@ -872,20 +693,23 @@ mod xray {
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         std::fs::write(dir.path().join("cert.pem"), cert.cert.pem()).unwrap();
         std::fs::write(dir.path().join("key.pem"), cert.signing_key.serialize_pem()).unwrap();
-        let (_, xray, info) = settings(r#"xray_listen = "127.0.0.1:0""#)
-            .bind(dir.path())
+        let port = TcpListener::bind("127.0.0.1:0")
             .await
-            .unwrap();
-        assert_eq!(
-            serde_json::to_value(info).unwrap(),
-            json!({
-                "version": wire::VERSION, "endpoint": "localhost:4433", "server_name": "localhost"
-            })
-        );
-        assert!(settings("").bind(dir.path()).await.unwrap().1.is_none());
-        let (listener, acceptor) = xray.unwrap();
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let settings: tunnel::Settings = toml::from_str(&settings(
+            &format!("127.0.0.1:{port}"),
+            "cloud.ws.studiov.top",
+        ))
+        .unwrap();
+        let (listener, acceptor, info) = settings.bind(dir.path()).await.unwrap();
         let mut roots = RootCertStore::empty();
-        roots.add(cert.cert.der().clone()).unwrap();
+        let trusted =
+            CertificateDer::from_pem_slice(info.trust_pem.as_ref().unwrap().as_bytes()).unwrap();
+        assert_eq!(&trusted, cert.cert.der());
+        roots.add(trusted).unwrap();
         let client = rustls::ClientConfig::builder_with_provider(Arc::new(
             rustls::crypto::ring::default_provider(),
         ))
@@ -893,7 +717,16 @@ mod xray {
         .unwrap()
         .with_root_certificates(roots)
         .with_no_client_auth();
-        let server = TestServer::start(db, Url::parse("http://127.0.0.1:1/").unwrap()).await;
+        let http = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = Url::parse(&format!("http://{}/", http.local_addr().unwrap())).unwrap();
+        let mut app = App::new(db, origin, Url::parse(GATEWAY).unwrap()).unwrap();
+        app.tunnel_config = Some(info);
+        let app = Arc::new(app);
+        let server = TestServer {
+            task: serve(http, app.clone().routes()).await,
+            http: app.http.clone(),
+            app,
+        };
         (
             server,
             listener,
@@ -961,18 +794,115 @@ mod xray {
     }
 
     #[tokio::test]
-    async fn xray_listen_rejects_non_loopback_addresses() {
-        for address in ["0.0.0.0:0", "[::]:0", "192.0.2.1:443", "[2001:db8::1]:443"] {
-            let error = settings(&format!("xray_listen = {address:?}"))
-                .bind(Path::new(""))
-                .await
-                .err()
-                .unwrap();
+    async fn tunnel_settings_require_ipv4_localhost_and_a_nonzero_port() {
+        for listen in [
+            "0.0.0.0:9443",
+            "127.0.0.2:9443",
+            "[::1]:9443",
+            "127.0.0.1:0",
+        ] {
+            let settings: tunnel::Settings =
+                toml::from_str(&settings(listen, "cloud.ws.studiov.top")).unwrap();
             assert_eq!(
-                error.to_string(),
-                "tunnel.xray_listen must use a loopback address"
+                settings
+                    .bind(Path::new(""))
+                    .await
+                    .err()
+                    .unwrap()
+                    .to_string(),
+                "tunnel.listen must use 127.0.0.1 with a nonzero TCP port",
+                "{listen}"
             );
         }
+        let legacy =
+            settings("127.0.0.1:9443", "cloud.ws.studiov.top") + "\nxray_listen = '127.0.0.1:9444'";
+        assert!(toml::from_str::<tunnel::Settings>(&legacy).is_err());
+    }
+
+    #[tokio::test]
+    async fn tunnel_settings_require_a_dns_hostname_without_a_port() {
+        for endpoint in [
+            "",
+            "cloud.ws.studiov.top:443",
+            "https://cloud.ws.studiov.top",
+            "cloud.ws.studiov.top/path",
+            "cloud..studiov.top",
+            "cloud.ws.studiov.top.",
+            "cloud_ws.studiov.top",
+            "-cloud.ws.studiov.top",
+            "cloud-.ws.studiov.top",
+            "127.0.0.1",
+            "0x7f000001",
+            "[::1]",
+            "clöud.ws.studiov.top",
+            &format!("{}.example.org", "a".repeat(64)),
+            &["a".repeat(63).as_str(); 4].join("."),
+        ] {
+            let settings: tunnel::Settings =
+                toml::from_str(&settings("127.0.0.1:9443", endpoint)).unwrap();
+            assert_eq!(
+                settings
+                    .bind(Path::new(""))
+                    .await
+                    .err()
+                    .unwrap()
+                    .to_string(),
+                "tunnel.endpoint must be a DNS hostname without a port",
+                "{endpoint}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn tunnel_config_requires_a_session_and_advertises_the_bound_gateway() {
+        let (server, listener, _, _) = setup().await;
+        let url = server.url("/v1/tunnel/config");
+        for request in [
+            server.http.get(url.clone()),
+            server.http.get(url.clone()).bearer_auth(token('c')),
+        ] {
+            assert_eq!(
+                request.send().await.unwrap().status(),
+                StatusCode::UNAUTHORIZED
+            );
+        }
+        let config: Value = server
+            .http
+            .get(url)
+            .bearer_auth(token('a'))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            config,
+            json!({
+                "version": 2,
+                "endpoint": "cloud.ws.studiov.top",
+                "server_name": "localhost",
+                "trust_pem": server.app.tunnel_config.as_ref().unwrap().trust_pem,
+                "gateway_port": listener.local_addr().unwrap().port(),
+            })
+        );
+        let profile: Value = server
+            .http
+            .get(server.url("/v1/me"))
+            .bearer_auth(token('a'))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(profile["id"], 42);
+        assert_eq!(profile["tunnel"], config);
+        server.task.abort();
     }
 
     #[tokio::test]
@@ -996,7 +926,7 @@ mod xray {
                     .is_err()
             );
             for (version, token) in [
-                (0, 'a'),
+                (1, 'a'),
                 (wire::VERSION, '!'),
                 (wire::VERSION, 'c'),
                 (wire::VERSION, 'e'),

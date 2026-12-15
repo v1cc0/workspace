@@ -6,7 +6,8 @@ use url::{Host, Url};
 pub mod model;
 pub mod servo;
 
-pub const VERSION: u8 = 1;
+// Tunnel configuration and authentication frame version.
+pub const VERSION: u8 = 2;
 pub const TOKEN_LEN: usize = 43;
 pub const TARGET_LIMIT: usize = 1024;
 pub const TIMEOUT: Duration = Duration::from_secs(10);
@@ -22,6 +23,7 @@ pub struct TunnelConfig {
     pub server_name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trust_pem: Option<String>,
+    pub gateway_port: u16,
 }
 
 pub const NOTE_PAGE_SIZE: u32 = 20;
@@ -85,6 +87,23 @@ pub fn authority(value: &str) -> Option<(Host<String>, u16)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tunnel_config_requires_a_gateway_port_and_omits_absent_trust() {
+        let mut json = serde_json::json!({
+            "version": 2,
+            "endpoint": "cloud.ws.studiov.top",
+            "server_name": "cloud.ws.studiov.top",
+            "gateway_port": 9443,
+        });
+        let config: TunnelConfig = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(config.version, VERSION);
+        assert_eq!(config.gateway_port, 9443);
+        assert_eq!(config.trust_pem, None);
+        assert_eq!(serde_json::to_value(config).unwrap(), json);
+        json.as_object_mut().unwrap().remove("gateway_port");
+        assert!(serde_json::from_value::<TunnelConfig>(json).is_err());
+    }
 
     #[test]
     fn authority_requires_a_host_and_port_without_url_parts() {

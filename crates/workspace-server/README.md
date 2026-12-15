@@ -41,7 +41,7 @@ API 地址填 HTTPS 443 端口的基础地址，例如 `https://api.example.org/
 
 Workspace 桌面端可使用微信开放平台的「网站应用」扫码授权。先完成开发者资质认证、网站应用审核和微信登录权限申请。准备可访问的产品官网、应用名称和图标、用户协议及审核资料。官网、申请主体和备案资料须满足平台审核规范。个人类目、境外主体和备案材料以申请后台的适用要求为准。[应用审核规范](https://developers.weixin.qq.com/doc/oplatform/Website_App/operation.html) · [网站应用授权登录](https://developers.weixin.qq.com/doc/oplatform/developers/dev/auth/web)
 
-获批后准备 `AppID`、`AppSecret` 和公开可达的 HTTPS 回调。在平台登记回调域或精确地址。先复用系统浏览器与桌面轮询。服务端校验一次性 `state`，用授权码向微信换取账号标识，再签发 Workspace 会话。`AppSecret` 留在服务端。后续可在受控登录页使用官方 `WxLogin` 组件显示扫码入口。登录页须在建立 QUIC 隧道之前可达。[网站应用开发配置](https://developers.weixin.qq.com/doc/oplatform/developers/product/webapp/)
+获批后准备 `AppID`、`AppSecret` 和公开可达的 HTTPS 回调。在平台登记回调域或精确地址。先复用系统浏览器与桌面轮询。服务端校验一次性 `state`，用授权码向微信换取账号标识，再签发 Workspace 会话。`AppSecret` 留在服务端。后续可在受控登录页使用官方 `WxLogin` 组件显示扫码入口。登录页须在建立远程浏览隧道之前可达。[网站应用开发配置](https://developers.weixin.qq.com/doc/oplatform/developers/product/webapp/)
 
 接入时需要将外部身份与 Workspace 账户分开。保留既有账户及其笔记和本机加密库归属，另存 GitHub 与微信的身份映射。微信身份用网站应用 `AppID` 下的 `openid`。同一个人用两种方式访问原笔记时，绑定须由用户确认并证明对两边账号的控制。登录后的远程浏览继续使用 Workspace 会话。
 
@@ -62,43 +62,22 @@ Workspace 桌面端可使用微信开放平台的「网站应用」扫码授权�
 
 ```toml
 [tunnel]
-listen = "0.0.0.0:4433"
-endpoint = "workspace.example.org:4433"
-server_name = "workspace.example.org"
+listen = "127.0.0.1:9443"
+endpoint = "cloud.ws.studiov.top"
+server_name = "cloud.ws.studiov.top"
 certificate = "fullchain.pem"
 private_key = "privkey.pem"
 ```
 
-`listen` 是服务监听的 UDP 地址。`endpoint` 必须能从桌面访问，`server_name` 必须与证书匹配。如果登录域名通过 Cloudflare 代理，请用公网 IP 或仅 DNS 的记录作为 QUIC `endpoint`，并开放对应的 UDP 端口。普通 HTTPS 反代不转发这个 QUIC 隧道。证书和私钥可使用绝对路径，也可相对于服务端配置目录。证书续期后重启服务。
+`listen` 是 Workspace 内层 TLS 的 TCP 监听地址，只允许 `127.0.0.1` 和非零端口。`endpoint` 是外层 Xray 的公开 DNS 主机名，不含端口；`server_name` 用于验证内层 Workspace 网关 TLS 证书。浏览流量通过 `cloud.ws.studiov.top` 上 Ferron 后面的 Xray XHTTP 入站，登录及 API 单独使用 `https://ws.studiov.top`。外层 HTTPS 和内层 Workspace 网关 TLS 均应使用受信任的公共 CA 签发并与各自主机名匹配的证书。内层证书和私钥可使用绝对路径，也可相对于服务端配置目录；续期后重启服务。
 
-登录和恢复会话时，`/v1/me` 返回隧道设置。桌面使用系统信任库验证 QUIC 证书。若证书由私有 CA 签发，在服务端 `[tunnel]` 设置 `trust_certificate` 为该 CA 的公用 PEM 文件。服务端通过已认证的登录 API 下发证书。不要将 `trust_certificate` 指向私钥。
+Xray 入站必须专供 Workspace 使用，并在 Xray 服务端将该入站的目标严格限制为 `127.0.0.1:9443`。拒绝其他所有目标，不得配置为通用代理，也不得公开 Workspace 的内层监听端口。桌面通过单独的渠道取得 Xray 凭据；Workspace API 不下发这些凭据。旧配置须改成上述 TCP 监听及不含端口的域名，并移除额外的监听字段；没有旧传输回退。
 
-桌面和服务在同一台 Linux 机器上时，可使用本机证书。进入 `server/config.toml` 所在目录，生成一张有效期为 365 天的证书。
+已认证的 `/v1/me` 和 `/v1/tunnel/config` 返回协议版本 2、外层主机名、内层 TLS 名称及从监听地址取得的 `gateway_port`。如果内层使用私有 CA，可在 `[tunnel]` 中设置 `trust_certificate`，指向该 CA 的公开 PEM 证书。服务端会通过这些 API 下发公开证书，桌面仍验证 `server_name`。不要将 `trust_certificate` 指向私钥。
 
-```sh
-(umask 077 && openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 \
-  -noenc -days 365 -subj /CN=localhost \
-  -addext subjectAltName=DNS:localhost -addext basicConstraints=critical,CA:FALSE \
-  -keyout localhost-key.pem -out localhost-cert.pem)
-```
+如果 VPS 已有 `he-router` 的 HE 路由，可在 `[tunnel]` 加上 `he_router_config = "/data/he-router/config.toml"`。Workspace 读取 `ipv6_prefix` 和 `[server]` 的 `auth-token`，用它们为每个已认证的 Workspace 会话派生源 IPv6。密钥留在 VPS。支持 IPv6 的目标优先使用 HE 地址。仅支持 IPv4 的目标继续走 VPS 的 IPv4。VPS 需要启用 `net.ipv6.ip_nonlocal_bind`，并将该前缀路由到本机。
 
-在服务端 `config.toml` 添加以下配置。
-
-```toml
-[tunnel]
-listen = "127.0.0.1:4433"
-endpoint = "127.0.0.1:4433"
-server_name = "localhost"
-certificate = "localhost-cert.pem"
-private_key = "localhost-key.pem"
-trust_certificate = "localhost-cert.pem"
-```
-
-重启服务和桌面。桌面只在 QUIC 握手中使用服务器下发的证书，仍会验证 `server_name`。服务启动时会打印 `Workspace QUIC tunnel listening on 127.0.0.1:4433`。
-
-如果 VPS 已有 `he-router` 的 HE 路由，可在 `[tunnel]` 加上 `he_router_config = "/data/he-router/config.toml"`。Workspace 读取 `ipv6_prefix` 和 `[server]` 的 `auth-token`，用它们为每个已认证的 Workspace 会话派生源 IPv6。密钥留在 VPS。支持 IPv6 的目标优先使用 HE 地址。仅支持 IPv4 的目标继续走 VPS 的 IPv4。VPS 需要启用 `net.ipv6.ip_nonlocal_bind`，并将该前缀路由到本机。可将 `certificate` 和 `private_key` 指向已有的 QUIC 证书和私钥。
-
-QUIC 只接受有效的 Workspace 会话。服务限制出口为公网 IP 的 TCP 80 和 443 端口，并拒绝包含私网结果的域名解析。部署时用出口防火墙阻止访问本机和部署环境中的内部网段。注销会关闭当前会话的活动隧道。
+内层 TLS 流只接受有效的 Workspace 会话。服务限制出口为公网 IP 的 TCP 80 和 443 端口，并拒绝包含私网结果的域名解析。部署时用出口防火墙阻止访问本机和部署环境中的内部网段。注销会关闭当前会话的活动隧道。
 
 从仓库根目录运行 `cargo run --release --locked --bin workspace` 可使用 NSH 桌面验收登录、重启恢复和退出。也可以在另一个终端运行下面的 API 冒烟测试。浏览器完成授权后，命令显示当前 GitHub 用户并注销测试会话。
 
@@ -151,4 +130,4 @@ else:
 PY
 ```
 
-`cargo test --locked` 使用本机 HTTP 服务器、模拟网关和真实 Turso 数据库验证流程。桌面启动与登录见 [桌面说明](../workspace-desktop/README.md)。QUIC 鉴权见 [迁移计划](../../NSH_MIGRATION_PLAN.md)。
+`cargo test --locked` 使用本机 HTTP 服务器、模拟网关和真实 Turso 数据库验证流程。桌面启动与登录见 [桌面说明](../workspace-desktop/README.md)。

@@ -18,12 +18,11 @@ listen = "127.0.0.1:8789"
 # Set this for an HTTPS reverse proxy. The default uses the listen address.
 # public_origin = "https://workspace.example.org"
 
-# Enable remote browsing by configuring the QUIC listener and its TLS certificate.
+# Enable remote browsing by configuring the loopback TLS listener behind Xray.
 # [tunnel]
-# listen = "0.0.0.0:4433"
-# xray_listen = "127.0.0.1:4434" # Optional TLS stream listener; must be loopback.
-# endpoint = "workspace.example.org:4433"
-# server_name = "workspace.example.org"
+# listen = "127.0.0.1:9443"
+# endpoint = "cloud.ws.studiov.top"
+# server_name = "cloud.ws.studiov.top"
 # certificate = "fullchain.pem"
 # private_key = "privkey.pem"
 # trust_certificate = "origin-ca.pem"

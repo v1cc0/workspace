@@ -160,32 +160,25 @@ async fn main() -> StartupResult<()> {
     }
     let mut app = App::new(db, origin, Url::parse(GATEWAY)?)?;
     app.models = settings.model.map(model::Providers::new).transpose()?;
-    let endpoint = if let Some(settings) = settings.tunnel {
+    let xray = if let Some(settings) = settings.tunnel {
         let pool = settings
             .he_router_config
             .as_ref()
             .map(|path| tunnel::SourcePool::load(&dir.join(path)).map(Arc::new))
             .transpose()?;
-        let (endpoint, xray, info) = settings.bind(&dir).await?;
+        let (listener, acceptor, info) = settings.bind(&dir).await?;
         app.tunnel_config = Some(info);
-        Some((endpoint, xray, pool))
+        Some((listener, acceptor, pool))
     } else {
         None
     };
     let app = Arc::new(app);
-    if let Some((endpoint, xray, pool)) = endpoint {
+    if let Some((listener, acceptor, pool)) = xray {
         eprintln!(
-            "Workspace QUIC tunnel listening on {}",
-            endpoint.local_addr()?
+            "Workspace Xray TLS tunnel listening on {}",
+            listener.local_addr()?
         );
-        tokio::spawn(tunnel::serve(endpoint, app.clone(), pool.clone()));
-        if let Some((listener, acceptor)) = xray {
-            eprintln!(
-                "Workspace Xray TLS tunnel listening on {}",
-                listener.local_addr()?
-            );
-            tokio::spawn(tunnel::serve_xray(listener, acceptor, app.clone(), pool));
-        }
+        tokio::spawn(tunnel::serve_xray(listener, acceptor, app.clone(), pool));
     } else {
         eprintln!(
             "Workspace remote browsing is disabled. Configure [tunnel] in {}.",
