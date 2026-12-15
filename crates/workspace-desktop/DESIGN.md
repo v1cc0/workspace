@@ -15,13 +15,13 @@ A single top bar centers the page tabs, with the editable note title on the left
 | Search awaiting results, empty, error or results received | Immediate text and row updates; no spinner or layout animation. |
 | Search result opened | Reuse the existing note/browser tab or assistant expansion motion; scroll to the matched conversation turn immediately. Existing reduced-motion behavior applies. |
 | GPUI note editor | Fold long Base64 payloads in the displayed text immediately. Keep the source intact. The vertical scroll thumb follows the visible lines and responds directly to dragging and track clicks. Reduced motion uses the same behavior. |
-| Note image preview | Center the full image within the text column, limited by document zoom and viewport height. Preserve the aspect ratio. A remote image replaces its plain-text loading or error status in place once the tunnel delivers it. No animated resize. |
+| Note image preview | Center the full image within the text column, limited by document zoom and viewport height. Preserve the aspect ratio. A remote image replaces its plain-text loading or error status in place once it loads. No animated resize. |
 
 In an isolated Linux window, light and dark captures show the tab, search and composer underlines in the same accent, with no field frame. The search surface retains its shared radius, neutral fill and shadow. The enlarged portrait stays centered without clipping at the captured size, and the compact layout remains covered by headless tests. Native pointer tests exercised click-to-arm, both wheel directions, disarming on exit, and switching appearance. Exact transition timing and screen-reader traversal were not checked in this pass.
 
 Notes open in a full-document Markdown editor. The Notes menu offers Render Note, Open, Save, Save As and Vim. The same render action returns to the source. The system folder chooser imports Markdown into the active account's local library. Open Cloud Note and Open Local Note share the keyboard-dismissible picker. The title is a single-line field in the top bar. The bottom bar reports import results and save errors. Native confirmation protects the draft before replacing it or closing the window. UI text uses the system font and raw Markdown uses monospace. Window zoom scales the chrome, document and web page.
 
-The Browse tab opens the sites menu when selected. Its first action changes the browser network for this window. The blue globe action selects the local network. The orange cloud action closes the local process and reopens the current page through the authenticated Xray gateway. Switching back to local requires a new navigation. The page has one row for history and address controls. The bottom-right error button opens an anchored panel showing each current diagnostic and the next action.
+The Browse tab opens the sites menu when selected. Its first action changes the browser network for this window. The blue globe selects the local network. When cloud browsing is available, the orange cloud action reopens the current page there. Switching back to local requires a new navigation. The page has one row for history and address controls. The bottom-right error button opens an anchored panel showing each current diagnostic and the next action.
 
 | State change | Motion | Reduced motion |
 | --- | --- | --- |
@@ -31,7 +31,7 @@ The Browse tab opens the sites menu when selected. Its first action changes the 
 | Notes and Browser switch | The active page fades in over 180 ms, ease-out. The previous page stops taking input immediately and keeps its state | Immediate |
 | Markdown preview and server status | Immediate update. The note retains the source and reading position | Same |
 | Account and selected-tab menus | 120 ms opacity transition, ease-out. The menu owns dismissal and focus return | Immediate |
-| Browser network change | Shared menu row hover and press colors. Selecting closes the menu with its usual fade. The label, icon and status update immediately. The browser opens the current address in a fresh session when the selected network is available | Immediate |
+| Browser network change | Shared menu row hover and press colors. Selecting closes the menu with its usual fade. The label, icon and status update immediately. Switching to an available cloud network opens the current address again | Immediate |
 | Keychain unlock | The system displays its own prompt. Workspace shows a status update while waiting | System setting |
 | Error details opens or closes | 120 ms opacity transition, ease-out. Focus enters on Close. Escape returns focus to the trigger | Immediate |
 | Delete note | The tab menu uses a Lucide trash icon. The native dialog names the note and returns focus on cancel. The status bar reports the result | System dialogs follow platform settings |
@@ -50,7 +50,7 @@ The Linux window at 800×600 shows the centered tabs, note actions, single brows
 
 The standalone Linux app restores the scale before the first layout. The native status label measures 65×16 points at 100% and 84×21 points at the restored 130%. The status bar reports a failed configuration write and the zoom shortcut still updates the window.
 
-GPUI hosts the Servo browser in the content region below the toolbar. Frames replace each other immediately, including during resize. Servo owns document focus and scrolling. The browser starts with the cloud route selected and displays its availability in the status bar.
+The embedded page fills the region below the toolbar and handles document focus and scrolling. It updates immediately during resize. The browser starts with cloud browsing selected and displays its availability in the status bar.
 
 ## AI assistant
 
@@ -91,4 +91,4 @@ On Linux and Windows, the account controls remain visible above the browser or n
 | Sites menu and error details | Shared popup opacity transition and keyboard dismissal. Zero with reduced motion |
 | Open in the default browser | The menu row uses the shared hover and press styles. It dismisses like a bookmark and hands the address to the OS. A system dialog reports a launch failure. |
 
-The cloud process runs in a Linux network namespace or a Windows AppContainer. Keep the page mounted during transport loss. Disable navigation until the tunnel returns. Close the page on logout or a change of route or session. See the [network isolation checks](../../BROWSER_MIGRATION_PLAN.md).
+During a brief interruption, keep the open cloud page visible and disable navigation until the connection returns. Close the page on sign-out or when cloud browsing access ends.

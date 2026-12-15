@@ -1,3 +1,5 @@
+// Modified by Workspace contributors.
+
 //! Applies mount items to the views, in order. Each kind of content has
 //! its module ([`crate::text`], [`crate::image`], [`crate::scroll`],
 //! [`crate::text_input`], [`crate::navigation`], ...); this file only

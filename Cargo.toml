@@ -4,7 +4,7 @@ members = ["crates/workspace-desktop", "crates/workspace-protocol", "crates/work
 exclude = ["vendor/gpui-fast-windows", "vendor/nsh-platform-gpui", "vendor/xml5ever", "vendor/servo-net"]
 
 [workspace.package]
-version = "0.0.1"
+version = "0.0.2"
 
 [workspace.dependencies]
 workspace-protocol = { path = "crates/workspace-protocol" }

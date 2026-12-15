@@ -1,4 +1,5 @@
 // Modified by Longbridge for gpui-fast.
+// Modified by Workspace contributors.
 #![deny(unsafe_op_in_unsafe_fn)]
 
 use std::{

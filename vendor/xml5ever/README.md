@@ -1,5 +1,7 @@
 # xml5ever
 
+Modified by Workspace contributors.
+
 Workspace vendors [xml5ever 0.40.0](https://crates.io/crates/xml5ever/0.40.0) for its independent Servo build. The local change suppresses an identical explicit `xmlns` declaration when the serializer generates that declaration for the same element. This keeps inline SVG valid for strict XML parsers.
 
 ![http://www.apache.org/licenses/LICENSE-2.0](https://img.shields.io/badge/license-Apache-blue.svg) ![https://opensource.org/licenses/MIT](https://img.shields.io/badge/license-MIT-blue.svg)

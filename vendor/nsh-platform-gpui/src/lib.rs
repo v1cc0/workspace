@@ -1,3 +1,5 @@
+// Modified by Workspace contributors.
+
 //! GPUI backend for nsh: apps drawn by GPUI (GPUI Fast), on macOS, Windows
 //! and Linux alike, for embedding in GPUI and GPUI Kit apps (standalone
 //! apps run on each OS's own backend: AppKit, Win32, GTK 4).

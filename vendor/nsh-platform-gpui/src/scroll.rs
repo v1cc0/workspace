@@ -1,3 +1,5 @@
+// Modified by Workspace contributors.
+
 //! Scroll views: the GPUI side of [`nsh_core::scroll`], which holds
 //! their offsets, wheel / touchpad / touch / keyboard scrolling with
 //! momentum, snapping, zooming, the core's scroll requests and scroll

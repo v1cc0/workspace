@@ -1,3 +1,5 @@
+// Modified by Workspace contributors.
+
 //! The app's windows: the main one (the surface's, [`crate::chrome`]) and
 //! its windows of its own (`<Window>`, `Window.open`), each a dialog root (a
 //! `modal` node) of the same engine shown in a GPUI window of its own

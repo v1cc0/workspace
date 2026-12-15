@@ -1,4 +1,5 @@
 // Modified by Longbridge for gpui-fast.
+// Modified by Workspace contributors.
 use std::{
     cell::{Cell, RefCell},
     ffi::{OsStr, OsString},

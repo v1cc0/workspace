@@ -1,3 +1,5 @@
+// Modified by Workspace contributors.
+
 //! Pointer, wheel and keyboard input of a surface: hit testing over the
 //! views, touches for the JS responder system, presses, hover / pressed
 //! states, cursors, native pan / pinch / rotation values, routing wheel,

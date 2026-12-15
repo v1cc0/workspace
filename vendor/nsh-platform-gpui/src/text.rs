@@ -1,3 +1,5 @@
+// Modified by Workspace contributors.
+
 //! Text: GPUI's text system shapes on the engine thread, nsh breaks and
 //! places the lines, the main thread paints the glyphs.
 //!

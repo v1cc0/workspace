@@ -1,3 +1,5 @@
+// Modified by Workspace contributors.
+
 //! Text inputs: an editor of nsh's own, laid out with GPUI's text system
 //! ([`layout`]) and painted through [`DrawCx`], hosted in the input's view
 //! at the content box the core laid out (inside padding and border), so

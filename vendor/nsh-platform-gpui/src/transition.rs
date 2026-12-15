@@ -1,3 +1,5 @@
+// Modified by Workspace contributors.
+
 //! Animated changes of views: `LayoutAnimation` (frames, insertions,
 //! removals), style `transition`s and keyframe `animation`s (`spin`,
 //! `ping`, `pulse`, `bounce`), run on the frame clock. How they animate

@@ -1,3 +1,5 @@
+// Modified by Workspace contributors.
+
 //! GPUI's input events into a surface's input handlers ([`crate::input`]).
 //!
 //! [`install`] runs in the surface element's paint (GPUI's mouse and key

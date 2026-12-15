@@ -1,3 +1,5 @@
+// Modified by Workspace contributors.
+
 //! A text input's text laid out with GPUI's text system, on the main
 //! thread: one font, lines broken by nsh (only multiline inputs wrap),
 //! caret stops for every character boundary, hit testing and the

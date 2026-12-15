@@ -7,6 +7,8 @@
 // option. This file may not be copied, modified, or distributed
 // except according to those terms.
 
+// Modified by Workspace contributors.
+
 use crate::tree_builder::NamespaceMap;
 use crate::{ns, QualName};
 pub use markup5ever::serialize::{AttrRef, Serialize, Serializer, TraversalScope};

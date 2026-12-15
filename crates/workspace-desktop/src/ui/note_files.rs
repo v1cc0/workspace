@@ -472,11 +472,11 @@ impl NoteFiles {
             Diagnostic::new(
                 "云端笔记未保存",
                 match error {
-                    Error::Unavailable => "暂时无法连接笔记服务器，草稿仍保留。",
+                    Error::Unavailable => "暂时无法连接笔记服务器。",
                     _ => error.message(),
                 },
                 match error {
-                    Error::NoteConflict => "先用「另存为 Markdown」保留草稿，再打开云端版本。",
+                    Error::NoteConflict => "用「另存为 Markdown」保留草稿。当前版本不会自动合并。",
                     Error::NoteTooLarge => "缩短标题或拆分正文后重试。",
                     Error::LocalNotes => "检查钥匙串、可用磁盘空间和是否已打开另一窗口，再保存。",
                     _ => "检查登录和网络后，选择「保存」重试。",
@@ -490,7 +490,7 @@ impl NoteFiles {
                 (if self.checkpointed() && (error.is_some() || owner != user) {
                     "笔记已保存在本机 · 待同步"
                 } else if owner.is_some() && owner == self.account.local_user() && user.is_none() {
-                    "笔记在本机 · 等待连接"
+                    "离线 · 当前修改尚未保存在本机"
                 } else if owner.is_some() && owner != user {
                     "登录此笔记所属账户后同步"
                 } else if self.needs_sync() {
