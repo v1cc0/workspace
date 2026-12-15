@@ -1,0 +1,13 @@
+[workspace]
+
+[package]
+name = "workspace-xray"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+serde_json = "1"
+tokio = { version = "1", features = ["io-std", "io-util", "macros", "rt"] }
+xray-config = { git = "https://github.com/3h2oto/xray-rust", rev = "a44b3bbf9172744dc1b4d5f68f32d0c812453f19" }
+xray-core-rs = { git = "https://github.com/3h2oto/xray-rust", rev = "a44b3bbf9172744dc1b4d5f68f32d0c812453f19" }
