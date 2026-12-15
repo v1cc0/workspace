@@ -394,6 +394,9 @@ pub(crate) fn drag_end(surface: &Rc<Surface>, view: &NshView, vx: f32, vy: f32) 
 /// Whether a mouse press at `(x, y)` (view coordinates) grabs `view`'s
 /// indicator, faded out or not: on the desktop it is a scroll bar.
 pub(crate) fn grabs_thumb(view: &NshView, x: f32, y: f32) -> bool {
+    if view.kind() == ViewKind::Input {
+        return crate::text_input::grabs_thumb(view, x, y);
+    }
     let state = view.state();
     state.scroll.as_ref().is_some_and(|s| {
         s.grabs_thumb_within(
@@ -412,18 +415,42 @@ pub(crate) fn hovered(surface: &Rc<Surface>, view: &NshView) {
 
 /// The mouse grabbed `view`'s indicator ([`grabs_thumb`]).
 pub(crate) fn thumb_begin(surface: &Rc<Surface>, view: &NshView) {
-    shared::thumb_begin(&Host::new(surface, view));
+    if view.kind() == ViewKind::Input {
+        crate::text_input::thumb_begin(view);
+    } else {
+        shared::thumb_begin(&Host::new(surface, view));
+    }
 }
 
-/// The grabbed indicator was dragged by `(dx, dy)` points since it was
-/// grabbed.
-pub(crate) fn thumb_move(surface: &Rc<Surface>, view: &NshView, dx: f32, dy: f32) {
-    shared::thumb_move(&Host::new(surface, view), point(Points(dx), Points(dy)));
+/// The grabbed indicator was dragged from `origin` to `at` in root points.
+pub(crate) fn thumb_move(
+    surface: &Rc<Surface>,
+    view: &NshView,
+    origin: (f32, f32),
+    at: (f32, f32),
+) {
+    if view.kind() == ViewKind::Input {
+        if let Some(transform) = view.to_root()
+            && let Some((_, start_y)) = transform.unproject(origin.0, origin.1)
+            && let Some((_, y)) = transform.unproject(at.0, at.1)
+        {
+            crate::text_input::thumb_move(view, y - start_y);
+        }
+    } else {
+        shared::thumb_move(
+            &Host::new(surface, view),
+            point(Points(at.0 - origin.0), Points(at.1 - origin.1)),
+        );
+    }
 }
 
 /// The grabbed indicator was let go.
 pub(crate) fn thumb_end(surface: &Rc<Surface>, view: &NshView) {
-    shared::thumb_end(&Host::new(surface, view));
+    if view.kind() == ViewKind::Input {
+        crate::text_input::thumb_end(view);
+    } else {
+        shared::thumb_end(&Host::new(surface, view));
+    }
 }
 
 /// Draws a scroll view's indicator, over its content (inside its clip),
@@ -431,7 +458,10 @@ pub(crate) fn thumb_end(surface: &Rc<Surface>, view: &NshView) {
 /// indicator runs along what the views around `view` leave in sight of it
 /// ([`NshView::visible_bounds`]).
 pub(crate) fn draw_indicator(cx: &mut DrawCx<'_>, view: &NshView, state: &ViewState) {
-    let Some(s) = &state.scroll else { return };
+    let Some(s) = &state.scroll else {
+        crate::text_input::draw_scrollbar(cx, state);
+        return;
+    };
     let size = state.frame.size;
     if let Some((center, progress)) =
         s.spinner(size.width, state.events.contains(EventKind::Refresh))
@@ -451,6 +481,11 @@ pub(crate) fn draw_indicator(cx: &mut DrawCx<'_>, view: &NshView, state: &ViewSt
     let Some((rect, _)) = s.thumb_within(size, view.visible_bounds()) else {
         return;
     };
+    draw_thumb(cx, rect, s.live.alpha);
+}
+
+/// Draws the native overlay thumb in the current view's coordinates.
+pub(crate) fn draw_thumb(cx: &mut DrawCx<'_>, rect: nsh_core::Bounds<Points>, opacity: f32) {
     let (x, y, rw, rh) = (
         rect.origin.x.0,
         rect.origin.y.0,
@@ -460,16 +495,15 @@ pub(crate) fn draw_indicator(cx: &mut DrawCx<'_>, view: &NshView, state: &ViewSt
     // A knob with a thin border of the opposite tone, as UIKit's default
     // indicator style: the appearance says what the window is, not what
     // the content under the knob is, which may be light in a dark app.
-    let a = s.live.alpha;
     let (knob, border) = if cx.dark {
         (
-            Color::rgba(255, 255, 255, (140.0 * a) as u8),
-            Color::rgba(0, 0, 0, (70.0 * a) as u8),
+            Color::rgba(255, 255, 255, (140.0 * opacity) as u8),
+            Color::rgba(0, 0, 0, (70.0 * opacity) as u8),
         )
     } else {
         (
-            Color::rgba(0, 0, 0, (115.0 * a) as u8),
-            Color::rgba(255, 255, 255, (110.0 * a) as u8),
+            Color::rgba(0, 0, 0, (115.0 * opacity) as u8),
+            Color::rgba(255, 255, 255, (110.0 * opacity) as u8),
         )
     };
     const RIM: f32 = 0.75;

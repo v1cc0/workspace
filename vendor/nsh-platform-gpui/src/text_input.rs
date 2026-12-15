@@ -72,7 +72,9 @@ use std::{
 use gpui::{Font, FontFeatures, FontStyle, FontWeight, SharedString, TextSystem, px};
 use nsh_core::{
     AutoCapitalize, Color, EventKind, EventPayload, InputConfig, NodeId, PayloadValue, Points,
-    ReturnKeyType, SubmitBehavior, TextAlign,
+    ReturnKeyType, Size, SubmitBehavior, TextAlign,
+    geometry::{point, size},
+    scroll::{ScrollState, thumb_place, thumb_scroll},
     tailwind::state,
     text_edit::{self as model, Composition, Model, Unit, key_of, pasted, utf16_to_byte},
 };
@@ -90,11 +92,13 @@ use crate::{
     },
     render::DrawCx,
     surface::Surface,
-    view::{Hosted, ItemPointer, NshView},
+    view::{Hosted, ItemPointer, NshView, ViewState},
 };
 
 /// The caret's width (points).
 const CARET_WIDTH: f32 = 1.0;
+/// Keep the overlay thumb and its mouse target clear of the editable text.
+const SCROLLBAR_GUTTER: f32 = 8.0;
 const FOLD_BASE64_ID: &str = "gpui:fold-base64";
 
 /// Displays long Base64 payloads as one selectable marker, keeping the input value intact.
@@ -185,6 +189,8 @@ pub(crate) struct InputState {
     /// Scroll offset of the text: horizontal for one line, vertical for
     /// several.
     scroll: Cell<f32>,
+    /// Thumb position on the rail when the mouse grabbed it.
+    thumb_start: Cell<Option<Points>>,
     reveal_on_layout: Cell<bool>,
     /// The scroll of several lines as last reported to a bar of the app's
     /// (`InputConfig::report_scroll`): offset, text height, width, viewport
@@ -226,6 +232,7 @@ impl InputState {
             active: Cell::new(true),
             caret_on: Cell::new(true),
             scroll: Cell::new(0.0),
+            thumb_start: Cell::new(None),
             reveal_on_layout: Cell::new(false),
             reported_scroll: Cell::new(None),
             goal_x: Cell::new(None),
@@ -411,14 +418,44 @@ impl InputState {
         Some(layout)
     }
 
+    fn max_scroll(&self, layout: &Layout) -> f32 {
+        (layout.height - self.size.get().1).max(0.0)
+    }
+
+    fn scrollbar_enabled(&self) -> bool {
+        let config = self.config.borrow();
+        config.multiline && config.scrollbar_visible
+    }
+
+    /// Reuse the scroll view's indicator geometry without giving the field
+    /// another scroll offset. The track spans the field, including padding.
+    fn scrollbar(&self, frame: Size<Points>) -> Option<(ScrollState, Points)> {
+        if !self.scrollbar_enabled()
+            || self.size.get().1 <= 0.0
+            || frame.width.0 <= SCROLLBAR_GUTTER
+        {
+            return None;
+        }
+        let layout = self.layout()?;
+        let range = self.max_scroll(&layout);
+        if range <= 0.0 {
+            return None;
+        }
+        let mut bar = ScrollState::default();
+        bar.indicator = true;
+        bar.behavior.enabled = true;
+        bar.y = Points(self.scroll.get().clamp(0.0, range));
+        bar.content = size(frame.width, frame.height + Points(range));
+        Some((bar, Points(range)))
+    }
+
     /// Where the layout's origin goes in the editor: one line is centered
     /// vertically, aligned while it fits and scrolled when it does not;
     /// several lines scroll vertically.
     fn origin(&self, layout: &Layout) -> (f32, f32) {
         let (w, h) = self.size.get();
         if self.multiline() {
-            let max = (layout.height - h).max(0.0);
-            let scroll = self.scroll.get().clamp(0.0, max);
+            let scroll = self.scroll.get().clamp(0.0, self.max_scroll(layout));
             self.scroll.set(scroll);
             return (0.0, -scroll);
         }
@@ -1886,19 +1923,18 @@ fn auto_focus(surface: &Rc<Surface>, view: &NshView) {
 
 /// The content box in the view.
 fn content_rect(view: &NshView, input: &InputState) -> nsh_core::Bounds<Points> {
-    input.content.get().unwrap_or_else(|| {
-        let f = view.state().frame;
-        nsh_core::Bounds {
-            origin: nsh_core::Point {
-                x: Points(0.0),
-                y: Points(0.0),
-            },
-            size: nsh_core::Size {
-                width: f.size.width,
-                height: f.size.height,
-            },
+    let mut content = input.content.get().unwrap_or_else(|| {
+        let frame = view.state().frame;
+        nsh_core::Bounds::new(point(Points::ZERO, Points::ZERO), frame.size)
+    });
+    if input.scrollbar_enabled() {
+        let right = view.state().frame.size.width.0;
+        if right > SCROLLBAR_GUTTER {
+            let available = (right - SCROLLBAR_GUTTER - content.origin.x.0).max(0.0);
+            content.size.width.0 = content.size.width.0.min(available);
         }
-    })
+    }
+    content
 }
 
 /// Hosts the editor at the content box.
@@ -2106,11 +2142,17 @@ pub(crate) fn pointer(surface: &Rc<Surface>, view: &NshView, event: &ItemPointer
                 let ((start, end), caret) = (model.selection(), model.caret());
                 (if caret == start { end } else { start }, caret)
             });
+            let pressed = (input.multiline() && !input.focused.get() && !keep_all)
+                .then(|| (input.hit(x, y), input.scroll.get()));
             set_focus(surface, Some(view));
+            if let Some((_, scroll)) = pressed {
+                // Focus reveals the old caret. Keep the text that was pressed in place.
+                input.scroll.set(scroll);
+            }
             if let Some((anchor, caret)) = kept {
                 input.model.borrow_mut().select(anchor, caret);
             }
-            let at = input.hit(x, y);
+            let at = pressed.map_or_else(|| input.hit(x, y), |(at, _)| at);
             let fold = (event.clicks == 2).then(|| input.hit_fold(x, y)).flatten();
             let secure = input.secure();
             let drag = {
@@ -2189,6 +2231,68 @@ pub(crate) fn pointer(surface: &Rc<Surface>, view: &NshView, event: &ItemPointer
     }
 }
 
+/// Paints the multiline field's native thumb over the input's trailing padding.
+pub(crate) fn draw_scrollbar(cx: &mut DrawCx<'_>, state: &ViewState) {
+    let Some(input) = &state.input else { return };
+    let frame = state.frame.size;
+    if let Some((bar, _)) = input.scrollbar(frame)
+        && let Some((rect, _)) = bar.thumb(frame)
+    {
+        let opacity = if input.thumb_start.get().is_some() {
+            1.2
+        } else {
+            1.0
+        };
+        crate::scroll::draw_thumb(cx, rect, opacity);
+    }
+}
+
+/// A mouse press in the gutter takes the thumb before it can place a caret.
+pub(crate) fn grabs_thumb(view: &NshView, x: f32, y: f32) -> bool {
+    let state = view.state();
+    let frame = state.frame.size;
+    x >= frame.width.0 - SCROLLBAR_GUTTER
+        && state
+            .input
+            .as_ref()
+            .and_then(|input| input.scrollbar(frame))
+            .is_some_and(|(bar, _)| {
+                bar.thumb(frame).is_some_and(|(_, travel)| travel.0 > 0.0)
+                    && bar.grabs_thumb(frame, point(Points(x), Points(y)))
+            })
+}
+
+pub(crate) fn thumb_begin(view: &NshView) {
+    let state = view.state();
+    let Some(input) = &state.input else { return };
+    let frame = state.frame.size;
+    if let Some((bar, range)) = input.scrollbar(frame)
+        && let Some((_, travel)) = bar.thumb(frame).filter(|(_, travel)| travel.0 > 0.0)
+    {
+        input
+            .thumb_start
+            .set(Some(thumb_place(bar.y, range, travel)));
+        view.changed();
+    }
+}
+
+pub(crate) fn thumb_move(view: &NshView, dy: f32) {
+    let frame = view.state().frame.size;
+    let Some(input) = input_of(view) else { return };
+    if let Some(start) = input.thumb_start.get()
+        && let Some((bar, range)) = input.scrollbar(frame)
+        && let Some((_, travel)) = bar.thumb(frame).filter(|(_, travel)| travel.0 > 0.0)
+    {
+        scroll_to(view, thumb_scroll(start + Points(dy), range, travel));
+    }
+}
+
+pub(crate) fn thumb_end(view: &NshView) {
+    if input_of(view).is_some_and(|input| input.thumb_start.take().is_some()) {
+        view.changed();
+    }
+}
+
 /// Whether a multiline field can move in the requested direction.
 /// Target selection must not move the text before the gesture is latched.
 pub(crate) fn can_scroll(view: &NshView, dy: f32) -> bool {
@@ -2198,7 +2302,7 @@ pub(crate) fn can_scroll(view: &NshView, dy: f32) -> bool {
     let Some(layout) = input.layout() else {
         return false;
     };
-    let max = (layout.height - input.size.get().1).max(0.0);
+    let max = input.max_scroll(&layout);
     let before = input.scroll.get().clamp(0.0, max);
     (before + dy).clamp(0.0, max) != before
 }
@@ -3060,11 +3164,26 @@ mod tests {
         let field = NshView::new(4, nsh_core::ViewKind::Input);
         field.state_mut().frame = crate::geom::rect(0.0, 0.0, 200.0, 100.0);
         field.insert_before(&outer, None);
-        let input = Rc::new(InputState::new(0, 4, None));
+        let input = Rc::new(InputState::new(surface.key(), field.id(), None));
         input.config.borrow_mut().multiline = true;
         input.size.set((200.0, 100.0));
+        input.model.borrow_mut().set_text(&["a"; 25].join("\n"));
+        input.model.borrow_mut().select(0, 0);
         *input.layout.borrow_mut() = Some(Rc::new(Layout {
-            lines: vec![],
+            lines: (0..25)
+                .map(|line| layout::Line {
+                    start: line * 2,
+                    end: line * 2 + 1,
+                    x: 0.0,
+                    y: line as f32 * 20.0,
+                    height: 20.0,
+                    baseline: 15.0,
+                    text_height: 16.0,
+                    width: 10.0,
+                    stops: vec![(line * 2, 0.0), (line * 2 + 1, 10.0)],
+                    glyphs: 0..0,
+                })
+                .collect(),
             glyphs: vec![],
             size: 14.0,
             width: 200.0,
@@ -3088,6 +3207,93 @@ mod tests {
 
     fn outer_offset(outer: &NshView) -> f32 {
         outer.state().scroll.as_ref().unwrap().y.0
+    }
+
+    #[test]
+    fn multiline_scrollbar_tracks_wheel_thumb_and_caret_without_selecting_text() {
+        use crate::input::{Cursor, PointerEvent, cursor, pointer};
+
+        let (surface, field, input, outer) = scrolling_field();
+        let frame = field.state().frame.size;
+        let thumb = || input.scrollbar(frame).unwrap().0.thumb(frame).unwrap().0;
+        let x = 196.0;
+        let mouse = |kind, x, y, time| {
+            pointer(
+                &surface,
+                PointerEvent {
+                    kind,
+                    x,
+                    y,
+                    button: 0,
+                    pointer: 1,
+                    touch: false,
+                    pen: false,
+                    time,
+                    modifiers: Modifiers::default(),
+                    clicks: 1,
+                    pressed_button: (kind == PointerKind::Move).then_some(0),
+                },
+            );
+        };
+        let start = thumb().origin.y.0;
+        assert!(crate::input::wheel(
+            &surface,
+            scroll_event(x, 100.0, 1.0, false)
+        ));
+        assert_eq!(input.scroll.get(), 100.0);
+        assert_eq!(outer_offset(&outer), 0.0);
+        let scrolled = thumb();
+        assert!(scrolled.origin.y.0 > start);
+        let middle = scrolled.origin.y.0 + scrolled.size.height.0 / 2.0;
+        assert_eq!(cursor(&surface, x, middle), Cursor::Arrow);
+        assert_eq!(cursor(&surface, 8.0, middle), Cursor::Text);
+        mouse(PointerKind::Down, x, middle, 2.0);
+        assert_eq!(input.scroll.get(), 100.0);
+        assert!(focused(&surface).is_none());
+        mouse(PointerKind::Move, x, middle + 20.0, 2.1);
+        assert!(input.scroll.get() > 100.0 && input.scroll.get() < 400.0);
+        assert!((thumb().origin.y.0 - scrolled.origin.y.0 - 20.0).abs() < 0.01);
+        mouse(PointerKind::Up, 300.0, 150.0, 2.2);
+        assert_eq!(input.scroll.get(), 400.0);
+        assert!(input.thumb_start.get().is_none());
+        assert_eq!(input.model.borrow().selection(), (0, 0));
+
+        // A click on the scrolled, unfocused text must select the visible row.
+        mouse(PointerKind::Down, 2.0, 10.0, 3.0);
+        mouse(PointerKind::Up, 2.0, 10.0, 3.1);
+        assert_eq!(focused(&surface), Some(field));
+        assert_eq!(input.model.borrow().caret(), 40);
+        assert_eq!(input.scroll.get(), 400.0);
+        assert!(key(
+            &surface,
+            &KeyEvent {
+                vk: if cfg!(target_os = "macos") {
+                    VK_UP
+                } else {
+                    VK_HOME
+                },
+                down: true,
+                repeat: false,
+                modifiers: command(),
+            },
+        ));
+        assert_eq!(input.scroll.get(), 0.0);
+        assert_eq!(thumb().origin.y.0, start);
+    }
+
+    #[test]
+    fn multiline_scrollbar_only_takes_the_thumb_of_an_overflowing_field() {
+        let (_, field, input, _) = scrolling_field();
+        assert!(grabs_thumb(&field, 196.0, 10.0));
+        assert_eq!(content_rect(&field, &input).size.width, Points(192.0));
+        assert!(!grabs_thumb(&field, 187.0, 10.0));
+        assert!(!grabs_thumb(&field, 196.0, 70.0));
+        input.config.borrow_mut().scrollbar_visible = false;
+        assert_eq!(content_rect(&field, &input).size.width, Points(200.0));
+        assert!(!grabs_thumb(&field, 196.0, 10.0));
+        input.config.borrow_mut().scrollbar_visible = true;
+        input.size.set((200.0, 500.0));
+        assert!(input.scrollbar(field.state().frame.size).is_none());
     }
 
     #[test]

@@ -765,6 +765,12 @@ pub(crate) fn cursor(surface: &Rc<Surface>, x: f32, y: f32) -> Cursor {
             return c;
         }
     }
+    if hit.view.kind() == ViewKind::Input {
+        let (lx, ly) = local(&hit.view, x, y);
+        if crate::text_input::grabs_thumb(&hit.view, lx, ly) {
+            return Cursor::Arrow;
+        }
+    }
     if over_link(&hit.view, x, y) {
         return Cursor::Hand;
     }
@@ -2378,10 +2384,7 @@ fn motion(surface: &Rc<Surface>, key: Key, x: f32, y: f32, time: f64) {
             let view = view.clone();
             crate::scroll::drag_move(surface, &view, dx, dy);
         }
-        Mode::Thumb(view, origin) => {
-            let view = view.clone();
-            crate::scroll::thumb_move(surface, &view, x - origin.0, y - origin.1);
-        }
+        Mode::Thumb(view, origin) => crate::scroll::thumb_move(surface, view, *origin, (x, y)),
         _ => {}
     }
     put(surface, p);
@@ -2403,8 +2406,7 @@ fn up(surface: &Rc<Surface>, key: Key, at: Option<(f32, f32)>, time: f64, cancel
             crate::scroll::drag_move(surface, &view, dx, dy);
         }
         if let Mode::Thumb(view, origin) = &p.mode {
-            let view = view.clone();
-            crate::scroll::thumb_move(surface, &view, x - origin.0, y - origin.1);
+            crate::scroll::thumb_move(surface, view, *origin, (x, y));
         }
         p.x = x;
         p.y = y;
