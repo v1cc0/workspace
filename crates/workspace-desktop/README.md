@@ -73,6 +73,7 @@ cargo build --release --locked --manifest-path crates/workspace-xray/Cargo.toml 
 
 ```toml
 endpoint = "cloud.ws.studiov.top"
+hysteria_address = "2001:470:c:eba::11"
 hysteria_port = 443
 hysteria_auth = "<设备专用凭据>"
 xhttp_port = 443
@@ -80,7 +81,7 @@ xhttp_path = "/workspace/"
 vless_id = "<设备专用 UUID>"
 ```
 
-`endpoint` 必须与服务端下发的域名一致。两个入口都要提供该域名的受信任证书。优先尝试 Hysteria 2；若建立连接失败，尝试 Ferron 后的 VLESS/XHTTP，后续优先复用成功的通道。网关拒绝认证时立即停用会话，不切换入口。发出目标地址后不重试。没有匹配配置或可用通道时，云端浏览和外链图片不可用，不影响登录或本机浏览。
+`endpoint` 必须与服务端下发的域名一致。`hysteria_address` 必填，必须是 IPv6 地址；Hysteria 2 直接连接该地址，不查询 DNS，仍以 `endpoint` 作为 TLS SNI 并验证证书。VLESS/XHTTP 使用 `endpoint` 作为连接域名、HTTP Host 和 TLS 名称。两个入口都要提供该域名的受信任证书。优先尝试 Hysteria 2；若建立连接失败，尝试 Ferron 后的 VLESS/XHTTP，后续优先复用成功的通道。网关拒绝认证时立即停用会话，不切换入口。发出目标地址后不重试。没有匹配配置或可用通道时，云端浏览和外链图片不可用，不影响登录或本机浏览。
 
 根目录的 `cargo build --release` 生成 `workspace`（NSH 桌面）和 `workspace-server`（登录服务）。二进制位于 Cargo 构建目录的 `release/` 下，本项目默认路径为 `target/release/`。如果 Cargo 配置了自定义构建目录，运行 `cargo metadata --no-deps --format-version 1` 查看 `target_directory`。要直接输入 `workspace` 启动，请将对应的 `release/` 目录加入 `PATH`。
 

@@ -1,5 +1,9 @@
 //! The sidecar only knows the carrier credentials. Workspace authenticates inside TLS.
-use std::{io, net::SocketAddr, process::Stdio};
+use std::{
+    io,
+    net::{Ipv6Addr, SocketAddr},
+    process::Stdio,
+};
 
 use base64::{
     Engine,
@@ -20,6 +24,7 @@ use crate::{config, session::Error};
 #[serde(deny_unknown_fields)]
 struct Settings {
     endpoint: String,
+    hysteria_address: Ipv6Addr,
     hysteria_port: u16,
     hysteria_auth: String,
     xhttp_port: u16,
@@ -61,7 +66,7 @@ impl Settings {
         }
         let hysteria = json!({
             "protocol":"hysteria",
-            "settings":{"version":2,"address":host,"port":self.hysteria_port},
+            "settings":{"version":2,"address":self.hysteria_address,"port":self.hysteria_port},
             "streamSettings":{
                 "network":"hysteria", "security":"tls",
                 "tlsSettings":{"serverName":host,"alpn":["h3"]},
@@ -174,6 +179,45 @@ impl Carrier {
     }
 }
 
+#[test]
+fn generated_outbounds_use_ipv6_for_hysteria_and_dns_for_tls_and_xhttp() {
+    let host = "cloud.fixture.invalid";
+    let config = r#"
+endpoint = "cloud.fixture.invalid"
+hysteria_port = 443
+hysteria_auth = "test-only"
+xhttp_port = 443
+xhttp_path = "/fixture"
+vless_id = "27848739-7e62-4138-9fd3-098a63964b6b"
+"#;
+    assert!(toml::from_str::<Settings>(config).is_err());
+    for invalid in ["127.0.0.1", host] {
+        assert!(
+            toml::from_str::<Settings>(&format!("{config}hysteria_address = \"{invalid}\""))
+                .is_err()
+        );
+    }
+    let settings: Settings =
+        toml::from_str(&format!("{config}hysteria_address = \"2001:db8::11\"")).unwrap();
+    let [hysteria, xhttp] = settings
+        .carriers(host)
+        .unwrap()
+        .map(|carrier| carrier.outbound);
+    assert_eq!(hysteria["settings"]["address"], "2001:db8::11");
+    assert_eq!(hysteria["streamSettings"]["security"], "tls");
+    assert_eq!(
+        hysteria["streamSettings"]["tlsSettings"],
+        json!({"serverName":host,"alpn":["h3"]})
+    );
+    assert_eq!(xhttp["settings"]["address"], host);
+    assert_eq!(xhttp["streamSettings"]["xhttpSettings"]["host"], host);
+    assert_eq!(xhttp["streamSettings"]["security"], "tls");
+    assert_eq!(
+        xhttp["streamSettings"]["tlsSettings"],
+        json!({"serverName":host,"alpn":["h2","http/1.1"]})
+    );
+}
+
 #[tokio::test]
 #[ignore = "requires a debug build of workspace-xray in its own target directory"]
 async fn sidecars_contact_only_the_configured_loopback_carriers() -> anyhow::Result<()> {
@@ -181,11 +225,12 @@ async fn sidecars_contact_only_the_configured_loopback_carriers() -> anyhow::Res
         net::{TcpListener, UdpSocket},
         time::timeout,
     };
-    let udp = UdpSocket::bind("127.0.0.1:0").await?;
+    let udp = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).await?;
     let tcp = TcpListener::bind("127.0.0.1:0").await?;
     let gateway = TcpListener::bind("127.0.0.1:0").await?;
     let settings = Settings {
         endpoint: "cloud.fixture.invalid".into(),
+        hysteria_address: Ipv6Addr::LOCALHOST,
         hysteria_port: udp.local_addr()?.port(),
         hysteria_auth: "test-only".into(),
         xhttp_port: tcp.local_addr()?.port(),
@@ -193,9 +238,8 @@ async fn sidecars_contact_only_the_configured_loopback_carriers() -> anyhow::Res
         vless_id: "27848739-7e62-4138-9fd3-098a63964b6b".into(),
     };
     let mut routes = settings.carriers("cloud.fixture.invalid").unwrap();
-    for carrier in &mut routes {
-        carrier.outbound["settings"]["address"] = json!("127.0.0.1");
-    }
+    // Keep XHTTP on loopback without resolving the fixture's TLS name.
+    routes[1].outbound["settings"]["address"] = json!("127.0.0.1");
     let port = gateway.local_addr()?.port();
     timeout(workspace_protocol::TIMEOUT, async {
         let mut hy = routes[0].connect(port).await?;
