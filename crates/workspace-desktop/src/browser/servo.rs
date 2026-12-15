@@ -144,8 +144,9 @@ fn read_events(
                 let len = frame_len(size.width, size.height).ok_or(io::ErrorKind::InvalidData)?;
                 let mut pixels = vec![0; len];
                 output.read_exact(&mut pixels)?;
-                for pixel in pixels.as_chunks_mut::<4>().0 {
-                    pixel.swap(0, 2);
+                // GPUI uses BGRA. Avoid a bounds-checked swap for every pixel.
+                for [red, _, blue, _] in pixels.as_chunks_mut::<4>().0 {
+                    std::mem::swap(red, blue);
                 }
                 if frames.lock().unwrap().replace((size, pixels)).is_none() {
                     context.redraw();

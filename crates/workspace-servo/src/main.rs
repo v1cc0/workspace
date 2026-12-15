@@ -3,6 +3,7 @@ use std::{
     io::{self, BufRead, BufReader, BufWriter, Write},
     rc::Rc,
     sync::mpsc::{self, Receiver, SyncSender, TryRecvError},
+    time::{Duration, Instant},
 };
 
 use dpi::PhysicalSize;
@@ -236,23 +237,53 @@ fn run(
         .build();
     webview.show();
     let mut output = BufWriter::new(io::stdout().lock());
+    let mut last_frame = None;
+    let mut last_input = None;
+    let mut dragging = false;
     loop {
         let mut processed = 0;
+        let mut hover = None;
         for _ in 0..32 {
             match commands.try_recv() {
                 Ok(command) => {
-                    apply(&webview, &mut viewport, command);
                     processed += 1;
+                    if !dragging && matches!(command, Command::MouseMove { .. }) {
+                        hover = Some(command);
+                        continue;
+                    }
+                    if let Some(hover) = hover.take() {
+                        apply(&webview, &mut viewport, hover);
+                    }
+                    if let Command::MouseButton { down, .. } = command {
+                        dragging = down;
+                    }
+                    apply(&webview, &mut viewport, command);
                 }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => return Ok(()),
             }
         }
+        if let Some(hover) = hover {
+            apply(&webview, &mut viewport, hover);
+        }
+        if processed != 0 {
+            last_input = Some(Instant::now());
+        }
         servo.spin_event_loop();
         for event in delegate.events.borrow_mut().drain(..) {
             wire::write_line(&mut output, &event)?;
         }
-        if delegate.dirty.replace(false) {
+        // Each paint reads back and sends the entire viewport. Leave room for
+        // input when the page keeps animating on its own.
+        let now = Instant::now();
+        let interval = if last_input.is_some_and(|t| now - t < Duration::from_millis(100)) {
+            Duration::from_micros(16_667)
+        } else {
+            Duration::from_micros(33_333)
+        };
+        let deadline = last_frame.map_or(now, |t| t + interval);
+        if now >= deadline && delegate.dirty.replace(false) {
+            last_frame = Some(now);
             webview.paint();
             let rect = DeviceIntRect::from_size(DeviceIntSize::new(
                 viewport.width as i32,
@@ -264,7 +295,11 @@ fn run(
         }
         output.flush()?;
         if processed < 32 {
-            let _ = events.recv();
+            if delegate.dirty.get() {
+                let _ = events.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+            } else {
+                let _ = events.recv();
+            }
         }
     }
 }
