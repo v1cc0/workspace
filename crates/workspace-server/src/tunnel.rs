@@ -9,17 +9,18 @@ use std::{
 };
 
 use base64::{Engine, engine::general_purpose::STANDARD};
-use quinn::{Connection, Endpoint, RecvStream, SendStream};
+use quinn::{Connection, Endpoint};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use tokio::{
-    io::AsyncWriteExt,
-    net::{TcpSocket, TcpStream},
-    sync::Semaphore,
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    net::{TcpListener, TcpSocket, TcpStream},
+    sync::{Notify, Semaphore},
     task::JoinSet,
     time,
 };
+use tokio_rustls::TlsAcceptor;
 use url::Host;
 use workspace_protocol::{self as wire, TunnelConfig};
 
@@ -28,6 +29,7 @@ use crate::{App, StartupResult, digest, now, valid_token};
 #[derive(Deserialize)]
 pub(crate) struct Settings {
     listen: SocketAddr,
+    xray_listen: Option<SocketAddr>,
     endpoint: String,
     server_name: String,
     certificate: PathBuf,
@@ -101,7 +103,16 @@ impl SourcePool {
 }
 
 impl Settings {
-    pub(crate) fn bind(self, dir: &Path) -> StartupResult<(Endpoint, TunnelConfig)> {
+    pub(crate) async fn bind(
+        self,
+        dir: &Path,
+    ) -> StartupResult<(Endpoint, Option<(TcpListener, TlsAcceptor)>, TunnelConfig)> {
+        if self
+            .xray_listen
+            .is_some_and(|address| !address.ip().is_loopback())
+        {
+            return Err("tunnel.xray_listen must use a loopback address".into());
+        }
         if wire::authority(&self.endpoint).is_none() {
             return Err("tunnel.endpoint must be a hostname or IP with a UDP port".into());
         }
@@ -129,9 +140,17 @@ impl Settings {
                 ))
             })
             .transpose()?;
-        let endpoint = bind(self.listen, chain, key)?;
+        let xray = match self.xray_listen {
+            Some(address) => Some((
+                TcpListener::bind(address).await?,
+                TlsAcceptor::from(Arc::new(tls_config(chain.clone(), key.clone_key())?)),
+            )),
+            None => None,
+        };
+        let endpoint = bind_quic(self.listen, tls_config(chain, key)?)?;
         Ok((
             endpoint,
+            xray,
             TunnelConfig {
                 version: wire::VERSION,
                 endpoint: self.endpoint,
@@ -142,11 +161,10 @@ impl Settings {
     }
 }
 
-pub(crate) fn bind(
-    address: SocketAddr,
+pub(crate) fn tls_config(
     chain: Vec<CertificateDer<'static>>,
     key: PrivateKeyDer<'static>,
-) -> StartupResult<Endpoint> {
+) -> StartupResult<rustls::ServerConfig> {
     let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
         rustls::crypto::ring::default_provider(),
     ))
@@ -154,6 +172,10 @@ pub(crate) fn bind(
     .with_no_client_auth()
     .with_single_cert(chain, key)?;
     tls.max_early_data_size = 0;
+    Ok(tls)
+}
+
+pub(crate) fn bind_quic(address: SocketAddr, tls: rustls::ServerConfig) -> StartupResult<Endpoint> {
     let mut config = quinn::ServerConfig::with_crypto(Arc::new(
         quinn::crypto::rustls::QuicServerConfig::try_from(tls)?,
     ));
@@ -166,12 +188,15 @@ pub(crate) fn bind(
 }
 
 #[derive(Default)]
-pub(crate) struct Active(Mutex<HashMap<usize, (i64, String, Connection)>>);
+pub(crate) struct Active {
+    quic: Mutex<HashMap<usize, (i64, String, Connection)>>,
+    xray: Mutex<HashMap<SocketAddr, (i64, String, Arc<Notify>)>>,
+}
 
 impl Active {
     pub(crate) fn revoke(&self, hash: &str) {
         for (_, _, connection) in self
-            .0
+            .quic
             .lock()
             .unwrap()
             .values()
@@ -179,24 +204,171 @@ impl Active {
         {
             connection.close(1_u32.into(), b"session revoked");
         }
+        for (_, _, cancel) in self
+            .xray
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|(_, token, _)| token == hash)
+        {
+            cancel.notify_one();
+        }
     }
 
-    fn add(&self, user: i64, hash: String, connection: &Connection) -> Option<Registration<'_>> {
-        let mut active = self.0.lock().unwrap();
+    fn add_quic(
+        &self,
+        user: i64,
+        hash: String,
+        connection: &Connection,
+    ) -> Option<QuicRegistration<'_>> {
+        let mut active = self.quic.lock().unwrap();
         if active.values().filter(|(id, _, _)| *id == user).count() >= 4 {
             return None;
         }
         let id = connection.stable_id();
         active.insert(id, (user, hash, connection.clone()));
-        Some(Registration(self, id))
+        Some(QuicRegistration(self, id))
+    }
+
+    fn add_xray(&self, user: i64, hash: String, peer: SocketAddr) -> Option<XrayRegistration<'_>> {
+        let mut active = self.xray.lock().unwrap();
+        if active.values().filter(|(id, _, _)| *id == user).count() >= 128 {
+            return None;
+        }
+        let cancel = Arc::new(Notify::new());
+        active.insert(peer, (user, hash, cancel.clone()));
+        Some(XrayRegistration {
+            active: self,
+            peer,
+            cancel,
+        })
     }
 }
 
-struct Registration<'a>(&'a Active, usize);
+struct QuicRegistration<'a>(&'a Active, usize);
 
-impl Drop for Registration<'_> {
+impl Drop for QuicRegistration<'_> {
     fn drop(&mut self) {
-        self.0.0.lock().unwrap().remove(&self.1);
+        self.0.quic.lock().unwrap().remove(&self.1);
+    }
+}
+
+struct XrayRegistration<'a> {
+    active: &'a Active,
+    peer: SocketAddr,
+    cancel: Arc<Notify>,
+}
+
+impl Drop for XrayRegistration<'_> {
+    fn drop(&mut self) {
+        self.active.xray.lock().unwrap().remove(&self.peer);
+    }
+}
+
+pub(crate) async fn serve_xray(
+    listener: TcpListener,
+    acceptor: TlsAcceptor,
+    app: Arc<App>,
+    pool: Option<Arc<SourcePool>>,
+) {
+    let slots = Arc::new(Semaphore::new(512));
+    loop {
+        let (stream, peer) = match listener.accept().await {
+            Ok(incoming) => incoming,
+            Err(error) => {
+                log::error!("Workspace Xray listener failed: {error}");
+                time::sleep(Duration::from_secs(1)).await;
+                continue;
+            }
+        };
+        let Ok(slot) = slots.clone().try_acquire_owned() else {
+            continue;
+        };
+        let acceptor = acceptor.clone();
+        let app = app.clone();
+        let pool = pool.clone();
+        tokio::spawn(async move {
+            let _slot = slot;
+            if let Ok(Ok(mut stream)) = time::timeout(wire::TIMEOUT, acceptor.accept(stream)).await
+            {
+                let _ = xray_session(&mut stream, peer, &app, pool, connect_egress).await;
+            }
+        });
+    }
+}
+
+fn auth_hash(frame: &[u8; 1 + wire::TOKEN_LEN]) -> Option<String> {
+    let token = std::str::from_utf8(&frame[1..]).ok()?;
+    (frame[0] == wire::VERSION && valid_token(token)).then(|| digest(token))
+}
+
+async fn authorize<R>(
+    app: &App,
+    hash: &str,
+    register: impl FnOnce(i64) -> Option<R>,
+) -> Result<(R, i64), u8> {
+    // Hold the database lock through registration so logout cannot miss the stream.
+    let authorized = time::timeout(wire::TIMEOUT, async {
+        let db = app.db.lock().await;
+        let Some((user, expires)) = crate::session_identity(&db, hash).await? else {
+            return Ok::<_, turso::Error>(Err(wire::REJECTED));
+        };
+        Ok(register(user)
+            .map(|registration| (registration, expires))
+            .ok_or(wire::UNAVAILABLE))
+    })
+    .await;
+    match authorized {
+        Ok(Ok(result)) => result,
+        _ => Err(wire::UNAVAILABLE),
+    }
+}
+
+pub(crate) async fn xray_session(
+    stream: &mut tokio_rustls::server::TlsStream<TcpStream>,
+    peer: SocketAddr,
+    app: &App,
+    pool: Option<Arc<SourcePool>>,
+    connect: impl AsyncFnOnce(&[SocketAddr], Option<Ipv6Addr>) -> io::Result<TcpStream>,
+) -> anyhow::Result<()> {
+    let mut frame = [0; 1 + wire::TOKEN_LEN];
+    time::timeout(wire::TIMEOUT, stream.read_exact(&mut frame)).await??;
+    let hash = auth_hash(&frame);
+    let authorized = if let Some(hash) = &hash {
+        authorize(app, hash, |user| {
+            app.active.add_xray(user, hash.clone(), peer)
+        })
+        .await
+    } else {
+        Err(wire::REJECTED)
+    };
+    let (registration, expires) = match authorized {
+        Ok(value) => value,
+        Err(code) => {
+            time::timeout(wire::TIMEOUT, async {
+                stream.write_u8(code).await?;
+                stream.shutdown().await
+            })
+            .await??;
+            return Ok(());
+        }
+    };
+    let source = pool
+        .as_ref()
+        .zip(hash.as_ref())
+        .map(|(pool, hash)| pool.source(hash));
+    tokio::select! {
+        biased;
+        _ = registration.cancel.notified() => Ok(()),
+        _ = time::sleep(Duration::from_secs(expires.saturating_sub(now()).max(0) as u64)) => Ok(()),
+        result = async {
+            time::timeout(wire::TIMEOUT, async {
+                stream.write_u8(wire::OK).await?;
+                stream.flush().await
+            }).await??;
+            let (recv, send) = tokio::io::split(stream);
+            forward(send, recv, pool, source, connect).await
+        } => result,
     }
 }
 
@@ -227,34 +399,13 @@ async fn session(
     let (mut send, mut recv) = time::timeout(wire::TIMEOUT, connection.accept_bi()).await??;
     let mut frame = [0; 1 + wire::TOKEN_LEN];
     time::timeout(wire::TIMEOUT, recv.read_exact(&mut frame)).await??;
-    if frame[0] != wire::VERSION {
-        return Ok(());
-    }
-    let Ok(token) = std::str::from_utf8(&frame[1..]) else {
+    let Some(hash) = auth_hash(&frame) else {
         return Ok(());
     };
-    if !valid_token(token) {
-        return Ok(());
-    }
-    let hash = digest(token);
-    // Serialize registration with logout so no connection can slip past revocation.
-    let authorized = time::timeout(wire::TIMEOUT, async {
-        let db = app.db.lock().await;
-        let Some((user, expires)) = crate::session_identity(&db, &hash).await? else {
-            return Ok::<_, turso::Error>(Err(wire::REJECTED));
-        };
-        Ok(app
-            .active
-            .add(user, hash.clone(), connection)
-            .map(|registration| (registration, expires))
-            .ok_or(wire::UNAVAILABLE))
+    let authorized = authorize(app, &hash, |user| {
+        app.active.add_quic(user, hash.clone(), connection)
     })
     .await;
-    let authorized = match authorized {
-        Ok(Ok(Ok(authorized))) => Ok(authorized),
-        Ok(Ok(Err(code))) => Err(code),
-        _ => Err(wire::UNAVAILABLE),
-    };
     let code = authorized.as_ref().map_or_else(|code| *code, |_| wire::OK);
     time::timeout(wire::TIMEOUT, send.write_all(&[code])).await??;
     send.finish()?;
@@ -290,7 +441,7 @@ async fn session(
             Some(_) = streams.join_next(), if !streams.is_empty() => {}
             stream = connection.accept_bi(), if streams.len() < 32 => {
                 let (send, recv) = stream?;
-                streams.spawn(forward(send, recv, pool.clone(), source));
+                streams.spawn(forward(send, recv, pool.clone(), source, connect_egress));
             }
         }
     }
@@ -298,14 +449,23 @@ async fn session(
 }
 
 async fn forward(
-    mut send: SendStream,
-    mut recv: RecvStream,
+    mut send: impl AsyncWrite + Unpin,
+    mut recv: impl AsyncRead + Unpin,
     pool: Option<Arc<SourcePool>>,
     source: Option<Ipv6Addr>,
+    connect: impl AsyncFnOnce(&[SocketAddr], Option<Ipv6Addr>) -> io::Result<TcpStream>,
 ) -> anyhow::Result<()> {
     let upstream = time::timeout(wire::TIMEOUT, async {
         let mut length = [0; 2];
-        recv.read_exact(&mut length).await?;
+        // A TLS health check disconnects without sending any target bytes.
+        match recv.read(&mut length[..1]).await {
+            Ok(0) => return Ok(None),
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+            result => {
+                result?;
+            }
+        }
+        recv.read_exact(&mut length[1..]).await?;
         let length = usize::from(u16::from_be_bytes(length));
         anyhow::ensure!(
             (1..=wire::TARGET_LIMIT).contains(&length),
@@ -331,26 +491,32 @@ async fn forward(
                 .is_none_or(|pool| addresses.iter().all(|address| !pool.contains(address.ip()))),
             "address in local HE prefix"
         );
-        connect_egress(&addresses, source)
+        connect(&addresses, source)
             .await
+            .map(Some)
             .map_err(|error| anyhow::anyhow!("egress connection failed: {:?}", error.kind()))
     })
     .await;
     let socket = match upstream {
-        Ok(Ok(socket)) => socket,
-        Ok(Err(error)) => {
-            log::warn!("Remote browser egress failed: {error}");
-            send.write_all(&[wire::REJECTED]).await?;
-            send.finish()?;
-            return Ok(());
-        }
-        Err(_) => {
-            send.write_all(&[wire::REJECTED]).await?;
-            send.finish()?;
+        Ok(Ok(Some(socket))) => socket,
+        Ok(Ok(None)) => return Ok(()),
+        rejected => {
+            if let Ok(Err(error)) = rejected {
+                log::warn!("Remote browser egress failed: {error}");
+            }
+            time::timeout(wire::TIMEOUT, async {
+                send.write_u8(wire::REJECTED).await?;
+                send.shutdown().await
+            })
+            .await??;
             return Ok(());
         }
     };
-    send.write_all(&[wire::OK]).await?;
+    time::timeout(wire::TIMEOUT, async {
+        send.write_u8(wire::OK).await?;
+        send.flush().await
+    })
+    .await??;
     let (mut read, mut write) = socket.into_split();
     // shortcut: a stream has a 30-minute lifetime, use activity-based limits when long-lived streams are needed.
     time::timeout(Duration::from_secs(1800), async {
@@ -361,7 +527,7 @@ async fn forward(
             },
             async {
                 tokio::io::copy(&mut read, &mut send).await?;
-                send.finish().map_err(io::Error::other)
+                send.shutdown().await
             }
         )
     })

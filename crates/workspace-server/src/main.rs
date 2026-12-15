@@ -166,19 +166,26 @@ async fn main() -> StartupResult<()> {
             .as_ref()
             .map(|path| tunnel::SourcePool::load(&dir.join(path)).map(Arc::new))
             .transpose()?;
-        let (endpoint, info) = settings.bind(&dir)?;
+        let (endpoint, xray, info) = settings.bind(&dir).await?;
         app.tunnel_config = Some(info);
-        Some((endpoint, pool))
+        Some((endpoint, xray, pool))
     } else {
         None
     };
     let app = Arc::new(app);
-    if let Some((endpoint, pool)) = endpoint {
+    if let Some((endpoint, xray, pool)) = endpoint {
         eprintln!(
             "Workspace QUIC tunnel listening on {}",
             endpoint.local_addr()?
         );
-        tokio::spawn(tunnel::serve(endpoint, app.clone(), pool));
+        tokio::spawn(tunnel::serve(endpoint, app.clone(), pool.clone()));
+        if let Some((listener, acceptor)) = xray {
+            eprintln!(
+                "Workspace Xray TLS tunnel listening on {}",
+                listener.local_addr()?
+            );
+            tokio::spawn(tunnel::serve_xray(listener, acceptor, app.clone(), pool));
+        }
     } else {
         eprintln!(
             "Workspace remote browsing is disabled. Configure [tunnel] in {}.",

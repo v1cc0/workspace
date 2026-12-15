@@ -21,6 +21,7 @@ listen = "127.0.0.1:8789"
 # Enable remote browsing by configuring the QUIC listener and its TLS certificate.
 # [tunnel]
 # listen = "0.0.0.0:4433"
+# xray_listen = "127.0.0.1:4434" # Optional TLS stream listener; must be loopback.
 # endpoint = "workspace.example.org:4433"
 # server_name = "workspace.example.org"
 # certificate = "fullchain.pem"

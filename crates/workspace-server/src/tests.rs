@@ -663,7 +663,8 @@ async fn quic_checks_certificate_session_and_egress_and_closes_at_logout() {
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let der = cert.cert.der().clone();
     let key = PrivateKeyDer::Pkcs8(cert.signing_key.serialize_der().into());
-    let endpoint = tunnel::bind("127.0.0.1:0".parse().unwrap(), vec![der.clone()], key).unwrap();
+    let tls = tunnel::tls_config(vec![der.clone()], key).unwrap();
+    let endpoint = tunnel::bind_quic("127.0.0.1:0".parse().unwrap(), tls).unwrap();
     let address = endpoint.local_addr().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
@@ -817,6 +818,359 @@ async fn quic_auth(
     let mut status = [0];
     recv.read_exact(&mut status).await.unwrap();
     (connection, status[0])
+}
+
+mod xray {
+    use super::*;
+    use rustls::{RootCertStore, pki_types::ServerName};
+    use std::net::SocketAddr;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpStream,
+        time::timeout,
+    };
+    use tokio_rustls::{TlsAcceptor, TlsConnector, client::TlsStream};
+    use workspace_protocol as wire;
+
+    fn settings(address: &str) -> tunnel::Settings {
+        toml::from_str(&format!(
+            r#"
+            listen = "127.0.0.1:0"
+            endpoint = "localhost:4433"
+            server_name = "localhost"
+            certificate = "cert.pem"
+            private_key = "key.pem"
+            {address}
+            "#
+        ))
+        .unwrap()
+    }
+
+    async fn setup() -> (TestServer, TcpListener, TlsAcceptor, TlsConnector) {
+        let mut db = open(":memory:").await.unwrap();
+        migrate(&mut db).await.unwrap();
+        db.execute(
+            "INSERT INTO users VALUES (42, 'octocat'), (43, 'another')",
+            (),
+        )
+        .await
+        .unwrap();
+        for (char, user, expires) in [
+            ('a', 42, now() + 300),
+            ('b', 42, now() + 300),
+            ('c', 42, now() - 1),
+            ('d', 43, now() + 300),
+        ] {
+            db.execute(
+                "INSERT INTO sessions VALUES (?1, ?2, ?3)",
+                params![digest(&token(char)), user, expires],
+            )
+            .await
+            .unwrap();
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        std::fs::write(dir.path().join("cert.pem"), cert.cert.pem()).unwrap();
+        std::fs::write(dir.path().join("key.pem"), cert.signing_key.serialize_pem()).unwrap();
+        let (_, xray, info) = settings(r#"xray_listen = "127.0.0.1:0""#)
+            .bind(dir.path())
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(info).unwrap(),
+            json!({
+                "version": wire::VERSION, "endpoint": "localhost:4433", "server_name": "localhost"
+            })
+        );
+        assert!(settings("").bind(dir.path()).await.unwrap().1.is_none());
+        let (listener, acceptor) = xray.unwrap();
+        let mut roots = RootCertStore::empty();
+        roots.add(cert.cert.der().clone()).unwrap();
+        let client = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+        let server = TestServer::start(db, Url::parse("http://127.0.0.1:1/").unwrap()).await;
+        (
+            server,
+            listener,
+            acceptor,
+            TlsConnector::from(Arc::new(client)),
+        )
+    }
+
+    fn token(char: char) -> String {
+        char.to_string().repeat(wire::TOKEN_LEN)
+    }
+
+    async fn authenticate(
+        client: &TlsConnector,
+        address: SocketAddr,
+        version: u8,
+        token: char,
+    ) -> (TlsStream<TcpStream>, u8) {
+        let socket = TcpStream::connect(address).await.unwrap();
+        let mut stream = client
+            .connect(ServerName::try_from("localhost").unwrap(), socket)
+            .await
+            .unwrap();
+        stream.write_u8(version).await.unwrap();
+        stream
+            .write_all(self::token(token).as_bytes())
+            .await
+            .unwrap();
+        stream.flush().await.unwrap();
+        let status = stream.read_u8().await.unwrap();
+        (stream, status)
+    }
+
+    async fn target(stream: &mut TlsStream<TcpStream>, authority: &str) -> u8 {
+        stream
+            .write_u16(authority.len().try_into().unwrap())
+            .await
+            .unwrap();
+        stream.write_all(authority.as_bytes()).await.unwrap();
+        stream.flush().await.unwrap();
+        stream.read_u8().await.unwrap()
+    }
+
+    async fn logout(server: &TestServer, char: char) {
+        assert_eq!(
+            server
+                .http
+                .post(server.url("/v1/auth/logout"))
+                .bearer_auth(token(char))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NO_CONTENT,
+        );
+    }
+
+    async fn assert_closed(stream: &mut TlsStream<TcpStream>) {
+        assert!(matches!(
+            timeout(Duration::from_secs(1), stream.read(&mut [0]))
+                .await
+                .unwrap(),
+            Ok(0) | Err(_),
+        ));
+    }
+
+    #[tokio::test]
+    async fn xray_listen_rejects_non_loopback_addresses() {
+        for address in ["0.0.0.0:0", "[::]:0", "192.0.2.1:443", "[2001:db8::1]:443"] {
+            let error = settings(&format!("xray_listen = {address:?}"))
+                .bind(Path::new(""))
+                .await
+                .err()
+                .unwrap();
+            assert_eq!(
+                error.to_string(),
+                "tunnel.xray_listen must use a loopback address"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn xray_checks_tls_auth_and_egress_and_accepts_health_checks() {
+        let (server, listener, acceptor, client) = setup().await;
+        let address = listener.local_addr().unwrap();
+        let task = tokio::spawn(tunnel::serve_xray(
+            listener,
+            acceptor,
+            server.app.clone(),
+            None,
+        ));
+        timeout(Duration::from_secs(5), async {
+            assert!(
+                client
+                    .connect(
+                        ServerName::try_from("wrong.invalid").unwrap(),
+                        TcpStream::connect(address).await.unwrap()
+                    )
+                    .await
+                    .is_err()
+            );
+            for (version, token) in [
+                (0, 'a'),
+                (wire::VERSION, '!'),
+                (wire::VERSION, 'c'),
+                (wire::VERSION, 'e'),
+            ] {
+                assert_eq!(
+                    authenticate(&client, address, version, token).await.1,
+                    wire::REJECTED
+                );
+            }
+            let (health, status) = authenticate(&client, address, wire::VERSION, 'a').await;
+            assert_eq!(status, wire::OK);
+            drop(health);
+            for authority in ["127.0.0.1:80", "[::1]:80", "[::ffff:127.0.0.1]:443"] {
+                let (mut stream, status) = authenticate(&client, address, wire::VERSION, 'a').await;
+                assert_eq!(status, wire::OK);
+                assert_eq!(target(&mut stream, authority).await, wire::REJECTED);
+                assert_closed(&mut stream).await;
+            }
+        })
+        .await
+        .unwrap();
+        task.abort();
+        server.task.abort();
+    }
+
+    #[tokio::test]
+    async fn xray_limits_pending_streams_per_user_and_revokes_only_the_logged_out_token() {
+        let (server, listener, acceptor, client) = setup().await;
+        let address = listener.local_addr().unwrap();
+        let task = tokio::spawn(tunnel::serve_xray(
+            listener,
+            acceptor,
+            server.app.clone(),
+            None,
+        ));
+        timeout(Duration::from_secs(8), async {
+            let (mut same_user, status) = authenticate(&client, address, wire::VERSION, 'b').await;
+            assert_eq!(status, wire::OK);
+            let mut pending = Vec::new();
+            for _ in 0..127 {
+                let (stream, status) = authenticate(&client, address, wire::VERSION, 'a').await;
+                assert_eq!(status, wire::OK);
+                pending.push(stream);
+            }
+            assert_eq!(
+                authenticate(&client, address, wire::VERSION, 'b').await.1,
+                wire::UNAVAILABLE
+            );
+            let (mut other_user, status) = authenticate(&client, address, wire::VERSION, 'd').await;
+            assert_eq!(status, wire::OK);
+            // Leave one connection mid-target while the others wait for the target length.
+            pending[0].write_all(b"\0\x0c12").await.unwrap();
+            pending[0].flush().await.unwrap();
+            logout(&server, 'a').await;
+            for stream in &mut pending {
+                assert_closed(stream).await;
+            }
+            assert_eq!(
+                authenticate(&client, address, wire::VERSION, 'a').await.1,
+                wire::REJECTED
+            );
+            assert_eq!(
+                authenticate(&client, address, wire::VERSION, 'b').await.1,
+                wire::OK
+            );
+            for stream in [&mut other_user, &mut same_user] {
+                assert_eq!(target(stream, "127.0.0.1:80").await, wire::REJECTED);
+            }
+        })
+        .await
+        .unwrap();
+        task.abort();
+        server.task.abort();
+    }
+
+    #[tokio::test]
+    async fn xray_relays_one_stream_with_he_source_and_cancels_it_at_logout() {
+        let (server, listener, acceptor, client) = setup().await;
+        let address = listener.local_addr().unwrap();
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_address = upstream.local_addr().unwrap();
+        let config = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            config.path(),
+            "ipv6_prefix = '2001:470:abcd::1/128'\n[server]\nauth-token = 'test-secret'",
+        )
+        .unwrap();
+        let pool = Arc::new(tunnel::SourcePool::load(config.path()).unwrap());
+        let app = server.app.clone();
+        let task = tokio::spawn(async move {
+            for _ in 0..4 {
+                let (socket, peer) = listener.accept().await.unwrap();
+                let mut stream = acceptor.accept(socket).await.unwrap();
+                tunnel::xray_session(
+                    &mut stream,
+                    peer,
+                    &app,
+                    Some(pool.clone()),
+                    async |addresses, source| {
+                        assert_eq!(addresses, &["[2606:4700::1111]:443".parse().unwrap()]);
+                        assert_eq!(source, Some("2001:470:abcd::1".parse().unwrap()));
+                        TcpStream::connect(upstream_address).await
+                    },
+                )
+                .await
+                .unwrap();
+            }
+        });
+        timeout(Duration::from_secs(5), async {
+            let (health, status) = authenticate(&client, address, wire::VERSION, 'a').await;
+            assert_eq!(status, wire::OK);
+            drop(health);
+            for authority in ["[2001:470:abcd::1]:443", "[2606:4700::1111]:22"] {
+                let (mut stream, status) = authenticate(&client, address, wire::VERSION, 'a').await;
+                assert_eq!(status, wire::OK);
+                assert_eq!(target(&mut stream, authority).await, wire::REJECTED);
+            }
+            let (mut stream, status) = authenticate(&client, address, wire::VERSION, 'a').await;
+            assert_eq!(status, wire::OK);
+            assert_eq!(target(&mut stream, "[2606:4700::1111]:443").await, wire::OK);
+            let (mut upstream, _) = upstream.accept().await.unwrap();
+            stream.write_all(b"ping").await.unwrap();
+            stream.flush().await.unwrap();
+            let mut data = [0; 4];
+            upstream.read_exact(&mut data).await.unwrap();
+            assert_eq!(&data, b"ping");
+            upstream.write_all(b"pong").await.unwrap();
+            stream.read_exact(&mut data).await.unwrap();
+            assert_eq!(&data, b"pong");
+            logout(&server, 'a').await;
+            assert_closed(&mut stream).await;
+            assert_eq!(upstream.read(&mut data).await.unwrap(), 0);
+            task.await.unwrap();
+        })
+        .await
+        .unwrap();
+        server.task.abort();
+    }
+
+    #[tokio::test]
+    async fn xray_closes_authenticated_stream_at_expiry() {
+        let (server, listener, acceptor, client) = setup().await;
+        let address = listener.local_addr().unwrap();
+        let task = tokio::spawn(tunnel::serve_xray(
+            listener,
+            acceptor,
+            server.app.clone(),
+            None,
+        ));
+        server
+            .app
+            .db
+            .lock()
+            .await
+            .execute(
+                "UPDATE sessions SET expires_at = ?1 WHERE token_hash = ?2",
+                params![now() + 2, digest(&token('a'))],
+            )
+            .await
+            .unwrap();
+        timeout(Duration::from_secs(4), async {
+            let (mut stream, status) = authenticate(&client, address, wire::VERSION, 'a').await;
+            assert_eq!(status, wire::OK);
+            assert!(matches!(stream.read(&mut [0]).await, Ok(0) | Err(_)));
+            assert_eq!(
+                authenticate(&client, address, wire::VERSION, 'a').await.1,
+                wire::REJECTED
+            );
+        })
+        .await
+        .unwrap();
+        task.abort();
+        server.task.abort();
+    }
 }
 
 #[test]
