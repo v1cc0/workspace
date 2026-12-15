@@ -56,7 +56,10 @@
 //! Input accessory views (`inputAccessoryViewID`) belong over a software
 //! keyboard and have no meaning on the desktop: they are never shown.
 
+mod base64_fold;
 mod layout;
+
+pub use base64_fold::move_base64_cursor;
 
 use std::{
     cell::{Cell, RefCell},
@@ -75,7 +78,10 @@ use nsh_core::{
 };
 use rustc_hash::FxHashMap;
 
-use self::layout::{Layout, Style};
+use self::{
+    base64_fold::Base64Folds,
+    layout::{Layout, Style},
+};
 use crate::{
     input::{KeyEvent, Modifiers, PointerKind},
     keys::{
@@ -89,6 +95,13 @@ use crate::{
 
 /// The caret's width (points).
 const CARET_WIDTH: f32 = 1.0;
+const FOLD_BASE64_ID: &str = "gpui:fold-base64";
+
+/// Displays long Base64 payloads as one selectable marker, keeping the input value intact.
+pub fn fold_base64(input: nsh_core::element::Input) -> nsh_core::element::Input {
+    use nsh_core::element::Element;
+    input.native_id(FOLD_BASE64_ID)
+}
 
 /// How long the caret shows, and then hides, while it blinks (ms).
 const BLINK_MS: u64 = 530;
@@ -139,6 +152,8 @@ pub(crate) struct InputState {
     /// out).
     system: Option<Arc<TextSystem>>,
     model: RefCell<Model>,
+    fold_base64: Cell<bool>,
+    folds: RefCell<Base64Folds>,
     config: RefCell<InputConfig>,
     /// A configuration was applied (auto focus happens on the first).
     configured: Cell<bool>,
@@ -195,6 +210,8 @@ impl InputState {
             id,
             system,
             model: RefCell::default(),
+            fold_base64: Cell::new(false),
+            folds: RefCell::default(),
             config: RefCell::default(),
             configured: Cell::new(false),
             content: Cell::new(None),
@@ -233,6 +250,34 @@ impl InputState {
             .composition
             .as_ref()
             .is_some_and(|c| !c.text.is_empty())
+    }
+
+    fn refresh_folds(&self) {
+        if !self.fold_base64.get() && self.folds.borrow().is_empty() {
+            return;
+        }
+        let config = self.config.borrow();
+        *self.folds.borrow_mut() = if self.fold_base64.get() && config.multiline && !config.secure {
+            Base64Folds::new(self.model.borrow().text())
+        } else {
+            Base64Folds::default()
+        };
+    }
+
+    fn normalize_selection(&self) {
+        let folds = self.folds.borrow();
+        if folds.is_empty() {
+            return;
+        }
+        let mut model = self.model.borrow_mut();
+        let (start, end) = model.selection();
+        let (anchor, caret) = if model.caret() == start {
+            (end, start)
+        } else {
+            (start, end)
+        };
+        let (anchor, caret) = folds.selection(anchor, caret);
+        model.select(anchor, caret);
     }
 
     /// The text changed what it shows.
@@ -298,25 +343,35 @@ impl InputState {
         }
         let system = self.system.as_ref()?;
         let multiline = self.multiline();
-        let text: String = {
-            let model = self.model.borrow();
-            if self.secure() {
-                // UIKit's and Android's bullet.
-                "\u{2022}".repeat(model.display().chars().count())
-            } else {
-                model.display().into_owned()
-            }
-        };
         let width = self.size.get().0.max(1.0);
         let align = xalign(&self.config.borrow());
-        let layout = Rc::new(layout::layout(
-            system,
-            &text,
-            &self.style(),
-            multiline.then_some(width),
-            align,
-            None,
-        ));
+        let layout = {
+            let model = self.model.borrow();
+            let shown = model.display();
+            // UIKit's and Android's bullet.
+            let bullets = self
+                .secure()
+                .then(|| "\u{2022}".repeat(shown.chars().count()));
+            let text = bullets.as_deref().unwrap_or(&shown);
+            let composition = model
+                .composition
+                .as_ref()
+                .map(|c| (model.caret(), c.text.len()));
+            let folds = self.folds.borrow();
+            let folded = folds.project(text, composition);
+            let mut layout = layout::layout(
+                system,
+                &folded.text,
+                &self.style(),
+                multiline.then_some(width),
+                align,
+                None,
+            );
+            if !folds.is_empty() {
+                layout.remap_offsets(folded.utf16_offsets());
+            }
+            Rc::new(layout)
+        };
         if self.reveal_on_layout.replace(false) {
             self.reveal_in(&layout);
         }
@@ -401,6 +456,45 @@ impl InputState {
         let (ox, oy) = self.origin(&layout);
         let pos = layout.hit(x - ox, y - oy);
         self.model.borrow().text_at(pos, self.secure())
+    }
+
+    fn hit_fold(&self, x: f32, y: f32) -> Option<(usize, usize)> {
+        if self.folds.borrow().is_empty() {
+            return None;
+        }
+        let layout = self.layout()?;
+        let (ox, oy) = self.origin(&layout);
+        let (start, end) = layout.hit_fold(x - ox, y - oy)?;
+        let model = self.model.borrow();
+        Some((model.text_at(start, false), model.text_at(end, false)))
+    }
+
+    fn step(&self, model: &mut Model, unit: Unit, forward: bool, extend: bool) {
+        let folds = self.folds.borrow();
+        if folds.is_empty() || (!extend && model.has_selection() && unit == Unit::Char) {
+            model.step(unit, forward, extend);
+        } else {
+            let to = model.boundary(model.caret(), unit, forward);
+            model.move_to(folds.edge(to, forward), extend);
+        }
+    }
+
+    fn delete(&self, model: &mut Model, unit: Unit, forward: bool) -> bool {
+        let folds = self.folds.borrow();
+        if !folds.is_empty() && !model.has_selection() {
+            let caret = model.caret();
+            let to = if unit == Unit::Char && !forward {
+                // Backspace takes one code point. Only inspect this byte for an ASCII fold.
+                caret.saturating_sub(1)
+            } else {
+                model.boundary(caret, unit, forward)
+            };
+            let edge = folds.edge(to, forward);
+            if edge != to {
+                model.move_to(edge, true);
+            }
+        }
+        model.delete(unit, forward)
     }
 
     /// Scrolls so that the caret shows.
@@ -1204,6 +1298,13 @@ pub(crate) mod ime {
         (s.min(e), s.max(e))
     }
 
+    fn select_text_range(input: &InputState, range: &Range<usize>) {
+        let mut model = input.model.borrow_mut();
+        let (s, e) = text_range(&model, range);
+        let (s, e) = input.folds.borrow().selection(s, e);
+        model.select(s, e);
+    }
+
     /// `text_for_range`: nothing of a password.
     pub(crate) fn text_for_range(
         surface: &Surface,
@@ -1293,9 +1394,7 @@ pub(crate) mod ime {
         if composed {
             input.relayout();
         } else if let Some(range) = &range {
-            let mut model = input.model.borrow_mut();
-            let (s, e) = text_range(&model, range);
-            model.select(s, e);
+            select_text_range(&input, range);
         }
         // Control characters are keys (Return, Backspace, Tab, Escape),
         // handled (or not) as such.
@@ -1340,9 +1439,7 @@ pub(crate) mod ime {
         let starts = input.model.borrow().composition.is_none();
         if starts && !text.is_empty() {
             if let Some(range) = &range {
-                let mut model = input.model.borrow_mut();
-                let (s, e) = text_range(&model, range);
-                model.select(s, e);
+                select_text_range(&input, range);
             }
             if input.model.borrow().has_selection() {
                 let deleted = input.model.borrow_mut().delete(Unit::Char, false);
@@ -1425,11 +1522,7 @@ pub(crate) mod ime {
         if input.composing() {
             return;
         }
-        {
-            let mut model = input.model.borrow_mut();
-            let (s, e) = text_range(&model, &range);
-            model.select(s, e);
-        }
+        select_text_range(&input, &range);
         input.goal_x.set(None);
         after_edit(surface, &view, &input, false);
     }
@@ -1609,6 +1702,7 @@ fn report_composition(surface: &Surface, view: &NshView, input: &InputState) {
 /// the caret.
 fn after_edit(surface: &Surface, view: &NshView, input: &InputState, changed: bool) {
     if changed {
+        input.refresh_folds();
         input.relayout();
         let count = input.count.get() + 1;
         input.count.set(count);
@@ -1621,6 +1715,7 @@ fn after_edit(surface: &Surface, view: &NshView, input: &InputState, changed: bo
             EventPayload::Text { text, count },
         );
     }
+    input.normalize_selection();
     input.wake_caret();
     if changed && !input.multiline() {
         // Shape the new line when a draw, hit test or caret observer needs it.
@@ -1649,6 +1744,17 @@ fn insert(surface: &Surface, view: &NshView, input: &InputState, text: &str, typ
         key_press(surface, view, key_of(fit));
     }
     after_edit(surface, view, input, inserted.is_some());
+}
+
+/// Handles the note editor's context-menu paste and cut through the same model as typing.
+pub(crate) fn insert_folded_text(surface: &Surface, view: &NshView, text: &str) -> bool {
+    let Some(input) = input_of(view).filter(|input| input.fold_base64.get()) else {
+        return false;
+    };
+    if !input.composing() {
+        insert(surface, view, &input, text, false);
+    }
+    true
 }
 
 /// Return submitted the input (`blur`: and unfocuses it).
@@ -1689,6 +1795,17 @@ pub(crate) fn create(surface: &Rc<Surface>, view: &NshView) {
     view.state_mut().input = Some(input);
 }
 
+pub(crate) fn props_changed(view: &NshView) {
+    let Some(input) = input_of(view) else { return };
+    let fold_base64 = view.state().props.native_id.as_deref() == Some(FOLD_BASE64_ID);
+    if input.fold_base64.replace(fold_base64) != fold_base64 {
+        input.refresh_folds();
+        input.normalize_selection();
+        input.relayout();
+        view.changed();
+    }
+}
+
 /// `Input`.
 pub(crate) fn config(surface: &Rc<Surface>, view: &NshView, config: &InputConfig) {
     let Some(input) = input_of(view) else {
@@ -1714,8 +1831,18 @@ pub(crate) fn config(surface: &Rc<Surface>, view: &NshView, config: &InputConfig
             input.scroll.set(0.0);
         }
     }
-    let editable_changed = input.config.borrow().editable != config.editable;
+    let (editable_changed, fold_config_changed) = {
+        let old = input.config.borrow();
+        (
+            old.editable != config.editable,
+            old.multiline != config.multiline || old.secure != config.secure,
+        )
+    };
     *input.config.borrow_mut() = config.clone();
+    if fold_config_changed {
+        input.refresh_folds();
+        input.normalize_selection();
+    }
     if editable_changed && input.focused.get() {
         // The input handler comes or goes with the next frame.
         surface.invalidate();
@@ -1817,9 +1944,16 @@ fn set_value(view: &NshView, input: &InputState, text: &str, count: u32) {
         return;
     }
     input.model.borrow_mut().set_text(text);
+    input.refresh_folds();
+    input.normalize_selection();
     input.relayout();
     if input.focused.get() {
         input.reveal();
+    }
+    if input.fold_base64.get()
+        && let Some(surface) = surface_of(view)
+    {
+        report_selection(&surface, view, input);
     }
     view.changed();
 }
@@ -1916,6 +2050,7 @@ pub(crate) fn set_selection(view: &NshView, start: u32, end: u32) {
         let mut model = input.model.borrow_mut();
         let text = model.text();
         let (s, e) = (utf16_to_byte(text, start), utf16_to_byte(text, end));
+        let (s, e) = input.folds.borrow().selection(s, e);
         model.select(s, e);
     }
     input.goal_x.set(None);
@@ -1976,6 +2111,7 @@ pub(crate) fn pointer(surface: &Rc<Surface>, view: &NshView, event: &ItemPointer
                 input.model.borrow_mut().select(anchor, caret);
             }
             let at = input.hit(x, y);
+            let fold = (event.clicks == 2).then(|| input.hit_fold(x, y)).flatten();
             let secure = input.secure();
             let drag = {
                 let mut model = input.model.borrow_mut();
@@ -1988,7 +2124,7 @@ pub(crate) fn pointer(surface: &Rc<Surface>, view: &NshView, event: &ItemPointer
                     // A double click in a password selects it all: words
                     // would tell where its spaces are.
                     2 if !secure => {
-                        let (s, e) = model.word_at(at);
+                        let (s, e) = fold.unwrap_or_else(|| model.word_at(at));
                         model.select(s, e);
                         Drag::Word(s, e)
                     }
@@ -2013,6 +2149,11 @@ pub(crate) fn pointer(surface: &Rc<Surface>, view: &NshView, event: &ItemPointer
                 return false;
             };
             let at = input.hit(x, y);
+            let fold = if matches!(drag, Drag::Word(..)) {
+                input.hit_fold(x, y)
+            } else {
+                None
+            };
             {
                 let mut model = input.model.borrow_mut();
                 match drag {
@@ -2028,7 +2169,7 @@ pub(crate) fn pointer(surface: &Rc<Surface>, view: &NshView, event: &ItemPointer
                     Drag::Char => model.move_to(at, true),
                     Drag::Word(s, e) | Drag::Line(s, e) => {
                         let (ws, we) = match drag {
-                            Drag::Word(..) => model.word_at(at),
+                            Drag::Word(..) => fold.unwrap_or_else(|| model.word_at(at)),
                             _ if input.multiline() => model.line_at(at),
                             _ => (0, model.text().len()),
                         };
@@ -2315,7 +2456,7 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
         // except on macOS where Option moves by words.
         _ if (vk == VK_LEFT || vk == VK_RIGHT) && !edge && (!m.alt || mac) => {
             input.goal_x.set(None);
-            moved(&|model| model.step(unit, vk == VK_RIGHT, m.shift))
+            moved(&|model| input.step(model, unit, vk == VK_RIGHT, m.shift))
         }
         _ if vk == VK_HOME || vk == VK_END || edge => {
             input.goal_x.set(None);
@@ -2368,7 +2509,7 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
                     };
                     model.move_to(to, true);
                 }
-                (model.delete(unit, vk == VK_DELETE), empty)
+                (input.delete(&mut model, unit, vk == VK_DELETE), empty)
             };
             // Backspace in an empty field deletes nothing but is still a
             // key press.
@@ -2757,6 +2898,69 @@ mod tests {
         assert!(key(&surface, &copy));
         input.config.borrow_mut().secure = true;
         assert!(!key(&surface, &copy));
+        surface_stopped(surface.key());
+    }
+
+    #[test]
+    fn folded_base64_is_atomic_for_arrow_selection_delete_and_undo() {
+        let surface = Surface::new(nsh_engine::Environment::default());
+        let field = NshView::new(4, nsh_core::ViewKind::Input);
+        field.insert_before(&surface.root, None);
+        focus_for_test(&surface, &field);
+        let input = input_of(&field).unwrap();
+        input.config.borrow_mut().multiline = true;
+        field.state_mut().props.native_id = Some(FOLD_BASE64_ID.into());
+        props_changed(&field);
+
+        let payload = "aB3/".repeat(512);
+        let prefix = "图🙂 ![图](data:image/png;base64,";
+        let draft = format!("{prefix}{payload})\n正文");
+        let units = |pos| model::byte_to_utf16(&draft, pos);
+        let at = prefix.len();
+        let end = at + payload.len();
+        value(&field, &draft, 0);
+        set_selection(&field, units(at), units(at));
+        let press = |vk, shift| {
+            key(
+                &surface,
+                &KeyEvent {
+                    vk,
+                    down: true,
+                    repeat: false,
+                    modifiers: Modifiers {
+                        shift,
+                        ..Default::default()
+                    },
+                },
+            )
+        };
+        assert!(press(VK_RIGHT, true));
+        assert_eq!(input.model.borrow().selected(), payload);
+        assert!(press(VK_RIGHT, false));
+        assert_eq!(input.model.borrow().caret(), end);
+
+        assert!(press(VK_BACK, false));
+        assert_eq!(input.model.borrow().text(), format!("{prefix})\n正文"));
+        assert!(input.model.borrow_mut().undo());
+        after_edit(&surface, &field, &input, true);
+        assert_eq!(input.model.borrow().text(), draft);
+
+        set_selection(&field, units(at), units(at));
+        assert!(press(VK_DELETE, false));
+        assert_eq!(input.model.borrow().text(), format!("{prefix})\n正文"));
+        assert!(input.model.borrow_mut().undo());
+        after_edit(&surface, &field, &input, true);
+        set_selection(&field, units(end + 1), units(end + 1));
+        assert!(insert_folded_text(&surface, &field, " [题]"));
+        assert_eq!(
+            input.model.borrow().text(),
+            format!("{prefix}{payload}) [题]\n正文")
+        );
+
+        set_selection(&field, units(at), units(end));
+        assert_eq!(input.model.borrow().selected(), payload);
+        assert!(insert_folded_text(&surface, &field, ""));
+        assert_eq!(input.model.borrow().text(), format!("{prefix}) [题]\n正文"));
         surface_stopped(surface.key());
     }
 

@@ -100,6 +100,10 @@ impl Line {
         let i = self.stops.partition_point(|s| s.0 <= pos);
         self.stops.get(i.saturating_sub(1)).map_or(0.0, |s| s.1)
     }
+
+    fn ends_with_fold(&self) -> bool {
+        matches!(self.stops.as_slice(), [.., (start, _), (end, _)] if end - start > 2)
+    }
 }
 
 /// A laid-out text: at least one line.
@@ -142,16 +146,44 @@ impl Layout {
         (x, y + (height - shown) / 2.0, shown)
     }
 
-    /// The offset nearest to `(x, y)`.
-    pub(crate) fn hit(&self, x: f32, y: f32) -> u32 {
-        let i = self
-            .lines
+    /// Restores source UTF-16 offsets after shaping a folded projection.
+    pub(super) fn remap_offsets(&mut self, mut source_at: impl FnMut(u32) -> u32) {
+        for line in &mut self.lines {
+            for (offset, _) in &mut line.stops {
+                *offset = source_at(*offset);
+            }
+            line.start = line.stops[0].0;
+            line.end = line.stops.last().unwrap().0;
+        }
+    }
+
+    fn line_at(&self, y: f32) -> usize {
+        self.lines
             .iter()
             .position(|l| y < l.y + l.height)
-            .unwrap_or(self.lines.len() - 1);
+            .unwrap_or(self.lines.len() - 1)
+    }
+
+    /// A gap of more than two UTF-16 units between character stops is a fold.
+    pub(super) fn hit_fold(&self, x: f32, y: f32) -> Option<(u32, u32)> {
+        let line = &self.lines[self.line_at(y)];
+        if y < line.y || y >= line.y + line.height {
+            return None;
+        }
+        let x = x - line.x;
+        line.stops.windows(2).find_map(|pair| {
+            let [(start, left), (end, right)] = [pair[0], pair[1]];
+            (end - start > 2 && x >= left && x < right).then_some((start, end))
+        })
+    }
+
+    /// The offset nearest to `(x, y)`.
+    pub(crate) fn hit(&self, x: f32, y: f32) -> u32 {
+        let i = self.line_at(y);
         let l = &self.lines[i];
-        // A wrapped line's end is the next line's start: shown there.
-        let stops = if self.soft(i) && l.stops.len() > 1 {
+        // A wrapped line's end is the next line's start, except a folded
+        // marker still needs to be hittable on both sides.
+        let stops = if self.soft(i) && l.stops.len() > 1 && !l.ends_with_fold() {
             &l.stops[..l.stops.len() - 1]
         } else {
             &l.stops[..]
@@ -168,7 +200,7 @@ impl Layout {
     pub(crate) fn line_edges(&self, pos: u32) -> (u32, u32) {
         let i = self.line_of(pos);
         let l = &self.lines[i];
-        let end = if self.soft(i) && l.stops.len() > 1 {
+        let end = if self.soft(i) && l.stops.len() > 1 && !l.ends_with_fold() {
             l.stops[l.stops.len() - 2].0
         } else {
             l.end
@@ -498,6 +530,45 @@ mod tests {
         assert!(may_break_after('-', Some('b')));
         assert!(!may_break_after('a', Some('b')));
         assert!(!may_break_after(' ', Some(' ')));
+    }
+
+    #[test]
+    fn a_fold_at_a_soft_wrap_keeps_both_caret_stops() {
+        let mut layout = mono(&[("…", 0), (")", 1)]);
+        layout.remap_offsets(|offset| if offset == 0 { 0 } else { offset + 2047 });
+        assert_eq!(layout.hit(3.0, 10.0), 0);
+        assert_eq!(layout.hit(7.0, 10.0), 2048);
+        assert_eq!(layout.hit_fold(7.0, 10.0), Some((0, 2048)));
+        assert_eq!(layout.line_edges(0), (0, 2048));
+        assert_eq!(layout.lines[1].start, 2048);
+    }
+
+    #[test]
+    fn folded_base64_uses_one_visual_line_at_a_narrow_width() {
+        if cfg!(target_os = "macos") || !crate::text::tests::lists_fonts() {
+            return;
+        }
+        let source = format!("{}\n尾", "aB3/".repeat(512));
+        let folds = super::super::base64_fold::Base64Folds::new(&source);
+        let shown = folds.project(&source, None);
+        let system = crate::text::tests::system();
+        let style = Style {
+            font: gpui::font(crate::text::ui_family_for(&system)),
+            size: 14.0,
+            line_height: 20.0,
+            spacing: 0.0,
+        };
+        let mut layout = layout(&system, &shown.text, &style, Some(1.0), 0.0, None);
+        layout.remap_offsets(shown.utf16_offsets());
+        let end = source.find('\n').unwrap() as u32;
+        assert_eq!(layout.lines.len(), 2);
+        assert_eq!((layout.lines[0].start, layout.lines[0].end), (0, end));
+        assert_eq!(layout.lines[1].start, end + 1);
+        let width = layout.lines[0].width;
+        assert_eq!(layout.hit(width / 4.0, 10.0), 0);
+        assert_eq!(layout.hit(width * 0.75, 10.0), end);
+        assert_eq!(layout.hit_fold(width / 2.0, 10.0), Some((0, end)));
+        assert_eq!(layout.rects(0, end), vec![(0.0, 0.0, width, 20.0)]);
     }
 
     #[test]

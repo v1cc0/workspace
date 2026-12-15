@@ -356,6 +356,7 @@ impl Mounter {
                 let Some(view) = &self.get(*id) else { return };
                 view.state_mut().props = props.clone();
                 crate::input::props_changed(surface, view);
+                crate::text_input::props_changed(view);
                 crate::access::props_changed(view);
             }
             MountItem::LayoutAnimation(a) => self.layout_animation = Some(*a),
@@ -467,10 +468,12 @@ impl Mounter {
                     crate::selectable_view::select_in(surface, view);
                 }
             }
-            // Not carried out on this platform yet: the app's paste is lost,
-            // so say so.
-            Command::InsertText(_) => {
-                log::warn!("insertText is not supported on GPUI yet; nothing inserted")
+            Command::InsertText(text) => {
+                if !view
+                    .is_some_and(|view| crate::text_input::insert_folded_text(surface, view, text))
+                {
+                    log::warn!("insertText is not supported on this GPUI view; nothing inserted");
+                }
             }
             Command::ScrollTo { y, .. } if view.is_some_and(|v| v.kind() == ViewKind::Input) => {
                 crate::text_input::scroll_to(view.expect("an input"), *y);

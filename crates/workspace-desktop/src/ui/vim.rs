@@ -94,6 +94,15 @@ fn select(text: &str, at: usize, block: bool, selection: Stored<Selection>, edit
 }
 
 fn cursor(text: &str, at: usize, key: &str) -> usize {
+    #[cfg(all(feature = "gpui", any(target_os = "linux", target_os = "windows")))]
+    let target =
+        nsh_platform_gpui::move_base64_cursor(text, at, |shown, at| cursor_in_text(shown, at, key));
+    #[cfg(not(all(feature = "gpui", any(target_os = "linux", target_os = "windows"))))]
+    let target = cursor_in_text(text, at, key);
+    target
+}
+
+fn cursor_in_text(text: &str, at: usize, key: &str) -> usize {
     let start = text[..at].rfind('\n').map_or(0, |index| index + 1);
     let end = text[at..].find('\n').map_or(text.len(), |index| at + index);
     let column = || text[start..at].chars().count();
@@ -142,4 +151,22 @@ fn vim_moves_across_unicode_lines_without_splitting_characters() {
     assert_eq!(cursor(text, 3, "$"), 10);
     assert_eq!(cursor(text, 3, "0"), 0);
     assert_eq!(cursor(text, text.len(), "l"), text.len());
+}
+
+#[cfg(all(
+    test,
+    feature = "gpui",
+    any(target_os = "linux", target_os = "windows")
+))]
+#[test]
+fn vim_moves_across_a_fold_as_one_character() {
+    let payload = "aB3/".repeat(128);
+    let prefix = "![图](data:image/png;base64,";
+    let text = format!("{prefix}{payload})\n{}", "x".repeat(40));
+    let start = prefix.len();
+    let end = start + payload.len();
+    assert_eq!(cursor(&text, start, "l"), end);
+    assert_eq!(cursor(&text, end, "h"), start);
+    let below = cursor(&text, end, "j");
+    assert_eq!(cursor(&text, below, "k"), end);
 }

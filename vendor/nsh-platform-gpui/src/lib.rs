@@ -92,4 +92,5 @@ pub use crate::{
     chrome::titlebar_options,
     image::AssetBase,
     native::{ComponentContext, ComponentFactory, Components, NativeComponent},
+    text_input::{fold_base64, move_base64_cursor},
 };

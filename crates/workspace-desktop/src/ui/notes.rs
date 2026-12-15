@@ -380,6 +380,8 @@ pub(crate) fn notes(
                     .p(zoom.size(8.0))
                     .text_size(zoom.size(NOTE_TEXT_SIZE))
                     .font_family(nsh_core::element::FONT_MONO);
+                #[cfg(all(feature = "gpui", any(target_os = "linux", target_os = "windows")))]
+                let field = nsh_platform_gpui::fold_base64(field);
                 input_selection_menu(
                     field,
                     editor,
