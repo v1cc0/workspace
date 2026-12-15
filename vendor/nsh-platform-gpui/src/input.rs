@@ -1752,6 +1752,11 @@ pub(crate) fn takes_pointer(root: &NshView, x: f32, y: f32) -> bool {
     pick(root, x, y, true).is_some_and(|hit| hit.item.is_some() || hit.view.id() != root.id())
 }
 
+/// The topmost view at a point in root coordinates.
+pub(crate) fn pointer_view(root: &NshView, x: f32, y: f32) -> Option<nsh_core::NodeId> {
+    pick(root, x, y, true).map(|hit| hit.view.id())
+}
+
 /// A rectangle in root coordinates: x, y, width, height.
 type Area = (f32, f32, f32, f32);
 

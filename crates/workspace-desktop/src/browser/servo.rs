@@ -461,16 +461,22 @@ impl NativeComponent for Browser {
                 )
                 .on_mouse_move({
                     let input = input.clone();
+                    let context = self.context.clone();
                     move |event, _, _| {
-                        if let Some((x, y)) = input.point(event.position) {
+                        if (input.pressed.get() || context.is_pointer_target(event.position))
+                            && let Some((x, y)) = input.point(event.position)
+                        {
                             input.send(Command::MouseMove { x, y });
                         }
                     }
                 })
                 .on_mouse_down(gpui::MouseButton::Left, {
                     let input = input.clone();
+                    let context = self.context.clone();
                     move |event, window, app| {
-                        if let Some((x, y)) = input.point(event.position) {
+                        if context.is_pointer_target(event.position)
+                            && let Some((x, y)) = input.point(event.position)
+                        {
                             focus.focus(window, app);
                             input.send(Command::Focus { focused: true });
                             input.pressed.set(input.send(Command::MouseButton {
@@ -505,9 +511,12 @@ impl NativeComponent for Browser {
                 })
                 .on_scroll({
                     let input = input.clone();
+                    let context = self.context.clone();
                     let scale = self.scale;
                     move |event, _, app| {
-                        if let Some((x, y)) = input.point(event.position) {
+                        if context.is_pointer_target(event.position)
+                            && let Some((x, y)) = input.point(event.position)
+                        {
                             let delta = event.delta.pixel_delta(gpui::px(40.));
                             input.send(Command::Wheel {
                                 x,

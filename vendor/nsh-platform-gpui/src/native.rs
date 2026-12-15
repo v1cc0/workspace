@@ -226,6 +226,26 @@ impl ComponentContext {
             .set_component_size(self.id, Size::new(Points(width), Points(height)));
     }
 
+    /// Whether the point in window coordinates hits this component rather
+    /// than another NSH view above it. Call on the UI thread for interactive
+    /// components that return `false` from [`NativeComponent::takes_pointer`].
+    pub fn is_pointer_target(&self, position: gpui::Point<Pixels>) -> bool {
+        let Some(surface) = Surface::by_key(self.surface) else {
+            return false;
+        };
+        let Some(view) = surface.view(self.id) else {
+            return false;
+        };
+        let root = crate::window::root_of(&surface, &view);
+        let _in = crate::window::enter(&surface, (root != ROOT_ID).then_some(root));
+        let (ox, oy) = surface.origin.get();
+        crate::input::pointer_view(
+            &surface.input_root(),
+            position.x.as_f32() - ox,
+            position.y.as_f32() - oy,
+        ) == Some(self.id)
+    }
+
     /// What the component shows changed: the surface draws again, asking
     /// for its element (from any thread).
     pub fn redraw(&self) {
