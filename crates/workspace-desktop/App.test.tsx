@@ -118,6 +118,77 @@ test("short conversations start at the top and append each turn below the last",
   expect(app.texts()).not.toContain("GPT-6.2 Sol");
 });
 
+test("assistant draft grows to six lines and expands, collapses, and resets", async () => {
+  const app = await open(".", { width: 1100, height: 760, platform: "linux", reducedMotion: true });
+  const field = "id:assistant-input";
+  const panel = "id:assistant-panel";
+  const composer = "id:assistant-composer";
+  const handle = "id:assistant-resize-composer";
+  const height = () => app.layout(field)!.height;
+  const bottom = () => app.layout(composer)!.y + app.layout(composer)!.height;
+  const initial = height();
+  const composerBottom = bottom();
+  const near = (a: number, b: number) => Math.abs(a - b) < 2;
+
+  await app.type(field, "one\ntwo");
+  expect(near(height(), initial)).toBe(true);
+  await app.type(field, "\nthree");
+  await app.waitUntil(() => near(height(), initial + 20));
+  await app.type(field, "\nfour\nfive\nsix");
+  await app.waitUntil(() => near(height(), initial + 80));
+  expect(app.shows(handle)).toBe(false);
+  await app.type(field, "\nseven");
+  await app.waitFor("role:button[展开消息输入框]");
+  expect(near(height(), initial + 80)).toBe(true);
+
+  await app.press(handle);
+  await app.waitFor("role:button[收起消息输入框]");
+  await app.waitUntil(() => near(app.layout(composer)!.y - app.layout(panel)!.y, 40));
+  expect(height()).toBeGreaterThan(initial + 80);
+  expect(near(bottom(), composerBottom)).toBe(true);
+  expect(app.value(field)).toBe("one\ntwo\nthree\nfour\nfive\nsix\nseven");
+  await app.press(handle);
+  await app.waitUntil(() => near(height(), initial + 80));
+
+  await app.clear(field);
+  await app.waitUntil(() => !app.shows(handle) && near(height(), initial));
+  await app.paste(field, { text: "wrapped words ".repeat(75) });
+  await app.waitFor("role:button[展开消息输入框]");
+  await app.press(handle);
+  await app.waitFor("role:button[收起消息输入框]");
+  await app.clear(field);
+  await app.waitUntil(() => !app.shows(handle) && near(height(), initial));
+});
+
+test("assistant keeps three blank lines above the composer when the transcript fills", async () => {
+  const app = await open(".", { width: 1100, height: 760, platform: "linux", reducedMotion: true });
+  const field = "id:assistant-input";
+  const send = "id:assistant-send";
+  const handle = "id:assistant-resize-composer";
+  const initial = app.layout(field)!.height;
+  const tallPrompt = Array.from({ length: 40 }, (_, index) => `聊天内容 ${index}`).join("\n");
+  await app.paste(field, { text: tallPrompt });
+  await app.waitFor(handle);
+  await app.press(handle);
+  await app.waitFor("role:button[收起消息输入框]");
+  await app.press(send);
+  await app.waitUntil(() => !app.shows(handle) && Math.abs(app.layout(field)!.height - initial) < 2);
+  await app.waitUntil(() => !app.enabled(send));
+
+  const lastPrompt = "最后一条聊天消息";
+  await app.type(field, lastPrompt);
+  await app.press(send);
+  await app.waitFor(`text:${lastPrompt}`);
+  await app.waitUntil(() => {
+    const thread = app.layout("id:assistant-thread")!;
+    const message = app.layout(`text:${lastPrompt}`);
+    return message != null && message.y >= thread.y && message.y + message.height <= thread.y + thread.height + 1;
+  });
+  const thread = app.layout("id:assistant-thread")!;
+  const composer = app.layout("id:assistant-composer")!;
+  expect(composer.y - thread.y - thread.height).toBeGreaterThanOrEqual(59);
+});
+
 test("image generation opens all six ratios without sending", async () => {
   const app = await open(".", { width: 800, height: 600, platform: "linux", reducedMotion: true });
   await app.type("id:assistant-input", "一只猫");

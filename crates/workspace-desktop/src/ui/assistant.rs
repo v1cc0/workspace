@@ -31,6 +31,10 @@ use crate::{
 const MIN_EDITOR: f32 = 216.0;
 const MIN_CHAT: f32 = 280.0;
 const PANEL_SLIDE_PT: f32 = 16.0;
+const COMPOSER_LINE: f32 = 20.0;
+const COMPOSER_PAD: f32 = 6.0;
+const COMPOSER_MIN_LINES: f32 = 2.0;
+const COMPOSER_MAX_LINES: f32 = 6.0;
 // shortcut: send the latest 12 completed turns, revisit if longer conversations need a summary.
 const CONTEXT_TURNS: usize = workspace_protocol::model::HISTORY_TURNS;
 
@@ -475,6 +479,36 @@ fn chat(
     });
     let input = element_ref();
     let input_selection = stored(nsh_core::element::Selection::default());
+    let content_height = signal(0.0_f32);
+    let line_height = move || COMPOSER_LINE * zoom.factor() * font_scale();
+    let input_height = move |lines: f32| lines * line_height() + 2.0 * COMPOSER_PAD * zoom.factor();
+    let min_input_height = move || px(input_height(COMPOSER_MIN_LINES));
+    let draft_lines = computed(move || {
+        if draft.with(String::is_empty) {
+            0.0
+        } else {
+            (content_height.get() / line_height()).round()
+        }
+    });
+    let draft_overflows = move || draft_lines.get() > COMPOSER_MAX_LINES;
+    let composer_expanded = signal(false);
+    let composer_open = move || composer_expanded.get() && draft_overflows();
+    let resize_handle = element_ref();
+    let resize_focused = stored(false);
+    resize_handle.on_focus_in(move || {
+        resize_focused.replace(true);
+    });
+    resize_handle.on_focus_out(move || {
+        resize_focused.replace(false);
+    });
+    effect(move || {
+        if !draft_overflows() {
+            if resize_focused.get() {
+                input.focus();
+            }
+            composer_expanded.set(false);
+        }
+    });
     let at_end = signal(true);
     let follow = move || {
         if at_end.get_untracked() {
@@ -1015,9 +1049,12 @@ fn chat(
         .min_h_0()
         .min_w_0()
         .pl(zoom.size(12.0))
+        .group()
+        .gap(move || px(if composer_open() { 2.0 } else { 3.0 } * line_height()))
         .child(
             list(move || turns.with(Vec::len), row)
                 .estimated_item_size(px(124.0))
+                .follow_end(px(32.0))
                 .test_id("assistant-thread")
                 .label("助手对话")
                 .focusable(true)
@@ -1030,14 +1067,18 @@ fn chat(
                     );
                 })
                 .min_h_0()
-                .flex_1(),
+                .flex_1()
+                .style_when(composer_open, |s| s.invisible().flex_grow(0.0)),
         )
         .child(
             view()
                 .test_id("assistant-composer")
-                .flex_shrink_0()
+                .min_h_0()
+                .flex_shrink(1.0)
+                .style_when(composer_open, |s| s.flex_1())
                 .border_b(px(2.0))
                 .border_b_color(AdaptiveColor::TRANSPARENT)
+                .group_hover(|s| s.border_b_color(active_underline))
                 .focus_within(|s| s.border_b_color(active_underline))
                 .p(zoom.size(4.0))
                 .child(when(
@@ -1092,6 +1133,32 @@ fn chat(
                             .text_color(move || theme().muted_foreground)
                     },
                 ))
+                .child(when(draft_overflows, move || {
+                    let label = move || if composer_open() { "收起消息输入框" } else { "展开消息输入框" };
+                    nsh_base::button()
+                        .test_id("assistant-resize-composer")
+                        .element_ref(&resize_handle)
+                        .accessibility_label(move || Some(label().into()))
+                        .expanded(move || Some(composer_open()))
+                        .on_press(move || composer_expanded.update(|open| *open = !*open))
+                        .self_center()
+                        .w(zoom.size(44.0))
+                        .h(zoom.size(20.0))
+                        .flex_shrink_0()
+                        .items_center()
+                        .justify_center()
+                        .rounded(move || px(theme().radius.0 * zoom.factor()))
+                        .text_color(move || theme().muted_foreground)
+                        .hover(|s| s.bg(move || theme().accent))
+                        .active(|s| s.bg(move || theme().input))
+                        .transition_colors()
+                        .duration(duration)
+                        .ease_out()
+                        .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
+                        .child(icon(IconName::ChevronUp).size(zoom.size(16.0)).rotate(move || {
+                            Radians(if composer_open() { std::f32::consts::PI } else { 0.0 })
+                        }))
+                }))
                 .child(
                     input_selection_menu(text_input()
                         .element_ref(&input)
@@ -1106,16 +1173,27 @@ fn chat(
                         .on_submit(move |_: &str| send(SendMode::Chat))
                         .max_length(assistant::PROMPT_LIMIT)
                         .bg(move || theme().background)
-                        .p(zoom.size(6.0))
-                        // Keep room for the transcript when the toolbar wraps at high zoom.
-                        .h(move || px((56.0 * zoom.factor()).min(72.0)))
+                        .p(zoom.size(COMPOSER_PAD))
+                        .line_height(move || nsh_core::LineHeight::from(px(COMPOSER_LINE * zoom.factor())))
+                        .on_content_size_change(move |size: &Size<Points>| content_height.set(size.height.0))
+                        .h(move || {
+                            let lines = draft_lines.get().clamp(COMPOSER_MIN_LINES, COMPOSER_MAX_LINES);
+                            px(input_height(lines))
+                        })
+                        .min_h(min_input_height)
+                        .flex_shrink(1.0)
+                        .style_when(composer_open, |s| s.flex_1())
                         .text_size(zoom.size(14.0)),
-                        input, move || draft.get_untracked(), input_selection, || false, notes),
+                        input, move || draft.get_untracked(), input_selection, || false, notes)
+                        .min_h(min_input_height)
+                        .flex_shrink(1.0)
+                        .style_when(composer_open, |s| s.flex_1()),
                 )
                 .child(
                     view()
                         .flex_row()
                         .flex_wrap()
+                        .flex_shrink_0()
                         .justify_end()
                         .gap(px(4.0))
                         .child(when(
