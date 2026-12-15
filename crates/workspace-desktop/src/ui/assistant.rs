@@ -482,7 +482,6 @@ fn chat(
     let content_height = signal(0.0_f32);
     let line_height = move || COMPOSER_LINE * zoom.factor() * font_scale();
     let input_height = move |lines: f32| lines * line_height() + 2.0 * COMPOSER_PAD * zoom.factor();
-    let min_input_height = move || px(input_height(COMPOSER_MIN_LINES));
     let draft_lines = computed(move || {
         if draft.with(String::is_empty) {
             0.0
@@ -1050,7 +1049,6 @@ fn chat(
         .min_w_0()
         .pl(zoom.size(12.0))
         .group()
-        .gap(move || px(if composer_open() { 2.0 } else { 3.0 } * line_height()))
         .child(
             list(move || turns.with(Vec::len), row)
                 .estimated_item_size(px(124.0))
@@ -1069,6 +1067,13 @@ fn chat(
                 .min_h_0()
                 .flex_1()
                 .style_when(composer_open, |s| s.invisible().flex_grow(0.0)),
+        )
+        // Release space only when the transcript has no visible rows left.
+        .child(
+            view()
+                .h(move || px(if composer_open() { 2.0 } else { 3.0 } * line_height()))
+                .min_h_0()
+                .flex_shrink(1.0),
         )
         .child(
             view()
@@ -1180,12 +1185,12 @@ fn chat(
                             let lines = draft_lines.get().clamp(COMPOSER_MIN_LINES, COMPOSER_MAX_LINES);
                             px(input_height(lines))
                         })
-                        .min_h(min_input_height)
+                        .min_h_0()
                         .flex_shrink(1.0)
                         .style_when(composer_open, |s| s.flex_1())
                         .text_size(zoom.size(14.0)),
                         input, move || draft.get_untracked(), input_selection, || false, notes)
-                        .min_h(min_input_height)
+                        .min_h_0()
                         .flex_shrink(1.0)
                         .style_when(composer_open, |s| s.flex_1()),
                 )

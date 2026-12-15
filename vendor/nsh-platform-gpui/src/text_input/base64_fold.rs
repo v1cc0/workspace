@@ -12,11 +12,16 @@ impl Base64Folds {
         let mut offset = 0;
         for line in text.split_inclusive('\n') {
             let bare = line.trim();
-            let bare_len = payload_len(bare);
-            // shortcut: only whole-line bare Base64 is recognized. Use a parser if multiline payloads are needed.
-            if bare_len >= MIN_PAYLOAD_LEN && bare_len == bare.len() && bare_base64(bare) {
-                let start = offset + line.len() - line.trim_start().len();
-                ranges.push(start..start + bare_len);
+            let start = offset + line.len() - line.trim_start().len();
+            if ranges.last().is_some_and(|r: &Range<usize>| start < r.end) {
+                offset += line.len();
+                continue;
+            }
+            if bare.len() >= 64 && payload_len(bare) == bare.len() && bare_base64(bare) {
+                let end = payload_end(text, start, bare.len());
+                if end - start >= MIN_PAYLOAD_LEN {
+                    ranges.push(start..end);
+                }
             } else {
                 let mut from = 0;
                 for (semi, _) in line.match_indices(';') {
@@ -38,9 +43,9 @@ impl Base64Folds {
                     {
                         continue;
                     }
-                    let len = payload_len(&line[start..]);
-                    if len >= MIN_PAYLOAD_LEN {
-                        ranges.push(offset + start..offset + start + len);
+                    let end = payload_end(text, offset + start, payload_len(&line[start..]));
+                    if end - (offset + start) >= MIN_PAYLOAD_LEN {
+                        ranges.push(offset + start..end);
                     }
                 }
             }
@@ -113,6 +118,36 @@ impl Base64Folds {
         }
         projection
     }
+}
+
+// Keep fixed-width Base64 blocks together without swallowing a short line of prose.
+fn payload_end(text: &str, start: usize, width: usize) -> usize {
+    let mut end = start + width;
+    if !matches!(width, 64 | 76) {
+        return end;
+    }
+    while !text[..end].ends_with('=') {
+        let rest = &text[end..];
+        let Some(next) = rest
+            .strip_prefix("\r\n")
+            .or_else(|| rest.strip_prefix('\n'))
+        else {
+            break;
+        };
+        let len = payload_len(next);
+        let chunk = &next[..len];
+        let tail = &next[len..];
+        if len == 0
+            || len > width
+            || !bare_base64(chunk)
+            || (len < width && !tail.starts_with(')') && !chunk.ends_with('='))
+            || (!tail.is_empty() && !tail.starts_with([')', '\r', '\n']))
+        {
+            break;
+        }
+        end = text.len() - tail.len();
+    }
+    end
 }
 
 fn payload_len(text: &str) -> usize {
@@ -212,6 +247,22 @@ mod tests {
         assert_eq!(projected.text, source.replace(&payload, "…"));
         for fold in folds.0 {
             assert_eq!(&source[fold], payload);
+        }
+    }
+
+    #[test]
+    fn wrapped_payload_stops_before_the_next_editable_line() {
+        for width in [64, 76] {
+            let row = "ab3/".repeat(width / 4);
+            let data = format!("{row}\r\n{row}\r\n{row}\r\nYQ==");
+            let original = format!("![a](data:image/png;base64,{data})\n{data}\nNext");
+            let folds = Base64Folds::new(&original);
+            assert_eq!(
+                folds.project(&original, None).text,
+                original.replace(&data, "…")
+            );
+            let raw = format!("{row}\n{row}\nNext");
+            assert_eq!(Base64Folds::new(&raw).project(&raw, None).text, "…\nNext");
         }
     }
 

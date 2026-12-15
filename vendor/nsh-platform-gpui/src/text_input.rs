@@ -103,7 +103,7 @@ const FOLD_BASE64_ID: &str = "gpui:fold-base64";
 
 /// Displays long Base64 payloads as one selectable marker, keeping the input value intact.
 pub fn fold_base64(input: nsh_core::element::Input) -> nsh_core::element::Input {
-    use nsh_core::element::Element;
+    use nsh_core::element::Interactive;
     input.native_id(FOLD_BASE64_ID)
 }
 

@@ -497,6 +497,15 @@ test("Ctrl zoom is bounded and resets while the editor has focus", async () => {
     expect(action.x).toBeGreaterThanOrEqual(composer.x);
     expect(action.x + action.width).toBeLessThanOrEqual(composer.x + composer.width);
   }
+  await app.paste("id:assistant-input", { text: "1\n2\n3\n4\n5\n6\n7" });
+  await app.waitFor("id:assistant-resize-composer");
+  for (const expanded of [false, true]) {
+    if (expanded) await app.press("id:assistant-resize-composer");
+    const send = app.layout("id:assistant-send")!;
+    expect(send.y + send.height).toBeLessThan(statusY);
+    expect(app.layout("id:assistant-input")!.height).toBeGreaterThan(40);
+  }
+  await app.clear("id:assistant-input");
   await app.keyboard.press("alt+2");
   const addressField = "id:browser-address";
   await app.waitFor(addressField);
