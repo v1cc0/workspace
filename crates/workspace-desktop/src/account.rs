@@ -433,14 +433,16 @@ impl Account {
             return;
         }
         let task = spawn(async move {
-            if let Ok(connection) = network(async move {
+            match network(async move {
                 api.remember(&token, &profile).await?;
                 let transport = transport.ok_or(Error::TunnelUnavailable)?;
                 tunnel::connect(api.notes_scope(profile.id), token, transport).await
             })
             .await
             {
-                tunnel::install(Some(connection));
+                Ok(connection) => tunnel::install(Some(connection)),
+                Err(Error::Unauthorized | Error::TunnelUnavailable) => tunnel::install(None),
+                Err(_) => {}
             }
             self.tunnel_task.replace(None);
         });

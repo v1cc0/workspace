@@ -70,6 +70,64 @@ impl WebViewDelegate for Delegate {
     }
 }
 
+#[cfg(windows)]
+async fn open_relay(name: &str) -> io::Result<tokio::net::windows::named_pipe::NamedPipeClient> {
+    use tokio::net::windows::named_pipe::ClientOptions;
+    let pipe = format!(r"\\.\pipe\{name}");
+    for _ in 0..50 {
+        match ClientOptions::new().open(&pipe) {
+            Err(e) if e.raw_os_error() == Some(231) => {
+                // The parent is creating the next instance after a concurrent CONNECT.
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            result => return result,
+        }
+    }
+    Err(io::Error::other("cloud proxy busy"))
+}
+
+#[cfg(any(target_os = "linux", windows))]
+fn cloud_proxy(password: &str, #[cfg(windows)] name: String) -> io::Result<String> {
+    use tokio::{io::copy_bidirectional, net::TcpListener, task::JoinSet};
+
+    if password.len() != 64 || !password.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(io::Error::other("invalid cloud proxy configuration"));
+    }
+    // Servo expects a TCP proxy. Only the private IPC channel leaves the sandbox.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    listener.set_nonblocking(true)?;
+    let address = listener.local_addr()?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .enable_time()
+        .build()?;
+    let listener = {
+        let _guard = runtime.enter();
+        TcpListener::from_std(listener)?
+    };
+    std::thread::spawn(move || {
+        runtime.block_on(async move {
+            let mut streams = JoinSet::new();
+            while let Ok((mut socket, _)) = listener.accept().await {
+                while streams.try_join_next().is_some() {}
+                if streams.len() < 128 {
+                    #[cfg(windows)]
+                    let name = name.clone();
+                    streams.spawn(async move {
+                        #[cfg(windows)]
+                        let mut relay = open_relay(&name).await?;
+                        #[cfg(target_os = "linux")]
+                        let mut relay =
+                            tokio::net::UnixStream::connect("/run/workspace-proxy.sock").await?;
+                        copy_bidirectional(&mut socket, &mut relay).await
+                    });
+                }
+            }
+        })
+    });
+    Ok(format!("http://workspace:{password}@{address}"))
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (commands_tx, commands) = mpsc::sync_channel(32);
     let (wake, events) = mpsc::sync_channel(1);
@@ -84,6 +142,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
+    #[cfg(windows)]
+    let cloud = std::env::args()
+        .nth(1)
+        .filter(|name| name.starts_with("Workspace.Servo."));
+    #[cfg(not(windows))]
+    let cloud = std::env::var_os("WORKSPACE_SERVO_CLOUD");
+    let proxy = if let Some(_channel) = cloud {
+        #[cfg(any(target_os = "linux", windows))]
+        {
+            let Command::Cloud { password } = commands.recv()? else {
+                return Err("missing cloud proxy configuration".into());
+            };
+            cloud_proxy(
+                &password,
+                #[cfg(windows)]
+                _channel,
+            )?
+        }
+        #[cfg(not(any(target_os = "linux", windows)))]
+        return Err("cloud isolation unavailable".into());
+    } else {
+        String::new()
+    };
     // Give the WebView its first URL at construction, before it starts a blank navigation.
     let Ok(Command::Resize(mut viewport)) = commands.recv() else {
         return Ok(());
@@ -96,7 +177,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if !wire::is_web_url(&url) {
                     return Err("invalid initial Servo URL".into());
                 }
-                return run(viewport, url, commands, events, Waker(wake));
+                return run(viewport, url, commands, events, Waker(wake), proxy);
             }
             _ => {}
         }
@@ -126,6 +207,7 @@ fn run(
     commands: Receiver<Command>,
     events: Receiver<()>,
     waker: Waker,
+    proxy: String,
 ) -> Result<(), Box<dyn std::error::Error>> {
     if frame_len(viewport.width, viewport.height).is_none() {
         return Err("invalid Servo viewport".into());
@@ -138,8 +220,8 @@ fn run(
         .make_current()
         .map_err(|error| format!("activate Servo renderer: {error:?}"))?;
     let prefs = Preferences {
-        network_http_proxy_uri: String::new(),
-        network_https_proxy_uri: String::new(),
+        network_http_proxy_uri: proxy.clone(),
+        network_https_proxy_uri: proxy,
         network_http_no_proxy: String::new(),
         ..Preferences::default()
     };
@@ -193,7 +275,7 @@ fn apply(webview: &WebView, current: &mut Viewport, command: Command) {
             *current = viewport;
             webview.resize(PhysicalSize::new(viewport.width, viewport.height));
         }
-        Command::Resize(_) => {}
+        Command::Cloud { .. } | Command::Resize(_) => {}
         Command::Navigate { url } => {
             if let Ok(url) = Url::parse(&url)
                 && wire::is_web_url(&url)

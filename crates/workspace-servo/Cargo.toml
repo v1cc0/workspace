@@ -16,7 +16,12 @@ workspace-protocol = { path = "../workspace-protocol" }
 [target.'cfg(windows)'.dependencies]
 servo = { version = "=0.9.0", default-features = false, features = ["no-wgl"] }
 
+[target.'cfg(any(target_os = "linux", windows))'.dependencies]
+tokio = { version = "1", features = ["io-util", "net", "rt", "sync", "time"] }
+
 [patch.crates-io]
+# Use the HTTP CONNECT policy for WebSockets too, until Servo supports it upstream.
+servo-net = { path = "../../vendor/servo-net" }
 # shortcut: remove when xml5ever ships the duplicate xmlns fix.
 xml5ever = { path = "../../vendor/xml5ever" }
 

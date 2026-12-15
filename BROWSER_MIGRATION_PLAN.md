@@ -6,13 +6,13 @@ Linux Wayland 和 Windows 11 x64 的受控页面已验证同窗显示、网页�
 
 ## 云端浏览
 
-默认选择云端并显示暂不可用。只有用户选择本机网络时，Servo 才能直接访问网页。切回云端必须关闭本机进程。登录、笔记同步和外链图片保留各自的网络路径。
+云端模式下，Servo 的 HTTP、HTTPS、WS 和 WSS 请求经过隔离环境内的回环代理。Linux 通过只挂载给该进程的 Unix 套接字连接主程序。Windows 使用无网络能力的 AppContainer 和私有命名管道。主程序验证当前浏览进程的代理凭据，经已认证的 QUIC 隧道发送目标主机名与端口。服务端解析域名，限制目的地址和端口。Workspace 登录令牌留在主程序。
 
-Servo 0.9.0 的 HTTP(S) 代理支持带认证的 CONNECT，但 WebSocket 加载器会直接建立 TCP 连接。启用云端前需要在两个平台完成以下验收。
+[servo-net](vendor/servo-net) 来自 crates.io 的 0.9.0 版，保留 MPL-2.0 源文件头。修改限定在 `connector.rs` 和 `websocket_loader.rs`，修正普通 HTTP 的默认 CONNECT 端口，让 WebSocket 共用代理连接器。升级 Servo 时复测这两项。
 
-1. 限制浏览器子进程出站，验证认证代理和 QUIC 出口。使用可直连的受控源站覆盖 HTTP、HTTPS、重定向、子资源、fetch、WS 和 WSS，确认没有旁路请求。
-2. 验证代理认证失败、隧道中断、代理退出、注销和更换会话。各场景均应停止云端浏览，不得回退到本机直连。单独验证 DNS、WebRTC、本机地址和外部协议。
-3. 验证切换网络后旧页面和登录状态不被复用。检查退出后无残留子进程。
+- 先构建 Servo。在 Linux 仓库根目录运行 `cargo test -p nsh-app-workspace --lib browser:: -- --ignored --nocapture`。Windows 在交互桌面运行同一测试，需将 Servo 和 ANGLE 放在测试可执行文件旁。测试使用临时证书、本地 QUIC 和合成网页，覆盖重定向、子资源、fetch、WS 升级、HTTPS 和 WSS 的 TLS 握手起始、断线恢复与会话更换。
+- Linux 补充验收使用隔离的临时根证书，验证 HTTPS 加载和 WS、WSS 收发。窗口测试检查断网期间的页面点击和恢复后的刷新。切换网络使用不同进程，云端页面不得自动在本机重发。
+- 发布前继续验证实际部署的服务器、WebRTC、外部协议、系统权限限制和目标站点登录。服务端出口检查和笔记外链图片测试独立运行。
 
 ## 页面与安装
 

@@ -2,7 +2,7 @@ use nsh_core::{JsonValue, prelude::*};
 use nsh_shadcn::IconName;
 use workspace_protocol::servo::normalize_url;
 
-use super::servo::LOCAL_BROWSER;
+use super::servo::{BROWSER, Route};
 use crate::ui::{
     Diagnostic, Feedback, Zoom, action_button, browser_address, browser_network_action,
     external_browser_error, menu_action_icon,
@@ -13,6 +13,14 @@ enum PageStatus {
     Idle,
     Loading,
     Failed(Diagnostic),
+}
+
+fn cloud_status() -> (u64, bool) {
+    if let Ok(state) = crate::tunnel::browser_state() {
+        let (id, connection) = state.browser_snapshot();
+        return (id, connection.is_some());
+    }
+    (0, false)
 }
 
 pub(crate) fn browser_view(
@@ -37,20 +45,51 @@ pub(crate) fn browser_view(
         }
     });
     let address = signal(String::new());
-    let navigation = signal((String::new(), 0_u64));
+    let navigation = signal((String::new(), 0_u64, Route::Cloud(0)));
+    let loaded_url = stored(None::<String>);
     let page = signal(PageStatus::Idle);
-    // Cloud browsing is disabled until Servo's outbound traffic is constrained to the tunnel.
     let local = signal(false);
+    let cloud = signal(cloud_status());
+    let available = move || local.get() || cloud.get().1;
     let history = signal((false, false));
     let back = signal(0_i64);
     let forward = signal(0_i64);
     let reload = signal(0_i64);
-    let loaded_url = stored(None::<String>);
+    let reset = move || {
+        history.set((false, false));
+        back.set(0);
+        forward.set(0);
+        reload.set(0);
+        loaded_url.replace(None);
+        navigation.set((String::new(), 0, Route::Cloud(0)));
+        page.set(PageStatus::Idle);
+    };
+    set_interval(std::time::Duration::from_secs(1), move || {
+        let current = cloud_status();
+        let previous = cloud.get_untracked();
+        if current != previous {
+            batch(|| {
+                if current.0 != previous.0 && !local.get_untracked() {
+                    reset();
+                    address.set(String::new());
+                }
+                cloud.set(current);
+            });
+        }
+    });
 
     let feedback = move || {
         let page = page.get();
-        let message = if !local.get() {
+        let message = if !local.get() && !cloud.get().1 && !navigation.get().0.is_empty() {
+            "云端网络已断开，页面已保留。重连后可刷新。"
+        } else if !available() {
             "Servo 云端网络暂不可用。可在「浏览」菜单切换到本机网络。"
+        } else if !local.get() {
+            if page == PageStatus::Loading {
+                "云端网络 · 正在加载网页…"
+            } else {
+                "正在使用云端网络"
+            }
         } else if page == PageStatus::Loading {
             "本机网络 · 正在加载网页…"
         } else {
@@ -75,13 +114,19 @@ pub(crate) fn browser_view(
     });
 
     let navigate = move |value: &str| {
-        if !local.get_untracked() {
-            return;
-        }
+        let route = if local.get_untracked() {
+            Route::Local
+        } else {
+            let status = cloud_status();
+            if !status.1 || status.0 != cloud.get_untracked().0 {
+                return;
+            }
+            Route::Cloud(status.0)
+        };
         if let Some(url) = normalize_url(value) {
-            loaded_url.replace(None);
             address.set(url.clone());
-            navigation.update(|entry| *entry = (url, entry.1.wrapping_add(1)));
+            loaded_url.replace(None);
+            navigation.update(|entry| *entry = (url, entry.1.wrapping_add(1), route));
             page.set(PageStatus::Loading);
         } else {
             page.set(PageStatus::Failed(Diagnostic::new(
@@ -94,27 +139,13 @@ pub(crate) fn browser_view(
 
     let network_action = browser_network_action(local, move || {
         let use_local = !local.get_untracked();
-        let url = loaded_url
-            .get()
-            .unwrap_or_else(|| navigation.get_untracked().0);
+        let reopen = loaded_url.get().filter(|_| !use_local && cloud_status().1);
         batch(|| {
-            history.set((false, false));
-            back.set(0);
-            forward.set(0);
-            reload.set(0);
-            loaded_url.replace(None);
+            reset();
             local.set(use_local);
-            let load = use_local && !url.is_empty();
-            if !url.is_empty() {
-                address.set(url.clone());
+            if let Some(url) = reopen {
+                navigate(&url);
             }
-            // Remember the page to reopen when the user switches back to local browsing.
-            navigation.set((url, 0));
-            page.set(if load {
-                PageStatus::Loading
-            } else {
-                PageStatus::Idle
-            });
         });
     });
     let owner = Owner::current();
@@ -152,7 +183,7 @@ pub(crate) fn browser_view(
             site,
             move || site,
             IconName::Bookmark,
-            move || !local.get(),
+            move || !available(),
             move || navigate(url),
         )
     });
@@ -171,7 +202,7 @@ pub(crate) fn browser_view(
                         "browser-back",
                         || "后退",
                         false,
-                        move || !local.get() || !history.get().0,
+                        move || !available() || !history.get().0,
                         move || back.update(|value| *value += 1),
                     )
                     .icon(Some(IconName::ArrowLeft)),
@@ -181,7 +212,7 @@ pub(crate) fn browser_view(
                         "browser-forward",
                         || "前进",
                         false,
-                        move || !local.get() || !history.get().1,
+                        move || !available() || !history.get().1,
                         move || forward.update(|value| *value += 1),
                     )
                     .icon(Some(IconName::ArrowRight)),
@@ -191,7 +222,7 @@ pub(crate) fn browser_view(
                         "browser-reload",
                         || "刷新",
                         false,
-                        move || !local.get() || navigation.get().0.is_empty(),
+                        move || !available() || navigation.get().0.is_empty(),
                         move || reload.update(|value| *value += 1),
                     )
                     .icon(Some(IconName::RefreshCw)),
@@ -214,31 +245,31 @@ pub(crate) fn browser_view(
                             "browser-open",
                             || "打开",
                             true,
-                            move || !local.get(),
+                            move || !available(),
                             move || navigate(&address.get_untracked()),
                         )),
                 ),
         )
         .child(when(
-            move || local.get() && !navigation.get().0.is_empty(),
+            move || !navigation.get().0.is_empty(),
             move || {
-                native(LOCAL_BROWSER)
+                native(BROWSER)
                     .flex_1()
                     .min_h_0()
                     .label("网页")
                     .prop("src", move || {
-                        let (url, revision) = navigation.get();
-                        if !local.get() || url.is_empty() {
+                        let (url, revision, route) = navigation.get();
+                        if url.is_empty() {
                             return JsonValue::Null;
                         }
-                        serde_json::json!([url, revision])
+                        serde_json::json!([url, revision, route])
                     })
                     .prop("zoom", move || JsonValue::from(f64::from(zoom.factor())))
                     .prop("back", move || JsonValue::from(back.get()))
                     .prop("forward", move || JsonValue::from(forward.get()))
                     .prop("reload", move || JsonValue::from(reload.get()))
                     .on_native_event(move |event: &NativeEvent| {
-                        if !local.get_untracked() {
+                        if navigation.get_untracked().0.is_empty() {
                             return;
                         }
                         match event.name.as_ref() {

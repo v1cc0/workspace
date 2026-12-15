@@ -33,6 +33,9 @@ pub struct Viewport {
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Command {
+    Cloud {
+        password: String,
+    },
     Resize(Viewport),
     Navigate {
         url: String,

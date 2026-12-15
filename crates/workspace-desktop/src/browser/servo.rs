@@ -15,19 +15,28 @@ use nsh_platform_gpui::{
     ComponentContext, Components, NativeComponent,
     gpui::{self, InteractiveElement, IntoElement, ParentElement, Styled, StyledImage},
 };
+use serde::Deserialize;
 use workspace_protocol::servo::{self as wire, Command, Event, Viewport, frame_len};
 
-pub(super) const LOCAL_BROWSER: &str = "workspace.browser.local";
+pub(super) const BROWSER: &str = "workspace.browser";
+
+#[derive(Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(super) enum Route {
+    Local,
+    Cloud(u64),
+}
 
 pub fn initialize(components: &Components) {
-    components.register(
-        LOCAL_BROWSER,
-        Rc::new(|context| Box::new(Browser::new(context))),
-    );
+    components.register(BROWSER, Rc::new(|context| Box::new(Browser::new(context))));
+}
+
+enum Engine {
+    Local(Child),
+    Cloud(super::cloud::Browser),
 }
 
 struct Session {
-    child: Child,
+    child: Engine,
     commands: SyncSender<Command>,
     latest: Arc<Mutex<Option<Frame>>>,
     stopped: Arc<AtomicBool>,
@@ -36,24 +45,40 @@ struct Session {
 type Frame = (Viewport, Vec<u8>);
 
 impl Session {
-    fn start(context: ComponentContext) -> io::Result<Self> {
-        let mut command = Process::new(
-            std::env::current_exe()?
-                .with_file_name(format!("workspace-servo{}", std::env::consts::EXE_SUFFIX)),
-        );
-        command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-        }
-        let mut child = command.spawn()?;
-        let mut input = BufWriter::new(child.stdin.take().expect("piped Servo stdin"));
-        let output = BufReader::new(child.stdout.take().expect("piped Servo stdout"));
+    fn start(context: ComponentContext, route: Route) -> io::Result<Self> {
+        let executable = std::env::current_exe()?
+            .with_file_name(format!("workspace-servo{}", std::env::consts::EXE_SUFFIX));
         let (commands, pending) = mpsc::sync_channel(128);
+        let (reader, input) = io::pipe()?;
+        let (output, writer) = io::pipe()?;
+        let child = match route {
+            Route::Local => {
+                let mut command = Process::new(executable);
+                #[cfg(windows)]
+                {
+                    use std::os::windows::process::CommandExt;
+                    command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+                }
+                Engine::Local(
+                    command
+                        .stdin(reader)
+                        .stdout(writer)
+                        .stderr(Stdio::inherit())
+                        .spawn()?,
+                )
+            }
+            Route::Cloud(id) => {
+                let state = crate::tunnel::browser_state()?;
+                let (browser, password) =
+                    super::cloud::Browser::start(&executable, state, id, reader, writer)?;
+                commands
+                    .try_send(Command::Cloud { password })
+                    .expect("empty command queue");
+                Engine::Cloud(browser)
+            }
+        };
+        let mut input = BufWriter::new(input);
+        let output = BufReader::new(output);
         let latest = Arc::new(Mutex::new(None));
         let stopped = Arc::new(AtomicBool::new(false));
         std::thread::spawn(move || {
@@ -74,7 +99,14 @@ impl Session {
                 if let Err(error) = result {
                     log::warn!("Servo frame stream: {error}");
                 }
-                context.emit("error", "Servo 浏览进程已关闭。".into());
+                let message = match route {
+                    Route::Local => "Servo 浏览进程已关闭。",
+                    #[cfg(target_os = "linux")]
+                    Route::Cloud(_) => "云端浏览进程已关闭。请检查 Bubblewrap 和用户命名空间。",
+                    #[cfg(windows)]
+                    Route::Cloud(_) => "云端浏览进程已关闭。请检查 AppContainer 和 ANGLE。",
+                };
+                context.emit("error", message.into());
                 context.redraw();
             }
         });
@@ -90,8 +122,13 @@ impl Session {
 impl Drop for Session {
     fn drop(&mut self) {
         self.stopped.store(true, Ordering::Relaxed);
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        match &mut self.child {
+            Engine::Local(child) => {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            Engine::Cloud(browser) => browser.stop(),
+        }
     }
 }
 
@@ -199,6 +236,7 @@ struct Browser {
     context: ComponentContext,
     input: Rc<Input>,
     session: Option<Session>,
+    route: Option<Route>,
     pending_url: Option<String>,
     viewport: Option<Viewport>,
     painted: Option<(Viewport, Arc<gpui::RenderImage>)>,
@@ -215,6 +253,7 @@ impl Browser {
             context,
             input: Rc::default(),
             session: None,
+            route: None,
             pending_url: None,
             viewport: None,
             painted: None,
@@ -265,19 +304,19 @@ impl NativeComponent for Browser {
     ) {
         match name {
             "src" => {
-                self.pending_url = value
-                    .and_then(JsonValue::as_array)
-                    .filter(|source| source.len() == 2)
-                    .and_then(|source| source[0].as_str())
-                    .map(str::to_owned);
-                if self
-                    .session
-                    .as_ref()
-                    .is_some_and(|session| session.stopped.load(Ordering::Relaxed))
+                let source = value.and_then(|v| <(String, u64, Route)>::deserialize(v).ok());
+                let route = source.as_ref().map(|entry| entry.2);
+                self.pending_url = source.map(|entry| entry.0);
+                if self.route != route
+                    || self
+                        .session
+                        .as_ref()
+                        .is_some_and(|session| session.stopped.load(Ordering::Relaxed))
                     || !self.input.online.get()
                 {
                     self.clear_session(window, app);
                 }
+                self.route = route;
                 if self.viewport.is_some()
                     && let Some(url) = self.pending_url.take()
                 {
@@ -318,7 +357,7 @@ impl NativeComponent for Browser {
             return;
         };
         if self.session.is_none() && self.pending_url.is_some() {
-            match Session::start(self.context.clone()) {
+            match Session::start(self.context.clone(), self.route.expect("navigation route")) {
                 Ok(session) => {
                     self.input.commands.replace(Some(session.commands.clone()));
                     self.input.online.set(true);
@@ -327,10 +366,13 @@ impl NativeComponent for Browser {
                 Err(error) => {
                     log::warn!("Start Servo beside Workspace: {error}");
                     self.pending_url = None;
-                    self.context.emit(
-                        "error",
-                        "无法启动 Servo。请检查 Workspace 同目录的浏览程序。".into(),
-                    );
+                    let message = match self.route {
+                        Some(Route::Cloud(_)) => {
+                            "无法启动云端浏览。请检查网络隔离环境和 Servo 安装。"
+                        }
+                        _ => "无法启动 Servo。请检查 Workspace 同目录的浏览程序。",
+                    };
+                    self.context.emit("error", message.into());
                 }
             }
         }

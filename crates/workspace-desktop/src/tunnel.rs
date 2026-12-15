@@ -63,6 +63,11 @@ fn local() -> std::io::Result<&'static LocalTunnel> {
     LOCAL.as_ref().map_err(std::io::Error::other)
 }
 
+#[cfg(any(target_os = "linux", windows))]
+pub(crate) fn browser_state() -> std::io::Result<TunnelState> {
+    Ok(local()?.state.clone())
+}
+
 pub(crate) fn connected() -> bool {
     generation().is_some()
 }

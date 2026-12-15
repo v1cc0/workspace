@@ -4,8 +4,8 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use quinn::{Connection, RecvStream, SendStream};
 use sha2::{Digest, Sha256};
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpStream},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    net::TcpListener,
     sync::Semaphore,
     time::timeout,
 };
@@ -17,19 +17,47 @@ const REALM: &str = "Workspace browser";
 pub const USER: &str = "workspace";
 
 #[derive(Clone, Default)]
-pub struct TunnelState(Arc<Mutex<(u64, Option<Connection>)>>);
+pub struct TunnelState(Arc<Mutex<Tunnel>>);
+
+#[derive(Default)]
+struct Tunnel {
+    generation: u64,
+    session: u64,
+    connection: Option<Connection>,
+}
 
 impl TunnelState {
     pub fn set(&self, conn: Option<Connection>) {
         let mut state = self.0.lock().unwrap();
-        state.0 += 1;
-        if let Some(previous) = std::mem::replace(&mut state.1, conn) {
+        state.generation += 1;
+        // A dropped transport can be redialed. Explicit removal or live replacement revokes the page.
+        if state
+            .connection
+            .as_ref()
+            .is_some_and(|c| conn.is_none() || c.close_reason().is_none())
+        {
+            state.session += 1;
+        }
+        if let Some(previous) = std::mem::replace(&mut state.connection, conn) {
             previous.close(0_u32.into(), b"session ended");
         }
     }
 
     pub fn snapshot(&self) -> (u64, Option<Connection>) {
-        self.0.lock().unwrap().clone()
+        let state = self.0.lock().unwrap();
+        (state.generation, state.connection.clone())
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    pub(crate) fn browser_snapshot(&self) -> (u64, Option<Connection>) {
+        let state = self.0.lock().unwrap();
+        (
+            state.session,
+            state
+                .connection
+                .clone()
+                .filter(|c| c.close_reason().is_none()),
+        )
     }
 }
 
@@ -84,8 +112,8 @@ struct ParsedRequest {
     host_header: Option<String>,
 }
 
-async fn handle_proxy_conn(
-    mut client_socket: TcpStream,
+pub(crate) async fn handle_proxy_conn(
+    mut client_socket: impl AsyncRead + AsyncWrite + Unpin,
     connection: Option<Connection>,
     authorization: &str,
 ) -> anyhow::Result<()> {
@@ -144,7 +172,7 @@ async fn handle_proxy_conn(
 }
 
 async fn read_initial_request(
-    socket: &mut TcpStream,
+    socket: &mut (impl AsyncRead + Unpin),
     authorization: &str,
 ) -> anyhow::Result<Option<ParsedRequest>> {
     let mut bytes = Vec::with_capacity(4096);
@@ -283,7 +311,7 @@ fn target_from_request(request: &ParsedRequest) -> anyhow::Result<String> {
 }
 
 async fn proxy_via_tunnel(
-    client_socket: TcpStream,
+    client_socket: impl AsyncRead + AsyncWrite + Unpin,
     request: ParsedRequest,
     mut send: SendStream,
     mut recv: RecvStream,
@@ -302,7 +330,7 @@ async fn proxy_via_tunnel(
         request.bytes
     };
 
-    let (mut client_read, mut client_write) = client_socket.into_split();
+    let (mut client_read, mut client_write) = tokio::io::split(client_socket);
 
     let client_to_upstream = async {
         if !initial_payload.is_empty() {
@@ -322,7 +350,11 @@ async fn proxy_via_tunnel(
     Ok(())
 }
 
-async fn write_http_error(socket: &mut TcpStream, status: &str, body: &str) -> anyhow::Result<()> {
+async fn write_http_error(
+    socket: &mut (impl AsyncWrite + Unpin),
+    status: &str,
+    body: &str,
+) -> anyhow::Result<()> {
     let body_bytes = body.as_bytes();
     let headers = format!(
         "HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -336,6 +368,7 @@ async fn write_http_error(socket: &mut TcpStream, status: &str, body: &str) -> a
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::net::TcpStream;
 
     #[tokio::test]
     async fn proxy_checks_credentials_and_rewrites_requests() -> anyhow::Result<()> {

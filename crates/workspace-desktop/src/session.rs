@@ -60,16 +60,16 @@ impl Error {
 
 pub(crate) fn start_proxy(
     task: impl Future<Output = std::io::Result<()>> + Send + 'static,
-) -> std::io::Result<()> {
+) -> std::io::Result<tokio::task::AbortHandle> {
     let runtime = RUNTIME
         .as_ref()
         .map_err(|error| std::io::Error::other(error.to_string()))?;
-    runtime.spawn(async move {
+    let task = runtime.spawn(async move {
         if let Err(error) = task.await {
             log::error!("Local QUIC proxy stopped: {error}");
         }
     });
-    Ok(())
+    Ok(task.abort_handle())
 }
 
 struct AbortOnDrop(tokio::task::AbortHandle);
