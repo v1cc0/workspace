@@ -101,6 +101,22 @@ Linux 把 `crates/workspace-servo/target/debug/workspace-servo` 复制到 `targe
 
 完成的对话（含图片）按服务器和账户保存在本机，重开后可继续。未发送的草稿、中断的回复、PDF 原件和待确认操作不保存。每次发送会附带当前标签页最近 12 轮普通成功对话。共享过网页、附加过 PDF 或图片、生成过图片的对话不会随之后的请求重发，已有笔记和浏览历史也不会自动发送。请求关闭 Responses 对象存储。API 用量由配置的服务商计费。
 
+### GPUI 笔记性能计划
+
+Servo Preview 已经使用 NSH Rust。入口在 `src/main.rs` 的 `AppSource::Rust`，`App.test.tsx` 用于测试。GPUI 负责编辑和 Markdown 预览，Servo 子进程负责「浏览」页。默认浏览器的切换条件见[桌面浏览器迁移](../../BROWSER_MIGRATION_PLAN.md)。
+
+在 `258f2a2`，编辑器把大段 Base64 显示为省略号。每次改字，`text_input.rs` 的 `after_edit` 仍会更新全文折叠范围，并复制全文发送给应用。`src/ui/note_files.rs` 的 `change_draft` 还会复制草稿。助手追加图片另有缩图、编码和自动预览开销。
+
+1. **先测优化构建。** 在同一机器和窗口下比较开发版与下方的 release 主程序，保持 Servo 版本不变。使用隔离的测试配置、凭据和本地服务。用相同正文分别测试纯文本、单图和多图，编码总量取 64、512、960 KiB，整篇不超过 1 MiB。分别测图片前后连续输入、粘贴、助手追加、进入预览和返回编辑。记录按键到画面的中位数和第 95 百分位、最长主线程停顿、峰值内存和预览首图耗时。只记录耗时与大小。
+2. **先处理实测最慢的环节。** 若输入慢，分别计时折叠扫描、文本复制、光标位置转换和排版。优先复用未变的折叠区间，仅重扫改动附近及相邻折行。跨区删除、撤销或无法确定边界时回退全文扫描。若复制仍占主要时间，再评估共享草稿快照或增量编辑。若追加或预览慢，分开测缩图、Markdown 解析和图片解码，再决定是否复用解码结果或把耗时工作移出界面线程。
+3. **达到目标即停止。** 建议在 Linux 和 Windows 各测至少 200 次按键。目标为 60 Hz 下 95% 的按键在 33 毫秒内显示，且带图笔记比同正文纯文本多用不超过一帧。检查中文输入、选区、复制、撤销、预览往返、自动保存和重新打开，图片数据须逐字节一致。保留现有 Markdown 和同步格式。
+
+```sh
+cargo build --release --locked -p nsh-app-workspace --no-default-features --features gpui --bin workspace
+```
+
+基线微测仅覆盖 `Base64Folds::new`。Linux Ryzen 7 7840HS、rustc 1.100.1、单个 PNG data URI 含 960 KiB 合成编码，预热 4 次后测 41 次。默认编译中位数为 14.50 毫秒，`rustc -O` 为 1.03 毫秒。实际应用的输入延迟和图片预览耗时仍待测量。
+
 ### 在另一台 Linux 机器构建
 
 从仓库根目录运行 `./build-remote.sh dev`，通过 SSH 在 `dev` 上构建桌面和服务端 Release 版。也可以运行 `./build-remote.sh`，使用本地 `.cargo-remote.toml` 中第一个 `[[remote]]` 的 `host`（需 Python 3.11 或更新版本）。脚本同步 Git 已跟踪的源码及其未提交修改。新文件需先 `git add`。
