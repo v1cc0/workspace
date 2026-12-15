@@ -4,16 +4,16 @@ Linux 和 Windows 默认使用 NSH Rust + GPUI。编辑器、Markdown 预览和�
 
 ## 构建与启动
 
-Linux 需要可用的 Vulkan 驱动。Windows 需要 x64 MSVC 工具链、Windows SDK 和 ANGLE。主程序和 Servo 分开构建，因为它们依赖不同版本的 ICU。云端浏览和笔记外链图片还需要单独构建的 `workspace-xray`。请把三个可执行文件放在同一目录。下面是从仓库根目录构建 Linux 发行版的命令。
+Linux 需要可用的 Vulkan 驱动。Windows 需要 x64 MSVC 工具链、Windows SDK 和 ANGLE。主程序和 Servo 分开构建，因为它们依赖不同版本的 ICU。云端浏览和笔记外链图片还需要单独构建的 `workspace-cloud`。请把三个可执行文件放在同一目录。下面是从仓库根目录构建 Linux 发行版的命令。
 
 ```sh
 cargo build --release --locked -p nsh-app-workspace --bin workspace
 cargo build --release --locked --manifest-path crates/workspace-servo/Cargo.toml --target-dir target
-cargo build --release --locked --manifest-path crates/workspace-xray/Cargo.toml --target-dir target
+cargo build --release --locked --manifest-path crates/workspace-xray/Cargo.toml --bin workspace-cloud --target-dir target
 ./target/release/workspace
 ```
 
-如果所用 Cargo 忽略 `--target-dir`，把 `crates/workspace-servo/target/release/workspace-servo` 和 `crates/workspace-xray/target/release/workspace-xray` 复制到 `target/release/`。Windows 使用相同的三条构建命令，把 Servo 构建目录 `release/build/mozangle-*/out/` 的 `libEGL.dll` 和 `libGLESv2.dll` 放到 `workspace.exe` 和 `workspace-servo.exe` 旁边。
+如果所用 Cargo 忽略 `--target-dir`，把 `crates/workspace-servo/target/release/workspace-servo` 和 `crates/workspace-xray/target/release/workspace-cloud` 复制到 `target/release/`。Windows 使用相同的三条构建命令，将 `workspace.exe`、`workspace-servo.exe`、`workspace-cloud.exe` 和 Servo 构建目录 `release/build/mozangle-*/out/` 的 `libEGL.dll`、`libGLESv2.dll` 放在同一目录。
 
 ### 测试
 

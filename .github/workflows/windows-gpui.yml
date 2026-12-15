@@ -31,7 +31,7 @@ jobs:
         run: cargo +stable-x86_64-pc-windows-msvc build --locked --package nsh-app-workspace --bin workspace
       - name: Test the desktop root
         run: cargo +stable-x86_64-pc-windows-msvc test --locked --package nsh-app-workspace --bin workspace
-      - name: Build the Xray transport alongside the desktop app
-        run: cargo +stable-x86_64-pc-windows-msvc build --locked --manifest-path crates/workspace-xray/Cargo.toml --target-dir target
+      - name: Build workspace-cloud.exe alongside the desktop app
+        run: cargo +stable-x86_64-pc-windows-msvc build --locked --manifest-path crates/workspace-xray/Cargo.toml --bin workspace-cloud --target-dir target
       - name: Build the Servo browser with ANGLE alongside the desktop app
         run: cargo +stable-x86_64-pc-windows-msvc build --locked --manifest-path crates/workspace-servo/Cargo.toml --target-dir target

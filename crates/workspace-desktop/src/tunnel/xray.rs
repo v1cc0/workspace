@@ -101,7 +101,7 @@ impl Carrier {
             }],
             "outbounds":[self.outbound]
         });
-        let filename = format!("workspace-xray{}", std::env::consts::EXE_SUFFIX);
+        let filename = format!("workspace-cloud{}", std::env::consts::EXE_SUFFIX);
         #[cfg(not(test))]
         let path = std::env::current_exe()?.with_file_name(filename);
         #[cfg(test)]
@@ -135,7 +135,7 @@ impl Carrier {
             .parse::<SocketAddr>()
             .ok()
             .filter(|addr| addr.ip() == std::net::Ipv4Addr::LOCALHOST && addr.port() != 0)
-            .ok_or_else(|| io::Error::other("Xray did not bind loopback"))?;
+            .ok_or_else(|| io::Error::other("workspace-cloud did not bind loopback"))?;
         Ok(Relay {
             _child: Some(child),
             address,
@@ -153,12 +153,12 @@ impl Carrier {
         let mut line = String::new();
         reader.read_line(&mut line).await?;
         if !line.starts_with("HTTP/1.1 200 ") {
-            return Err(io::Error::other("Xray refused the gateway"));
+            return Err(io::Error::other("workspace-cloud refused the gateway"));
         }
         loop {
             line.clear();
             if reader.read_line(&mut line).await? == 0 {
-                return Err(io::Error::other("incomplete Xray response"));
+                return Err(io::Error::other("incomplete workspace-cloud response"));
             }
             if line == "\r\n" {
                 return Ok(socket);
@@ -219,7 +219,7 @@ vless_id = "27848739-7e62-4138-9fd3-098a63964b6b"
 }
 
 #[tokio::test]
-#[ignore = "requires a debug build of workspace-xray in its own target directory"]
+#[ignore = "requires workspace-cloud in crates/workspace-xray/target/debug"]
 async fn sidecars_contact_only_the_configured_loopback_carriers() -> anyhow::Result<()> {
     use tokio::{
         net::{TcpListener, UdpSocket},

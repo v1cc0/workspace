@@ -12,13 +12,14 @@ const LISTEN: Ipv4Addr = Ipv4Addr::LOCALHOST;
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
+    const BIN_NAME: &str = env!("CARGO_BIN_NAME");
     std::panic::set_hook(Box::new(|_| {
-        let _ = writeln!(io::stderr().lock(), "workspace-xray: internal error");
+        let _ = writeln!(io::stderr().lock(), "{BIN_NAME}: internal error");
     }));
     match run().await {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
-            let _ = writeln!(io::stderr().lock(), "workspace-xray: {message}");
+            let _ = writeln!(io::stderr().lock(), "{BIN_NAME}: {message}");
             ExitCode::FAILURE
         }
     }

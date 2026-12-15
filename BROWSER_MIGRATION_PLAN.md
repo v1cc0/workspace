@@ -11,7 +11,7 @@ Linux Wayland 和 Windows 11 x64 的受控页面已验证同窗显示、网页�
 [servo-net](vendor/servo-net) 来自 crates.io 的 0.9.0 版，保留 MPL-2.0 源文件头。修改限定在 `connector.rs` 和 `websocket_loader.rs`，修正普通 HTTP 的默认 CONNECT 端口，让 WebSocket 共用代理连接器。升级 Servo 时复测这两项。
 
 - 先构建 Servo。在 Linux 仓库根目录运行 `cargo test -p nsh-app-workspace --lib browser:: -- --ignored --nocapture`。Windows 在交互桌面运行同一测试，需将 Servo 和 ANGLE 放在测试可执行文件旁。测试使用临时证书、模拟 Xray 回环代理、TLS 网关和合成网页，覆盖重定向、子资源、fetch、WS 升级、HTTPS 和 WSS 的 TLS 握手起始、断线恢复与会话更换。
-- 单独构建 `cargo build --locked --manifest-path crates/workspace-xray/Cargo.toml` 后运行 `cargo test -p nsh-app-workspace --lib sidecars_contact -- --ignored`。两个真实 Xray 子进程应分别连接测试 UDP 和 TCP 端口，而非桌面上的网关地址。该检查不代表已完成真实服务端认证或转发。
+- 先运行 `cargo build --locked --manifest-path crates/workspace-xray/Cargo.toml --bin workspace-cloud` 构建 `workspace-cloud`，再运行 `cargo test -p nsh-app-workspace --lib sidecars_contact -- --ignored`。两个 `workspace-cloud` 子进程应分别连接测试 UDP 和 TCP 端口，而非桌面上的网关地址。该检查不代表已完成真实服务端认证或转发。
 - Linux 补充验收使用隔离的临时根证书，验证 HTTPS 加载和 WS、WSS 收发。窗口测试检查断网期间的页面点击和恢复后的刷新。切换网络使用不同进程，云端页面不得自动在本机重发。
 - 发布前继续验证实际部署的服务器、WebRTC、外部协议、系统权限限制和目标站点登录。服务端出口检查和笔记外链图片测试独立运行。
 
