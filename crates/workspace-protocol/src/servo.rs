@@ -2,6 +2,8 @@ use serde::{Deserialize, Serialize};
 use std::io::{self, BufRead, Read, Write};
 
 pub const MAX_COMMAND_BYTES: u64 = 64 * 1024;
+pub const MAX_CONTEXT_PNG_BASE64: usize = 60 * 1024;
+pub const MAX_CONTEXT_PNG_EDGE: u32 = 320;
 
 pub fn is_web_url(url: &url::Url) -> bool {
     matches!(url.scheme(), "http" | "https")
@@ -49,6 +51,14 @@ pub enum Command {
         y: f32,
         down: bool,
     },
+    ContextMenu {
+        request: u64,
+        x: f32,
+        y: f32,
+    },
+    ReadContextImage {
+        request: u64,
+    },
     Focus {
         focused: bool,
     },
@@ -75,6 +85,13 @@ pub enum Command {
     },
 }
 
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+pub struct ContextMenu {
+    pub link: Option<String>,
+    pub image: Option<String>,
+    pub selection: Option<String>,
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Event {
@@ -83,6 +100,14 @@ pub enum Event {
         url: String,
         back: bool,
         forward: bool,
+    },
+    ContextMenu {
+        request: u64,
+        menu: ContextMenu,
+    },
+    ContextImage {
+        request: u64,
+        png: Option<String>,
     },
     Loading,
     Loaded,
@@ -154,6 +179,47 @@ mod tests {
         ] {
             assert!(normalize_url(value).is_none());
         }
+    }
+
+    #[test]
+    fn context_menu_keeps_pointer_targets_and_selection_together() {
+        let menu = ContextMenu {
+            link: Some("https://example.com/target?a=1&b=2".into()),
+            image: Some("https://example.com/image.png".into()),
+            selection: Some("中文\n\"[笔记]\"".into()),
+        };
+        let mut output = Vec::new();
+        write_line(
+            &mut output,
+            &Event::ContextMenu {
+                request: 17,
+                menu: menu.clone(),
+            },
+        )
+        .unwrap();
+        let mut line = Vec::new();
+        assert!(read_line(&mut output.as_slice(), &mut line).unwrap());
+        assert!(matches!(
+            serde_json::from_slice(&line).unwrap(),
+            Event::ContextMenu { request: 17, menu: received } if received == menu
+        ));
+    }
+
+    #[test]
+    fn context_image_fits_a_single_protocol_message() {
+        let event = Event::ContextImage {
+            request: u64::MAX,
+            png: Some("A".repeat(MAX_CONTEXT_PNG_BASE64)),
+        };
+        let mut output = Vec::new();
+        write_line(&mut output, &event).unwrap();
+        let mut line = Vec::new();
+        assert!(read_line(&mut output.as_slice(), &mut line).unwrap());
+        assert!(matches!(
+            serde_json::from_slice(&line).unwrap(),
+            Event::ContextImage { request: u64::MAX, png: Some(png) }
+                if png.len() == MAX_CONTEXT_PNG_BASE64
+        ));
     }
 
     #[test]

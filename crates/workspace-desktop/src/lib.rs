@@ -61,11 +61,12 @@ fn workspace(persist_scale: bool) -> impl IntoElement {
     let draft = signal(SAMPLE.to_owned());
     let browser_mode = signal(false);
     let (account, account_status, account_state) = account::account_control();
-    let chat_search = ui::assistant::ChatSearch::new();
+    let assistant_panel = ui::assistant::AssistantPanel::new();
     let (editor, note_actions, title, notes_status, note_assistant) =
         ui::notes(draft, browser_mode, account_state);
     #[cfg(any(target_os = "linux", target_os = "windows"))]
-    let (browser, sites_menu, browser_status) = browser::browser_view(browser_mode);
+    let (browser, sites_menu, browser_status) =
+        browser::browser_view(browser_mode, note_assistant, assistant_panel);
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     let browser_status = ui::Feedback::default;
     #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -147,13 +148,18 @@ fn workspace(persist_scale: bool) -> impl IntoElement {
             browser_mode,
             note_assistant,
             account_state,
-            chat_search,
+            assistant_panel,
         ))
         .child(ui::status_bar(
             browser_mode,
             account_status,
             browser_status,
             notes_status,
-            ui::search::workspace_search(browser_mode, note_assistant, chat_search, account_state),
+            ui::search::workspace_search(
+                browser_mode,
+                note_assistant,
+                assistant_panel,
+                account_state,
+            ),
         ))
 }

@@ -41,11 +41,11 @@ pub(crate) fn split(
     browser: Signal<bool>,
     notes: NoteAssistant,
     account: Account,
-    search: ChatSearch,
+    panel: AssistantPanel,
 ) -> impl IntoElement {
     let scope = computed(move || account.conversation_scope());
     let zoom = Zoom::current();
-    let expanded = search.expanded;
+    let expanded = panel.expanded;
     let panel_visible = signal(true);
     let split_frame = element_ref();
     let available = signal(0.0_f32);
@@ -173,7 +173,7 @@ pub(crate) fn split(
                                         notes,
                                         account,
                                         scope.get().map(Arc::from),
-                                        search,
+                                        panel,
                                     )
                                 })),
                         ),
@@ -353,17 +353,86 @@ struct History {
     error: Signal<Option<&'static str>>,
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct ChatSearch {
-    history: Signal<Option<History>>,
-    expanded: Signal<bool>,
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[derive(Clone, Copy, PartialEq)]
+struct Composer {
+    draft: Signal<String>,
+    pdf: Signal<Option<Pdf>>,
+    image: Signal<Option<GeneratedImage>>,
+    error: Signal<Option<&'static str>>,
 }
 
-impl ChatSearch {
+#[derive(Clone, Copy)]
+pub(crate) struct AssistantPanel {
+    history: Signal<Option<History>>,
+    expanded: Signal<bool>,
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    composer: Signal<Option<Composer>>,
+}
+
+impl AssistantPanel {
     pub(crate) fn new() -> Self {
         Self {
             history: signal(None),
             expanded: signal(true),
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            composer: signal(None),
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    pub(crate) fn append_to_composer(self, text: &str) {
+        let Some(composer) = self.composer.get_untracked() else {
+            return;
+        };
+        self.expanded.set(true);
+        let mut draft = composer.draft.get_untracked();
+        if append_composer_text(&mut draft, text) {
+            composer.error.set(None);
+            composer.draft.set(draft);
+            announce_for_accessibility("已加入助手输入框，尚未发送。");
+        } else {
+            let message = "内容未加入助手输入框。请先缩短草稿后重试。";
+            composer.error.set(Some(message));
+            announce_for_accessibility(message);
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    pub(crate) fn composer_target(self) -> Option<Signal<String>> {
+        self.composer.get_untracked().map(|composer| composer.draft)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    pub(crate) fn add_browser_image(self, target: Signal<String>, url: &str, png: Option<String>) {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        use workspace_protocol::servo::{MAX_CONTEXT_PNG_BASE64, MAX_CONTEXT_PNG_EDGE};
+
+        let Some(composer) = self
+            .composer
+            .get_untracked()
+            .filter(|composer| composer.draft == target)
+        else {
+            return;
+        };
+        let image = png
+            .filter(|png| png.len() <= MAX_CONTEXT_PNG_BASE64)
+            .and_then(|png| STANDARD.decode(png).ok())
+            .and_then(|png| GeneratedImage::from_png(png).ok())
+            .filter(|image| {
+                image.width <= MAX_CONTEXT_PNG_EDGE as i32
+                    && image.height <= MAX_CONTEXT_PNG_EDGE as i32
+            });
+        if let Some(image) = image
+            && composer.pdf.with_untracked(Option::is_none)
+            && composer.image.with_untracked(Option::is_none)
+        {
+            composer.error.set(None);
+            composer.image.set(Some(image));
+            self.expanded.set(true);
+            announce_for_accessibility("已附加图片，尚未发送。");
+        } else {
+            self.append_to_composer(&format!("图片地址：{url}"));
         }
     }
 
@@ -410,13 +479,52 @@ impl ChatSearch {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+fn append_composer_text(draft: &mut String, text: &str) -> bool {
+    let separator = if draft.is_empty() || draft.ends_with('\n') {
+        ""
+    } else {
+        "\n"
+    };
+    if text.trim().is_empty()
+        || draft.encode_utf16().count() + separator.len() + text.encode_utf16().count()
+            > assistant::PROMPT_LIMIT as usize
+    {
+        return false;
+    }
+    draft.push_str(separator);
+    draft.push_str(text);
+    true
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "windows")))]
+#[test]
+fn append_composer_text_preserves_draft_and_rejects_overflow() {
+    let mut draft = String::from("已有草稿\n");
+    assert!(append_composer_text(
+        &mut draft,
+        "图片地址：https://example.com/image.png"
+    ));
+    assert!(append_composer_text(&mut draft, "选中的文字"));
+    assert_eq!(
+        draft,
+        "已有草稿\n图片地址：https://example.com/image.png\n选中的文字"
+    );
+    let original = draft.clone();
+    assert!(!append_composer_text(
+        &mut draft,
+        &"🙂".repeat(assistant::PROMPT_LIMIT as usize / 2)
+    ));
+    assert_eq!(draft, original);
+}
+
 fn chat(
     expanded: Signal<bool>,
     browser: Signal<bool>,
     notes: NoteAssistant,
     account: Account,
     scope: Option<Arc<str>>,
-    search: ChatSearch,
+    panel: AssistantPanel,
 ) -> impl IntoElement {
     let active_tab = move || match browser.get() {
         #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -430,7 +538,22 @@ fn chat(
     let pdf = signal(None::<Pdf>);
     let pending_image = signal(None::<GeneratedImage>);
     let picking = signal(false);
-    let attachment_error = signal(None::<&'static str>);
+    let composer_error = signal(None::<&'static str>);
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    {
+        let composer = Composer {
+            draft,
+            pdf,
+            image: pending_image,
+            error: composer_error,
+        };
+        panel.composer.set(Some(composer));
+        cleanup(move || {
+            if panel.composer.try_get().flatten() == Some(composer) {
+                panel.composer.try_set(None);
+            }
+        });
+    }
     let turns = signal(Vec::<Turn>::new());
     let loading = signal(scope.is_some());
     let scope = stored(scope);
@@ -457,10 +580,10 @@ fn chat(
         loading,
         error: history_error,
     };
-    search.history.set(Some(history));
+    panel.history.set(Some(history));
     cleanup(move || {
-        if search.history.try_get().flatten() == Some(history) {
-            search.history.try_set(None);
+        if panel.history.try_get().flatten() == Some(history) {
+            panel.history.try_set(None);
         }
     });
     let input = element_ref();
@@ -614,7 +737,7 @@ fn chat(
         if prompt_image.is_some() {
             pending_image.set(None);
         }
-        attachment_error.set(None);
+        composer_error.set(None);
         busy.set(true);
         at_end.set(true);
         follow();
@@ -1003,7 +1126,7 @@ fn chat(
                                 .items_center()
                                 .gap(zoom.size(8.0))
                                 .child(image(src).label("待发送图片").w(zoom.size(40.0)).h(zoom.size(40.0)))
-                                .child(text("已附加生成图片").min_w_0().flex_1().text_size(zoom.size(12.0)))
+                                .child(text("已附加图片").min_w_0().flex_1().text_size(zoom.size(12.0)))
                                 .child(action_button(
                                     "assistant-remove-image",
                                     || "移除图片",
@@ -1028,17 +1151,17 @@ fn chat(
                                 move || busy.get() || picking.get(),
                                 move || {
                                     pdf.set(None);
-                                    attachment_error.set(None);
+                                    composer_error.set(None);
                                     input.focus();
                                 },
                             ))
                     },
                 ))
                 .child(when(
-                    move || attachment_error.get().is_some() || history_error.get().is_some()
+                    move || composer_error.get().is_some() || history_error.get().is_some()
                         || (browser.get() && pdf.with(Option::is_some)),
                     move || {
-                        text(move || attachment_error.get().or_else(|| history_error.get()).unwrap_or("请切回笔记后发送 PDF。"))
+                        text(move || composer_error.get().or_else(|| history_error.get()).unwrap_or("请切回笔记后发送 PDF。"))
                             .test_id("assistant-attachment-status")
                             .text_size(zoom.size(12.0))
                             .text_color(move || theme().muted_foreground)
@@ -1117,7 +1240,7 @@ fn chat(
                                 move || {
                                     if picking.get_untracked() { return; }
                                     picking.set(true);
-                                    attachment_error.set(None);
+                                    composer_error.set(None);
                                     chat_owner.run(move || {
                                         spawn(async move {
                                             let dialog = OpenDialog::files()
@@ -1136,7 +1259,7 @@ fn chat(
                                                 Ok(None) => None,
                                                 Err(_) => Some("无法打开 PDF 文件选择器。"),
                                             };
-                                            attachment_error.set(error);
+                                            composer_error.set(error);
                                             picking.set(false);
                                             input.focus();
                                             if let Some(message) = error { announce_for_accessibility(message); }

@@ -39,6 +39,7 @@ struct Session {
     child: Engine,
     commands: SyncSender<Command>,
     latest: Arc<Mutex<Option<Frame>>>,
+    context_menu: Arc<Mutex<Option<(u64, wire::ContextMenu)>>>,
     stopped: Arc<AtomicBool>,
 }
 
@@ -92,9 +93,11 @@ impl Session {
             }
         });
         let frames = latest.clone();
+        let context_menu = Arc::new(Mutex::new(None));
+        let menus = context_menu.clone();
         let closing = stopped.clone();
         std::thread::spawn(move || {
-            let result = read_events(output, &frames, &context);
+            let result = read_events(output, &frames, &menus, &context);
             if !closing.swap(true, Ordering::Relaxed) {
                 if let Err(error) = result {
                     log::warn!("Servo frame stream: {error}");
@@ -114,6 +117,7 @@ impl Session {
             child,
             commands,
             latest,
+            context_menu,
             stopped,
         })
     }
@@ -135,6 +139,7 @@ impl Drop for Session {
 fn read_events(
     mut output: impl io::BufRead,
     frames: &Mutex<Option<Frame>>,
+    menus: &Mutex<Option<(u64, wire::ContextMenu)>>,
     context: &ComponentContext,
 ) -> io::Result<()> {
     let mut line = Vec::new();
@@ -152,19 +157,76 @@ fn read_events(
                     context.redraw();
                 }
             }
+            Event::ContextMenu { request, menu } => {
+                menus.lock().unwrap().replace((request, menu));
+                context.redraw();
+            }
+            Event::ContextImage { request, png } => {
+                context.emit("contextImage", serde_json::json!([request, png]));
+            }
             Event::Location { url, back, forward } => {
+                menus.lock().unwrap().take();
                 context.emit("location", url.into());
                 context.emit(
                     "historyChanged",
                     serde_json::json!({"back": back, "forward": forward}),
                 );
             }
-            Event::Loading => context.emit("loading", JsonValue::Null),
+            Event::Loading => {
+                menus.lock().unwrap().take();
+                context.emit("loading", JsonValue::Null);
+            }
             Event::Loaded => context.emit("loaded", JsonValue::Null),
-            Event::Failed => context.emit("error", "Servo 无法继续显示此网页。".into()),
+            Event::Failed => {
+                menus.lock().unwrap().take();
+                context.emit("error", "Servo 无法继续显示此网页。".into());
+            }
         }
     }
     Ok(())
+}
+
+#[derive(Default)]
+struct ContextRequests {
+    sequence: Cell<u64>,
+    pending: Cell<Option<(u64, gpui::Point<gpui::Pixels>)>>,
+}
+
+impl ContextRequests {
+    fn start(&self, point: gpui::Point<gpui::Pixels>) -> u64 {
+        let id = self.sequence.get().wrapping_add(1);
+        self.sequence.set(id);
+        self.pending.set(Some((id, point)));
+        id
+    }
+
+    fn take(&self, id: u64) -> Option<gpui::Point<gpui::Pixels>> {
+        let (expected, point) = self.pending.get()?;
+        if id != expected {
+            return None;
+        }
+        self.cancel();
+        Some(point)
+    }
+
+    fn cancel(&self) {
+        self.pending.set(None);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn context_requests_ignore_superseded_and_cancelled_replies() {
+    let requests = ContextRequests::default();
+    let first = requests.start(gpui::point(gpui::px(10.), gpui::px(20.)));
+    let latest_point = gpui::point(gpui::px(30.), gpui::px(40.));
+    let latest = requests.start(latest_point);
+    assert_eq!(requests.take(first), None);
+    assert_eq!(requests.take(latest), Some(latest_point));
+    assert_eq!(requests.take(latest), None);
+    let cancelled = requests.start(latest_point);
+    requests.cancel();
+    assert_eq!(requests.take(cancelled), None);
 }
 
 #[derive(Default)]
@@ -173,6 +235,8 @@ struct Input {
     geometry: Cell<Option<(gpui::Bounds<gpui::Pixels>, Viewport)>>,
     pressed: Cell<bool>,
     online: Cell<bool>,
+    context_requests: ContextRequests,
+    menu_open: Cell<bool>,
 }
 
 impl Input {
@@ -192,6 +256,9 @@ impl Input {
     }
 
     fn point(&self, position: gpui::Point<gpui::Pixels>) -> Option<(f32, f32)> {
+        if self.menu_open.get() {
+            return None;
+        }
         let (bounds, frame) = self.geometry.get()?;
         let point = position - bounds.origin;
         Some((
@@ -201,6 +268,9 @@ impl Input {
     }
 
     fn key(&self, stroke: &gpui::Keystroke, down: bool, repeat: bool) -> bool {
+        if self.menu_open.get() {
+            return false;
+        }
         let modifiers = stroke.modifiers;
         let key = match stroke.key.as_str() {
             // Tab and workspace shortcuts keep their host bindings.
@@ -271,6 +341,7 @@ impl Browser {
         self.input.commands.replace(None);
         self.input.geometry.set(None);
         self.input.pressed.set(false);
+        self.input.context_requests.cancel();
         self.viewport = None;
         self.focused = false;
         self.discard_image(window, app);
@@ -304,7 +375,20 @@ impl NativeComponent for Browser {
         app: &mut gpui::App,
     ) {
         match name {
+            "contextMenuOpen" => self
+                .input
+                .menu_open
+                .set(value.and_then(JsonValue::as_bool) == Some(true)),
+            "readContextImage" => {
+                if let Some(request) = value.and_then(JsonValue::as_u64)
+                    && !self.input.send(Command::ReadContextImage { request })
+                {
+                    self.context
+                        .emit("contextImage", serde_json::json!([request, null]));
+                }
+            }
             "src" => {
+                self.input.context_requests.cancel();
                 let source = value.and_then(|v| <(String, u64, Route)>::deserialize(v).ok());
                 let route = source.as_ref().map(|entry| entry.2);
                 self.pending_url = source.map(|entry| entry.0);
@@ -326,6 +410,7 @@ impl NativeComponent for Browser {
             }
             "zoom" => {
                 if let Some(factor) = value.and_then(JsonValue::as_f64) {
+                    self.input.context_requests.cancel();
                     self.zoom = factor as f32;
                     self.input.send(Command::Zoom { factor: self.zoom });
                 }
@@ -335,6 +420,7 @@ impl NativeComponent for Browser {
                     .and_then(JsonValue::as_i64)
                     .is_some_and(|count| count > 0) =>
             {
+                self.input.context_requests.cancel();
                 let command = match name {
                     "back" => Command::Back,
                     "forward" => Command::Forward,
@@ -352,6 +438,7 @@ impl NativeComponent for Browser {
         else {
             self.input.geometry.set(None);
             self.input.pressed.set(false);
+            self.input.context_requests.cancel();
             if std::mem::take(&mut self.focused) {
                 self.input.send(Command::Focus { focused: false });
             }
@@ -393,11 +480,13 @@ impl NativeComponent for Browser {
                 self.input.send(Command::Zoom { factor: self.zoom });
             }
         }
-        self.input.geometry.set(
-            self.painted
-                .as_ref()
-                .and_then(|(size, _)| (*size == viewport).then_some((bounds, *size))),
-        );
+        let geometry = self
+            .painted
+            .as_ref()
+            .and_then(|(size, _)| (*size == viewport).then_some((bounds, *size)));
+        if self.input.geometry.replace(geometry) != geometry {
+            self.input.context_requests.cancel();
+        }
     }
 
     fn focus_handle(&self) -> Option<gpui::FocusHandle> {
@@ -427,6 +516,7 @@ impl NativeComponent for Browser {
             return None;
         }
         let frame = session.latest.lock().unwrap().take();
+        let menu = session.context_menu.lock().unwrap().take();
         if let Some((size, bytes)) = frame
             && self.viewport == Some(size)
         {
@@ -440,11 +530,25 @@ impl NativeComponent for Browser {
         let (size, image) = self.painted.as_ref()?;
         let focus = self.focus.get_or_insert_with(|| app.focus_handle()).clone();
         let focused = focus.is_focused(window) && window.is_window_active();
+        if !focused {
+            self.input.context_requests.cancel();
+        }
         if focused != self.focused {
             self.input.send(Command::Focus { focused });
             self.focused = focused;
         }
         let input = &self.input;
+        if let Some((request, menu)) = menu
+            && let Some(point) = input.context_requests.take(request)
+            && self.context.is_pointer_target(point)
+            && let Some((bounds, _)) = input.geometry.get()
+        {
+            let local = point - bounds.origin;
+            self.context.emit(
+                "contextMenu",
+                serde_json::json!([request, local.x.as_f32(), local.y.as_f32(), menu]),
+            );
+        }
         Some(
             gpui::div()
                 .size_full()
@@ -460,6 +564,19 @@ impl NativeComponent for Browser {
                         .h(gpui::px(size.height as f32 / self.scale))
                         .object_fit(gpui::ObjectFit::Fill),
                 )
+                .child(
+                    gpui::canvas(|_, _, _| (), {
+                        let input = input.clone();
+                        move |_, (), window, _| {
+                            window.on_mouse_event(move |_: &gpui::MouseDownEvent, phase, _, _| {
+                                if phase == gpui::DispatchPhase::Capture {
+                                    input.context_requests.cancel();
+                                }
+                            });
+                        }
+                    })
+                    .absolute(),
+                )
                 .on_mouse_move({
                     let input = input.clone();
                     let context = self.context.clone();
@@ -474,6 +591,7 @@ impl NativeComponent for Browser {
                 .on_mouse_down(gpui::MouseButton::Left, {
                     let input = input.clone();
                     let context = self.context.clone();
+                    let focus = focus.clone();
                     move |event, window, app| {
                         if context.is_pointer_target(event.position)
                             && let Some((x, y)) = input.point(event.position)
@@ -485,6 +603,24 @@ impl NativeComponent for Browser {
                                 y,
                                 down: true,
                             }));
+                            app.stop_propagation();
+                        }
+                    }
+                })
+                .on_mouse_down(gpui::MouseButton::Right, {
+                    let input = input.clone();
+                    let context = self.context.clone();
+                    move |event, window, app| {
+                        if !input.pressed.get()
+                            && context.is_pointer_target(event.position)
+                            && let Some((x, y)) = input.point(event.position)
+                        {
+                            focus.focus(window, app);
+                            input.send(Command::Focus { focused: true });
+                            let request = input.context_requests.start(event.position);
+                            if !input.send(Command::ContextMenu { request, x, y }) {
+                                input.context_requests.cancel();
+                            }
                             app.stop_propagation();
                         }
                     }
@@ -518,6 +654,7 @@ impl NativeComponent for Browser {
                         if context.is_pointer_target(event.position)
                             && let Some((x, y)) = input.point(event.position)
                         {
+                            input.context_requests.cancel();
                             let delta = event.delta.pixel_delta(gpui::px(40.));
                             input.send(Command::Wheel {
                                 x,
@@ -532,6 +669,7 @@ impl NativeComponent for Browser {
                 .on_key_down({
                     let input = input.clone();
                     move |event, _, app| {
+                        input.context_requests.cancel();
                         if input.key(&event.keystroke, true, event.is_held) {
                             app.stop_propagation();
                         }

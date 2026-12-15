@@ -4,7 +4,7 @@ use nsh_shadcn::{IconName, icon};
 use workspace_protocol::{NOTE_PAGE_SIZE, NOTE_SEARCH_LIMIT, NotePage};
 
 use super::{
-    Zoom, action_button, active_underline, assistant::ChatSearch, duration, note_field,
+    Zoom, action_button, active_underline, assistant::AssistantPanel, duration, note_field,
     notes::NoteAssistant, status_text,
 };
 use crate::{
@@ -15,7 +15,7 @@ use crate::{
 pub(crate) fn workspace_search(
     browser: Signal<bool>,
     notes: NoteAssistant,
-    chat: ChatSearch,
+    chat: AssistantPanel,
     account: Account,
 ) -> impl IntoElement {
     let open = signal(false);
@@ -81,7 +81,7 @@ fn search_panel(
     input: ElementRef,
     browser: Signal<bool>,
     notes: NoteAssistant,
-    chat: ChatSearch,
+    chat: AssistantPanel,
     account: Account,
 ) -> impl IntoElement {
     let zoom = Zoom::current();

@@ -2,10 +2,13 @@ use nsh_core::{JsonValue, prelude::*};
 use nsh_shadcn::IconName;
 use workspace_protocol::servo::normalize_url;
 
-use super::servo::{BROWSER, Route};
+use super::{
+    menu::{MenuAt, browser_context_menu},
+    servo::{BROWSER, Route},
+};
 use crate::ui::{
-    Diagnostic, Feedback, Zoom, action_button, browser_address, browser_network_action,
-    external_browser_error, menu_action_icon,
+    Diagnostic, Feedback, NoteAssistant, Zoom, action_button, assistant::AssistantPanel,
+    browser_address, browser_network_action, external_browser_error, menu_action_icon,
 };
 
 #[derive(Clone, PartialEq)]
@@ -25,6 +28,8 @@ fn cloud_status() -> (u64, bool) {
 
 pub(crate) fn browser_view(
     selected: Signal<bool>,
+    notes: NoteAssistant,
+    assistant: AssistantPanel,
 ) -> (
     impl IntoElement,
     impl IntoIterator<Item = impl IntoElement>,
@@ -55,6 +60,23 @@ pub(crate) fn browser_view(
     let back = signal(0_i64);
     let forward = signal(0_i64);
     let reload = signal(0_i64);
+    let context = signal(None::<MenuAt>);
+    let context_image = signal(None::<(u64, Signal<String>, String)>);
+    let clear_context = move || {
+        context.set(None);
+        context_image.set(None);
+    };
+    effect(move || {
+        let _ = (
+            selected.get(),
+            navigation.get(),
+            back.get(),
+            forward.get(),
+            reload.get(),
+            zoom.factor(),
+        );
+        clear_context();
+    });
     let reset = move || {
         history.set((false, false));
         back.set(0);
@@ -253,52 +275,107 @@ pub(crate) fn browser_view(
         .child(when(
             move || !navigation.get().0.is_empty(),
             move || {
-                native(BROWSER)
+                let browser =
+                    native(BROWSER)
+                        .flex_1()
+                        .min_h_0()
+                        .label("网页")
+                        .prop("contextMenuOpen", move || {
+                            JsonValue::from(context.with(Option::is_some))
+                        })
+                        .prop("readContextImage", move || {
+                            context_image.with(|pending| {
+                                pending
+                                    .as_ref()
+                                    .map_or(JsonValue::Null, |(id, _, _)| JsonValue::from(*id))
+                            })
+                        })
+                        .prop("src", move || {
+                            let (url, revision, route) = navigation.get();
+                            if url.is_empty() {
+                                return JsonValue::Null;
+                            }
+                            serde_json::json!([url, revision, route])
+                        })
+                        .prop("zoom", move || JsonValue::from(f64::from(zoom.factor())))
+                        .prop("back", move || JsonValue::from(back.get()))
+                        .prop("forward", move || JsonValue::from(forward.get()))
+                        .prop("reload", move || JsonValue::from(reload.get()))
+                        .on_native_event(move |event: &NativeEvent| {
+                            if navigation.get_untracked().0.is_empty() {
+                                return;
+                            }
+                            match event.name.as_ref() {
+                                "contextMenu" if selected.get_untracked() => {
+                                    if let Ok(at) =
+                                        serde_json::from_value::<MenuAt>(event.data.clone())
+                                        && at.has_actions()
+                                    {
+                                        context_image.set(None);
+                                        context.set(Some(at));
+                                    }
+                                }
+                                "contextImage" if selected.get_untracked() => {
+                                    if let Ok((id, png)) =
+                                        serde_json::from_value::<(u64, Option<String>)>(
+                                            event.data.clone(),
+                                        )
+                                        && let Some((expected, target, url)) =
+                                            context_image.get_untracked()
+                                        && expected == id
+                                    {
+                                        context_image.set(None);
+                                        assistant.add_browser_image(target, &url, png);
+                                    }
+                                }
+                                "historyChanged" => {
+                                    history.set((
+                                        event.data["back"].as_bool().unwrap_or(false),
+                                        event.data["forward"].as_bool().unwrap_or(false),
+                                    ));
+                                }
+                                "location" => {
+                                    clear_context();
+                                    if let Some(uri) = event.data.as_str() {
+                                        loaded_url.replace(Some(uri.to_owned()));
+                                        address.set(uri.to_owned());
+                                    }
+                                }
+                                "loaded" => page.set(PageStatus::Idle),
+                                "loading" => {
+                                    clear_context();
+                                    page.set(PageStatus::Loading);
+                                }
+                                "error" => {
+                                    clear_context();
+                                    page.set(PageStatus::Failed(Diagnostic::new(
+                                        "网页加载失败",
+                                        event
+                                            .data
+                                            .as_str()
+                                            .unwrap_or("浏览引擎未提供错误信息")
+                                            .to_owned(),
+                                        "检查网址和当前网络连接，然后刷新。",
+                                    )));
+                                }
+                                _ => {}
+                            }
+                        });
+                view()
+                    .relative()
                     .flex_1()
                     .min_h_0()
-                    .label("网页")
-                    .prop("src", move || {
-                        let (url, revision, route) = navigation.get();
-                        if url.is_empty() {
-                            return JsonValue::Null;
-                        }
-                        serde_json::json!([url, revision, route])
-                    })
-                    .prop("zoom", move || JsonValue::from(f64::from(zoom.factor())))
-                    .prop("back", move || JsonValue::from(back.get()))
-                    .prop("forward", move || JsonValue::from(forward.get()))
-                    .prop("reload", move || JsonValue::from(reload.get()))
-                    .on_native_event(move |event: &NativeEvent| {
-                        if navigation.get_untracked().0.is_empty() {
-                            return;
-                        }
-                        match event.name.as_ref() {
-                            "historyChanged" => {
-                                history.set((
-                                    event.data["back"].as_bool().unwrap_or(false),
-                                    event.data["forward"].as_bool().unwrap_or(false),
-                                ));
+                    .child(browser)
+                    .child(browser_context_menu(
+                        context,
+                        notes,
+                        assistant,
+                        move |request, url| {
+                            if let Some(target) = assistant.composer_target() {
+                                context_image.set(Some((request, target, url)));
                             }
-                            "location" => {
-                                if let Some(uri) = event.data.as_str() {
-                                    loaded_url.replace(Some(uri.to_owned()));
-                                    address.set(uri.to_owned());
-                                }
-                            }
-                            "loaded" => page.set(PageStatus::Idle),
-                            "loading" => page.set(PageStatus::Loading),
-                            "error" => page.set(PageStatus::Failed(Diagnostic::new(
-                                "网页加载失败",
-                                event
-                                    .data
-                                    .as_str()
-                                    .unwrap_or("浏览引擎未提供错误信息")
-                                    .to_owned(),
-                                "检查网址和当前网络连接，然后刷新。",
-                            ))),
-                            _ => {}
-                        }
-                    })
+                        },
+                    ))
             },
         ));
     (

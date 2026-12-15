@@ -19,7 +19,7 @@ use nsh_shadcn::{ButtonElement, ButtonVariant, IconName, icon};
 
 use crate::config::{self, DEFAULT_WINDOW_SCALE, WINDOW_SCALE_RANGE};
 
-pub(crate) use notes::notes;
+pub(crate) use notes::{NoteAssistant, notes};
 
 const INSTANT_MS: f32 = 120.0;
 const FAST_MS: f32 = 180.0;
@@ -743,6 +743,17 @@ fn menu_chevron() -> nsh_core::element::Svg {
     icon(IconName::ChevronDown).size(Zoom::current().size(12.0))
 }
 
+pub(crate) fn styled_context_menu() -> nsh_base::ContextMenuElement {
+    context_menu().margin(px(8.0)).popup_style(|s| {
+        s.p_1()
+            .rounded(px(8.0))
+            .bg(move || theme().popover)
+            .border_1()
+            .border_color(move || theme().border)
+            .shadow_md()
+    })
+}
+
 pub(crate) fn selection_menu(
     trigger: impl IntoElement + 'static,
     selected: impl Fn() -> String + Copy + 'static,
@@ -750,17 +761,8 @@ pub(crate) fn selection_menu(
 ) -> nsh_base::ContextMenuElement {
     let snapshot = signal(String::new());
     let owner = Owner::current();
-    context_menu()
+    styled_context_menu()
         .trigger(trigger)
-        .margin(px(8.0))
-        .popup_style(|s| {
-            s.p_1()
-                .rounded(px(8.0))
-                .bg(move || theme().popover)
-                .border_1()
-                .border_color(move || theme().border)
-                .shadow_md()
-        })
         .on_open_change(move |event: &nsh_base::ContextMenuEvents| {
             if let nsh_base::ContextMenuEvents::OpenChange(true, _) = event {
                 snapshot.set(selected());

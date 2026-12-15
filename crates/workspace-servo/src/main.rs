@@ -8,11 +8,12 @@ use std::{
 
 use dpi::PhysicalSize;
 use servo::{
-    Code, DeviceIntRect, DeviceIntSize, DevicePoint, EventLoopWaker, InputEvent, KeyState,
-    KeyboardEvent, LoadStatus, Location, Modifiers, MouseButton, MouseButtonAction,
-    MouseButtonEvent, MouseMoveEvent, NavigationRequest, Preferences, RenderingContext,
-    ServoBuilder, SoftwareRenderingContext, WebView, WebViewBuilder, WebViewDelegate, WheelDelta,
-    WheelEvent, WheelMode,
+    Code, ContextMenu, ContextMenuAction, ContextMenuItem, DeviceIntRect, DeviceIntSize,
+    DevicePoint, EmbedderControl, EmbedderControlId, EventLoopWaker, InputEvent, InputEventId,
+    InputEventResult, JSValue, KeyState, KeyboardEvent, LoadStatus, Location, Modifiers,
+    MouseButton, MouseButtonAction, MouseButtonEvent, MouseMoveEvent, NavigationRequest,
+    Preferences, RenderingContext, ServoBuilder, SoftwareRenderingContext, WebView, WebViewBuilder,
+    WebViewDelegate, WheelDelta, WheelEvent, WheelMode,
 };
 use url::Url;
 use workspace_protocol::servo::{self as wire, Command, Event, Viewport, frame_len};
@@ -30,13 +31,168 @@ impl EventLoopWaker for Waker {
     }
 }
 
+#[derive(Clone, Copy)]
+struct ContextRequest {
+    id: u64,
+    x: f32,
+    y: f32,
+}
+
 #[derive(Default)]
 struct Delegate {
     dirty: Cell<bool>,
-    events: RefCell<Vec<Event>>,
+    events: Rc<RefCell<Vec<Event>>>,
+    latest_context: Rc<Cell<Option<u64>>>,
+    queued_context: Cell<Option<ContextRequest>>,
+    context_probe: Cell<Option<(InputEventId, ContextRequest)>>,
+    native_menu: RefCell<Option<ContextMenu>>,
+    image_hit: RefCell<Option<(ContextRequest, String)>>,
+    image_request: Rc<Cell<Option<u64>>>,
+}
+
+impl Delegate {
+    fn cancel_context_probe(&self) {
+        self.queued_context.set(None);
+        self.latest_context.set(None);
+        self.native_menu.take();
+    }
+
+    fn cancel_context_menu(&self) {
+        self.cancel_context_probe();
+        self.image_hit.take();
+        self.image_request.set(None);
+    }
+
+    fn read_context_image(&self, webview: &WebView, request: u64) {
+        let mut hit = self.image_hit.borrow_mut();
+        let matching = hit.as_ref().is_some_and(|(hit, _)| hit.id == request);
+        let Some((hit, url)) = matching.then(|| hit.take()).flatten() else {
+            self.events
+                .borrow_mut()
+                .push(Event::ContextImage { request, png: None });
+            return;
+        };
+        self.image_request.set(Some(request));
+        let current = self.image_request.clone();
+        let events = self.events.clone();
+        webview.evaluate_javascript(image_script(hit, &url), move |result| {
+            if current.get() != Some(request) {
+                return;
+            }
+            current.set(None);
+            let png = match result {
+                Ok(JSValue::String(data))
+                    if data.len() <= wire::MAX_CONTEXT_PNG_BASE64
+                        && !data.is_empty()
+                        && data.bytes().all(|b| {
+                            b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=')
+                        }) =>
+                {
+                    Some(data)
+                }
+                _ => None,
+            };
+            events
+                .borrow_mut()
+                .push(Event::ContextImage { request, png });
+        });
+    }
+
+    fn probe_context_menu(&self, webview: &WebView) {
+        // Servo's menu doesn't carry the triggering input ID. Keep one secondary press in flight
+        // until its input acknowledgement, even when a newer request replaces it.
+        if self.context_probe.get().is_none()
+            && let Some(request) = self.queued_context.take()
+        {
+            let id = mouse_button(webview, request.x, request.y, MouseButton::Secondary, true);
+            self.context_probe.set(Some((id, request)));
+            mouse_button(webview, request.x, request.y, MouseButton::Secondary, false);
+        }
+    }
 }
 
 impl WebViewDelegate for Delegate {
+    fn show_embedder_control(&self, _: WebView, control: EmbedderControl) {
+        if let EmbedderControl::ContextMenu(menu) = control
+            && self.context_probe.get().is_some()
+        {
+            self.native_menu.replace(Some(menu));
+        }
+    }
+
+    fn hide_embedder_control(&self, _: WebView, id: EmbedderControlId) {
+        if self
+            .native_menu
+            .borrow()
+            .as_ref()
+            .is_some_and(|menu| menu.id() == id)
+        {
+            self.native_menu.take();
+        }
+    }
+
+    fn notify_input_event_handled(&self, webview: WebView, id: InputEventId, _: InputEventResult) {
+        let Some((probe, request)) = self.context_probe.get() else {
+            return;
+        };
+        if probe != id {
+            return;
+        }
+        self.context_probe.set(None);
+        let native = self.native_menu.take();
+        if self.latest_context.get() != Some(request.id) {
+            return;
+        }
+        let Some(native) = native else { return };
+        let info = native.element_info();
+        let mut menu = wire::ContextMenu {
+            link: info.link_url.as_ref().and_then(context_address),
+            image: info.image_url.as_ref().and_then(context_address),
+            selection: None,
+        };
+        self.image_hit
+            .replace(menu.image.as_ref().map(|url| (request, url.clone())));
+        let can_copy = native.items().iter().any(|item| {
+            matches!(
+                item,
+                ContextMenuItem::Item {
+                    action: ContextMenuAction::Copy,
+                    enabled: true,
+                    ..
+                }
+            )
+        });
+        native.dismiss();
+        if can_copy {
+            let latest = self.latest_context.clone();
+            let events = self.events.clone();
+            // The native control reports eligibility, not the text. Do not bridge Servo's
+            // page-accessible clipboard delegate to the host clipboard.
+            webview.evaluate_javascript(selection_script(request.x, request.y), move |result| {
+                if latest.get() != Some(request.id) {
+                    return;
+                }
+                if let Ok(JSValue::String(text)) = result
+                    && !text.is_empty()
+                    && !text.contains('\0')
+                    && text.chars().count() <= 12_000
+                    && json_string_fits(&text, 32 * 1024)
+                {
+                    menu.selection = Some(text);
+                }
+                events.borrow_mut().push(Event::ContextMenu {
+                    request: request.id,
+                    menu,
+                });
+            });
+        } else {
+            self.events.borrow_mut().push(Event::ContextMenu {
+                request: request.id,
+                menu,
+            });
+        }
+    }
+
     fn notify_new_frame_ready(&self, _: WebView) {
         self.dirty.set(true);
     }
@@ -48,6 +204,7 @@ impl WebViewDelegate for Delegate {
     }
 
     fn notify_history_changed(&self, _: WebView, entries: Vec<Url>, current: usize) {
+        self.cancel_context_menu();
         if let Some(url) = entries.get(current).filter(|url| wire::is_web_url(url)) {
             self.events.borrow_mut().push(Event::Location {
                 url: url.to_string(),
@@ -59,7 +216,10 @@ impl WebViewDelegate for Delegate {
 
     fn notify_load_status_changed(&self, _: WebView, status: LoadStatus) {
         let event = match status {
-            LoadStatus::Started => Event::Loading,
+            LoadStatus::Started => {
+                self.cancel_context_menu();
+                Event::Loading
+            }
             LoadStatus::Complete | LoadStatus::Stopped => Event::Loaded,
             LoadStatus::HeadParsed => return,
         };
@@ -67,8 +227,90 @@ impl WebViewDelegate for Delegate {
     }
 
     fn notify_crashed(&self, _: WebView, _: String, _: Option<String>) {
+        self.cancel_context_menu();
         self.events.borrow_mut().push(Event::Failed);
     }
+}
+
+fn json_string_fits(text: &str, bytes: usize) -> bool {
+    text.len() <= bytes && serde_json::to_string(text).is_ok_and(|value| value.len() <= bytes)
+}
+
+fn context_address(url: &Url) -> Option<String> {
+    // These are displayed or copied as text, never passed to navigation or a downloader.
+    json_string_fits(url.as_str(), 8 * 1024).then(|| url.to_string())
+}
+
+fn selection_script(x: f32, y: f32) -> String {
+    context_script(
+        x,
+        y,
+        r#"
+        if (element.localName === 'input' || element.localName === 'textarea') {
+            if (element.type === 'password') return '';
+            const start = element.selectionStart, end = element.selectionEnd;
+            return start != null && end > start && end - start <= 12000
+                ? element.value.slice(start, end) : '';
+        }
+        const text = w.getSelection()?.toString();
+        return text && text.length <= 12000 ? text : '';
+    "#,
+    )
+}
+
+fn image_script(hit: ContextRequest, url: &str) -> String {
+    let url = serde_json::Value::from(url).to_string();
+    let edge = wire::MAX_CONTEXT_PNG_EDGE;
+    let limit = wire::MAX_CONTEXT_PNG_BASE64;
+    context_script(
+        hit.x,
+        hit.y,
+        &format!(
+            r#"
+        if (element.localName !== 'img' || element.currentSrc !== {url}
+            || !element.complete || !element.naturalWidth || !element.naturalHeight) return '';
+        // Read pixels already in this document. Never assign a src or fetch the URL.
+        try {{
+            const canvas = w.document.createElement('canvas');
+            const context = canvas.getContext('2d');
+            const prefix = 'data:image/png;base64,';
+            for (const edge of [{edge}, 160, 96]) {{
+                const scale = Math.min(1, edge / Math.max(element.naturalWidth, element.naturalHeight));
+                canvas.width = Math.max(1, Math.round(element.naturalWidth * scale));
+                canvas.height = Math.max(1, Math.round(element.naturalHeight * scale));
+                context.drawImage(element, 0, 0, canvas.width, canvas.height);
+                const png = canvas.toDataURL('image/png');
+                if (png.startsWith(prefix) && png.length <= {limit} + prefix.length) {{
+                    return png.slice(prefix.length);
+                }}
+            }}
+        }} catch (_) {{}}
+        return '';
+    "#
+        ),
+    )
+}
+
+fn context_script(x: f32, y: f32, action: &str) -> String {
+    format!(
+        r#"(() => {{
+        let w = window, x = {x} / devicePixelRatio, y = {y} / devicePixelRatio;
+        for (let depth = 0; depth < 8; depth++) {{
+            const element = w.document.elementFromPoint(x, y);
+            if (!element) return '';
+            if (element.localName === 'iframe' || element.localName === 'frame') {{
+                if (!element.contentDocument) return '';
+                const rect = element.getBoundingClientRect();
+                x -= rect.left + element.clientLeft;
+                y -= rect.top + element.clientTop;
+                w = element.contentWindow;
+                continue;
+            }}
+            {action}
+        }}
+        return '';
+    }})()"#
+    )
 }
 
 #[cfg(windows)]
@@ -254,23 +496,24 @@ fn run(
                         continue;
                     }
                     if let Some(hover) = hover.take() {
-                        apply(&webview, &mut viewport, hover);
+                        apply(&webview, &delegate, &mut viewport, hover);
                     }
                     if let Command::MouseButton { down, .. } = command {
                         dragging = down;
                     }
-                    apply(&webview, &mut viewport, command);
+                    apply(&webview, &delegate, &mut viewport, command);
                 }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => return Ok(()),
             }
         }
         if let Some(hover) = hover {
-            apply(&webview, &mut viewport, hover);
+            apply(&webview, &delegate, &mut viewport, hover);
         }
         if processed != 0 {
             last_input = Some(Instant::now());
         }
+        delegate.probe_context_menu(&webview);
         servo.spin_event_loop();
         for event in delegate.events.borrow_mut().drain(..) {
             wire::write_line(&mut output, &event)?;
@@ -296,7 +539,9 @@ fn run(
             }
         }
         output.flush()?;
-        if processed < 32 {
+        if processed < 32
+            && !(delegate.context_probe.get().is_none() && delegate.queued_context.get().is_some())
+        {
             if delegate.dirty.get() {
                 let _ = events.recv_timeout(deadline.saturating_duration_since(Instant::now()));
             } else {
@@ -306,7 +551,38 @@ fn run(
     }
 }
 
-fn apply(webview: &WebView, current: &mut Viewport, command: Command) {
+fn mouse_button(
+    webview: &WebView,
+    x: f32,
+    y: f32,
+    button: MouseButton,
+    down: bool,
+) -> InputEventId {
+    let action = if down {
+        MouseButtonAction::Down
+    } else {
+        MouseButtonAction::Up
+    };
+    webview.notify_input_event(InputEvent::MouseButton(MouseButtonEvent::new(
+        action,
+        button,
+        DevicePoint::new(x, y).into(),
+    )))
+}
+
+fn apply(webview: &WebView, delegate: &Delegate, current: &mut Viewport, command: Command) {
+    match &command {
+        Command::MouseMove { .. }
+        | Command::ContextMenu { .. }
+        | Command::ReadContextImage { .. }
+        | Command::Focus { focused: true } => {}
+        Command::Focus { focused: false }
+        | Command::MouseButton { .. }
+        | Command::Key { .. }
+        | Command::Wheel { .. }
+        | Command::Resize(_) => delegate.cancel_context_probe(),
+        _ => delegate.cancel_context_menu(),
+    }
     match command {
         Command::Resize(viewport) if frame_len(viewport.width, viewport.height).is_some() => {
             *current = viewport;
@@ -326,17 +602,20 @@ fn apply(webview: &WebView, current: &mut Viewport, command: Command) {
             )));
         }
         Command::MouseButton { x, y, down } => {
-            let action = if down {
-                MouseButtonAction::Down
-            } else {
-                MouseButtonAction::Up
-            };
-            webview.notify_input_event(InputEvent::MouseButton(MouseButtonEvent::new(
-                action,
-                MouseButton::Primary,
-                DevicePoint::new(x, y).into(),
-            )));
+            mouse_button(webview, x, y, MouseButton::Primary, down);
         }
+        Command::ContextMenu { request, x, y } => {
+            if x >= 0. && y >= 0. && x < current.width as f32 && y < current.height as f32 {
+                delegate.image_hit.take();
+                delegate.image_request.set(None);
+                delegate.latest_context.set(Some(request));
+                delegate
+                    .queued_context
+                    .set(Some(ContextRequest { id: request, x, y }));
+                delegate.probe_context_menu(webview);
+            }
+        }
+        Command::ReadContextImage { request } => delegate.read_context_image(webview, request),
         Command::Focus { focused } => webview.set_focused(focused),
         Command::Key {
             key,

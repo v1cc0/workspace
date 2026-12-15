@@ -6,6 +6,7 @@ mod isolation;
 #[cfg(windows)]
 #[path = "browser/windows.rs"]
 mod isolation;
+mod menu;
 mod servo;
 mod view;
 
