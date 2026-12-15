@@ -663,6 +663,20 @@ mod xray {
             certificate = "cert.pem"
             private_key = "key.pem"
             trust_certificate = "cert.pem"
+            [accounts."42"]
+            hysteria_address = "2001:470:c:eba::11"
+            hysteria_port = 65443
+            hysteria_auth = "fixture-account-a"
+            xhttp_port = 443
+            xhttp_path = "/workspace/"
+            vless_id = "27848739-7e62-4138-9fd3-098a63964b6b"
+            [accounts."43"]
+            hysteria_address = "2001:470:c:eba::11"
+            hysteria_port = 65443
+            hysteria_auth = "fixture-account-b"
+            xhttp_port = 443
+            xhttp_path = "/workspace/"
+            vless_id = "27848739-7e62-4138-9fd3-098a63964b6c"
             "#
         )
     }
@@ -671,7 +685,7 @@ mod xray {
         let mut db = open(":memory:").await.unwrap();
         migrate(&mut db).await.unwrap();
         db.execute(
-            "INSERT INTO users VALUES (42, 'octocat'), (43, 'another')",
+            "INSERT INTO users VALUES (42, 'octocat'), (43, 'another'), (44, 'unassigned')",
             (),
         )
         .await
@@ -681,6 +695,7 @@ mod xray {
             ('b', 42, now() + 300),
             ('c', 42, now() - 1),
             ('d', 43, now() + 300),
+            ('f', 44, now() + 300),
         ] {
             db.execute(
                 "INSERT INTO sessions VALUES (?1, ?2, ?3)",
@@ -699,11 +714,12 @@ mod xray {
             .local_addr()
             .unwrap()
             .port();
-        let settings: tunnel::Settings = toml::from_str(&settings(
+        let mut settings: tunnel::Settings = toml::from_str(&settings(
             &format!("127.0.0.1:{port}"),
             "cloud.ws.studiov.top",
         ))
         .unwrap();
+        let accounts = settings.take_accounts().unwrap();
         let (listener, acceptor, info) = settings.bind(dir.path()).await.unwrap();
         let mut roots = RootCertStore::empty();
         let trusted =
@@ -721,6 +737,7 @@ mod xray {
         let origin = Url::parse(&format!("http://{}/", http.local_addr().unwrap())).unwrap();
         let mut app = App::new(db, origin, Url::parse(GATEWAY).unwrap()).unwrap();
         app.tunnel_config = Some(info);
+        app.tunnel_accounts = accounts;
         let app = Arc::new(app);
         let server = TestServer {
             task: serve(http, app.clone().routes()).await,
@@ -853,6 +870,19 @@ mod xray {
         }
     }
 
+    #[test]
+    fn account_grants_reject_shared_credentials_and_invalid_addresses() {
+        let config = settings("127.0.0.1:9443", "cloud.ws.studiov.top");
+        for (from, to) in [
+            ("fixture-account-b", "fixture-account-a"),
+            ("098a63964b6c", "098a63964b6b"),
+            ("2001:470:c:eba::11", "::1"),
+        ] {
+            let mut parsed: tunnel::Settings = toml::from_str(&config.replace(from, to)).unwrap();
+            assert!(parsed.take_accounts().is_err());
+        }
+    }
+
     #[tokio::test]
     async fn tunnel_config_requires_a_session_and_advertises_the_bound_gateway() {
         let (server, listener, _, _) = setup().await;
@@ -866,28 +896,43 @@ mod xray {
                 StatusCode::UNAUTHORIZED
             );
         }
-        let config: Value = server
+        for (char, expected) in [('a', "fixture-account-a"), ('d', "fixture-account-b")] {
+            let response = server
+                .http
+                .get(url.clone())
+                .bearer_auth(token(char))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+            let profile: wire::CloudProfile =
+                response.error_for_status().unwrap().json().await.unwrap();
+            assert!(profile.valid());
+            assert_eq!(profile.hysteria_auth, expected);
+        }
+        assert_eq!(
+            server
+                .http
+                .get(url.clone())
+                .bearer_auth(token('f'))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        let disabled: Value = server
             .http
-            .get(url)
-            .bearer_auth(token('a'))
+            .get(server.url("/v1/me"))
+            .bearer_auth(token('f'))
             .send()
             .await
-            .unwrap()
-            .error_for_status()
             .unwrap()
             .json()
             .await
             .unwrap();
-        assert_eq!(
-            config,
-            json!({
-                "version": 2,
-                "endpoint": "cloud.ws.studiov.top",
-                "server_name": "localhost",
-                "trust_pem": server.app.tunnel_config.as_ref().unwrap().trust_pem,
-                "gateway_port": listener.local_addr().unwrap().port(),
-            })
-        );
+        assert_eq!(disabled["id"], 44);
+        assert!(disabled.get("tunnel").is_none());
         let profile: Value = server
             .http
             .get(server.url("/v1/me"))
@@ -901,7 +946,26 @@ mod xray {
             .await
             .unwrap();
         assert_eq!(profile["id"], 42);
-        assert_eq!(profile["tunnel"], config);
+        assert_eq!(
+            profile["tunnel"],
+            json!({
+                "version":wire::VERSION,"endpoint":"cloud.ws.studiov.top", "server_name":"localhost",
+                "trust_pem":server.app.tunnel_config.as_ref().unwrap().trust_pem,
+                "gateway_port":listener.local_addr().unwrap().port(),
+            })
+        );
+        logout(&server, 'a').await;
+        assert_eq!(
+            server
+                .http
+                .get(url)
+                .bearer_auth(token('a'))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
         server.task.abort();
     }
 
@@ -930,6 +994,7 @@ mod xray {
                 (wire::VERSION, '!'),
                 (wire::VERSION, 'c'),
                 (wire::VERSION, 'e'),
+                (wire::VERSION, 'f'),
             ] {
                 assert_eq!(
                     authenticate(&client, address, version, token).await.1,

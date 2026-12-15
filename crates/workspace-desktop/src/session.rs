@@ -361,6 +361,23 @@ impl Api {
         Ok((profile, tunnel))
     }
 
+    pub(crate) async fn cloud_profile(
+        &self,
+        token: &str,
+    ) -> Result<workspace_protocol::CloudProfile, Error> {
+        let reply = self
+            .client
+            .get(self.url("/v1/tunnel/config"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(|_| Error::Unavailable)?;
+        if reply.status() == StatusCode::NOT_FOUND {
+            return Err(Error::TunnelUnavailable);
+        }
+        decode(expect_status(reply, StatusCode::OK)?).await
+    }
+
     pub async fn notes(
         &self,
         token: &str,

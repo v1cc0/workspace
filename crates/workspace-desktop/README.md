@@ -69,19 +69,9 @@ cargo build --release --locked --manifest-path crates/workspace-xray/Cargo.toml 
 
 登录、同步和助手只使用 Workspace HTTPS API，默认是 `https://ws.studiov.top`。云端浏览和笔记外链图片使用 [Workspace 网关](../workspace-server/README.md#远程浏览)。API 下发网关主机名、内层 TLS 名称、端口和可选的公开信任证书。主程序在内层 TLS 中验证 Workspace 会话。Servo 不接收 Xray 凭据，Xray 不接收 Workspace 登录令牌的明文。
 
-在与 `config.toml` 相同的目录创建 `xray.toml`，仅允许当前用户读取。以下端口和路径仅为示例。请替换为管理员分配的专用入口和凭据，不要把文件提交到仓库。
+桌面无需本地隧道配置文件。管理员在服务端按 GitHub 数字 ID 授权。未授权的账户仍可登录、同步或使用助手。桌面按服务器和账户把非敏感网关信息保存到加密的 `workspace.db`。Xray 认证信息只通过已登录的 HTTPS 请求取得，留在内存，经匿名管道交给 `workspace-cloud`，不写入数据库或命令行。应用不会读取或自动删除旧的明文文件。迁移后请撤销旧凭据并自行清理旧文件。
 
-```toml
-endpoint = "cloud.ws.studiov.top"
-hysteria_address = "2001:470:c:eba::11"
-hysteria_port = 443
-hysteria_auth = "<设备专用凭据>"
-xhttp_port = 443
-xhttp_path = "/workspace/"
-vless_id = "<设备专用 UUID>"
-```
-
-`endpoint` 必须与服务端下发的域名一致。`hysteria_address` 必填，必须是 IPv6 地址；Hysteria 2 直接连接该地址，不查询 DNS，仍以 `endpoint` 作为 TLS SNI 并验证证书。VLESS/XHTTP 使用 `endpoint` 作为连接域名、HTTP Host 和 TLS 名称。两个入口都要提供该域名的受信任证书。优先尝试 Hysteria 2；若建立连接失败，尝试 Ferron 后的 VLESS/XHTTP，后续优先复用成功的通道。网关拒绝认证时立即停用会话，不切换入口。发出目标地址后不重试。没有匹配配置或可用通道时，云端浏览和外链图片不可用，不影响登录或本机浏览。
+`hysteria_address` 必填，必须是 IPv6 地址；Hysteria 2 直接连接该地址，不查询 DNS，仍以 `endpoint` 作为 TLS SNI 并验证证书。VLESS/XHTTP 使用 `endpoint` 作为连接域名、HTTP Host 和 TLS 名称。两个入口都要提供该域名的受信任证书。优先尝试 Hysteria 2；若建立连接失败，尝试 Ferron 后的 VLESS/XHTTP，后续优先复用成功的通道。网关拒绝认证时立即停用会话，不切换入口。发出目标地址后不重试。没有匹配配置或可用通道时，云端浏览和外链图片不可用，不影响登录或本机浏览。
 
 根目录的 `cargo build --release` 生成 `workspace`（NSH 桌面）和 `workspace-server`（登录服务）。二进制位于 Cargo 构建目录的 `release/` 下，本项目默认路径为 `target/release/`。如果 Cargo 配置了自定义构建目录，运行 `cargo metadata --no-deps --format-version 1` 查看 `target_directory`。要直接输入 `workspace` 启动，请将对应的 `release/` 目录加入 `PATH`。
 

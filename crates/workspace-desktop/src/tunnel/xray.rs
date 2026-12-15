@@ -1,15 +1,10 @@
 //! The sidecar only knows the carrier credentials. Workspace authenticates inside TLS.
-use std::{
-    io,
-    net::{Ipv6Addr, SocketAddr},
-    process::Stdio,
-};
+use std::{io, net::SocketAddr, process::Stdio};
 
 use base64::{
     Engine,
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
 };
-use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -17,23 +12,12 @@ use tokio::{
     process::{Child, Command},
     sync::OnceCell,
 };
+use workspace_protocol::CloudProfile;
 
-use crate::{config, session::Error};
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Settings {
-    endpoint: String,
-    hysteria_address: Ipv6Addr,
-    hysteria_port: u16,
-    hysteria_auth: String,
-    xhttp_port: u16,
-    xhttp_path: String,
-    vless_id: String,
-}
+use crate::session::Error;
 
 pub(super) struct Carrier {
-    outbound: Value,
+    pub(super) outbound: Value,
     relay: OnceCell<Relay>,
 }
 
@@ -43,50 +27,32 @@ struct Relay {
     authorization: String,
 }
 
-pub(super) fn carriers(endpoint: &str) -> Result<[Carrier; 2], Error> {
-    let path = config::config_dir()
-        .ok_or(Error::Configuration)?
-        .join("xray.toml");
-    let text = std::fs::read_to_string(path).map_err(|_| Error::TunnelUnavailable)?;
-    let settings = toml::from_str::<Settings>(&text).map_err(|_| Error::Configuration)?;
-    settings.carriers(endpoint)
-}
-
-impl Settings {
-    fn carriers(self, host: &str) -> Result<[Carrier; 2], Error> {
-        if self.endpoint != host
-            || self.hysteria_port == 0
-            || self.xhttp_port == 0
-            || self.hysteria_auth.is_empty()
-            || self.vless_id.is_empty()
-            || !self.xhttp_path.starts_with('/')
-            || self.xhttp_path.chars().any(char::is_control)
-        {
-            return Err(Error::Configuration);
-        }
-        let hysteria = json!({
-            "protocol":"hysteria",
-            "settings":{"version":2,"address":self.hysteria_address,"port":self.hysteria_port},
-            "streamSettings":{
-                "network":"hysteria", "security":"tls",
-                "tlsSettings":{"serverName":host,"alpn":["h3"]},
-                "hysteriaSettings":{"version":2,"auth":self.hysteria_auth}
-            }
-        });
-        let xhttp = json!({
-            "protocol":"vless",
-            "settings":{"address":host,"port":self.xhttp_port,"id":self.vless_id,"encryption":"none"},
-            "streamSettings":{
-                "network":"xhttp", "security":"tls",
-                "tlsSettings":{"serverName":host,"alpn":["h2","http/1.1"]},
-                "xhttpSettings":{"host":host,"path":self.xhttp_path}
-            }
-        });
-        Ok([hysteria, xhttp].map(|outbound| Carrier {
-            outbound,
-            relay: OnceCell::new(),
-        }))
+pub(super) fn carriers(settings: CloudProfile, host: &str) -> Result<[Carrier; 2], Error> {
+    if !settings.valid() {
+        return Err(Error::InvalidResponse);
     }
+    let hysteria = json!({
+        "protocol":"hysteria",
+        "settings":{"version":2,"address":settings.hysteria_address,"port":settings.hysteria_port},
+        "streamSettings":{
+            "network":"hysteria", "security":"tls",
+            "tlsSettings":{"serverName":host,"alpn":["h3"]},
+            "hysteriaSettings":{"version":2,"auth":settings.hysteria_auth}
+        }
+    });
+    let xhttp = json!({
+        "protocol":"vless",
+        "settings":{"address":host,"port":settings.xhttp_port,"id":settings.vless_id,"encryption":"none"},
+        "streamSettings":{
+            "network":"xhttp", "security":"tls",
+            "tlsSettings":{"serverName":host,"alpn":["h2","http/1.1"]},
+            "xhttpSettings":{"host":host,"path":settings.xhttp_path}
+        }
+    });
+    Ok([hysteria, xhttp].map(|outbound| Carrier {
+        outbound,
+        relay: OnceCell::new(),
+    }))
 }
 
 impl Carrier {
@@ -183,24 +149,22 @@ impl Carrier {
 fn generated_outbounds_use_ipv6_for_hysteria_and_dns_for_tls_and_xhttp() {
     let host = "cloud.fixture.invalid";
     let config = r#"
-endpoint = "cloud.fixture.invalid"
 hysteria_port = 443
 hysteria_auth = "test-only"
 xhttp_port = 443
 xhttp_path = "/fixture"
 vless_id = "27848739-7e62-4138-9fd3-098a63964b6b"
 "#;
-    assert!(toml::from_str::<Settings>(config).is_err());
+    assert!(toml::from_str::<CloudProfile>(config).is_err());
     for invalid in ["127.0.0.1", host] {
         assert!(
-            toml::from_str::<Settings>(&format!("{config}hysteria_address = \"{invalid}\""))
+            toml::from_str::<CloudProfile>(&format!("{config}hysteria_address = \"{invalid}\""))
                 .is_err()
         );
     }
-    let settings: Settings =
+    let settings: CloudProfile =
         toml::from_str(&format!("{config}hysteria_address = \"2001:db8::11\"")).unwrap();
-    let [hysteria, xhttp] = settings
-        .carriers(host)
+    let [hysteria, xhttp] = carriers(settings, host)
         .unwrap()
         .map(|carrier| carrier.outbound);
     assert_eq!(hysteria["settings"]["address"], "2001:db8::11");
@@ -221,6 +185,7 @@ vless_id = "27848739-7e62-4138-9fd3-098a63964b6b"
 #[tokio::test]
 #[ignore = "requires workspace-cloud in crates/workspace-xray/target/debug"]
 async fn sidecars_contact_only_the_configured_loopback_carriers() -> anyhow::Result<()> {
+    use std::net::Ipv6Addr;
     use tokio::{
         net::{TcpListener, UdpSocket},
         time::timeout,
@@ -228,8 +193,7 @@ async fn sidecars_contact_only_the_configured_loopback_carriers() -> anyhow::Res
     let udp = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).await?;
     let tcp = TcpListener::bind("127.0.0.1:0").await?;
     let gateway = TcpListener::bind("127.0.0.1:0").await?;
-    let settings = Settings {
-        endpoint: "cloud.fixture.invalid".into(),
+    let settings = CloudProfile {
         hysteria_address: Ipv6Addr::LOCALHOST,
         hysteria_port: udp.local_addr()?.port(),
         hysteria_auth: "test-only".into(),
@@ -237,7 +201,7 @@ async fn sidecars_contact_only_the_configured_loopback_carriers() -> anyhow::Res
         xhttp_path: "/fixture".into(),
         vless_id: "27848739-7e62-4138-9fd3-098a63964b6b".into(),
     };
-    let mut routes = settings.carriers("cloud.fixture.invalid").unwrap();
+    let mut routes = carriers(settings, "cloud.fixture.invalid").unwrap();
     // Keep XHTTP on loopback without resolving the fixture's TLS name.
     routes[1].outbound["settings"]["address"] = json!("127.0.0.1");
     let port = gateway.local_addr()?.port();

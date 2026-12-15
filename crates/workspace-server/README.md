@@ -67,17 +67,26 @@ endpoint = "cloud.ws.studiov.top"
 server_name = "cloud.ws.studiov.top"
 certificate = "fullchain.pem"
 private_key = "privkey.pem"
+
+# 示例：42 必须替换为获授权账户的 GitHub 数字 ID。
+[tunnel.accounts."42"]
+hysteria_address = "2001:470:c:eba::11"
+hysteria_port = 65443
+hysteria_auth = "<独立的随机口令>"
+xhttp_port = 443
+xhttp_path = "/workspace/"
+vless_id = "<独立的 UUID>"
 ```
 
 `listen` 是 Workspace 内层 TLS 的 TCP 监听地址，只允许 `127.0.0.1` 和非零端口。`server_name` 用于验证内层网关证书。内层证书和私钥可使用绝对路径，也可相对于服务端配置目录；续期后重启服务。
 
-`endpoint` 不含端口。Hysteria 2 直连桌面 `xray.toml` 中的 `hysteria_address`（例如 `2001:470:c:eba::11`），不解析 `endpoint`，但仍用它发送 TLS SNI 和验证证书。VLESS/XHTTP 通过 DNS 连接 `endpoint`，由 Ferron 反向代理。两个外层入口都需要桌面信任且匹配 `cloud.ws.studiov.top` 的证书。`*.studiov.top` 只匹配一层子域，不覆盖该名称。Cloudflare Origin CA 不是直连客户端默认信任的公共 CA。
+`endpoint` 不含端口。Hysteria 2 直连服务端为此账户配置的 `hysteria_address`（例如 `2001:470:c:eba::11`），不解析 `endpoint`，但仍用它发送 TLS SNI 和验证证书。VLESS/XHTTP 通过 DNS 连接 `endpoint`，由 Ferron 反向代理。两个外层入口都需要桌面信任且匹配 `cloud.ws.studiov.top` 的证书。`*.studiov.top` 只匹配一层子域，不覆盖该名称。Cloudflare Origin CA 不是直连客户端默认信任的公共 CA。
 
 登录和 API 单独使用 `https://ws.studiov.top`。
 
-Xray 入站必须专供 Workspace 使用，并在 Xray 服务端将该入站的目标严格限制为 `127.0.0.1:9443`。拒绝其他所有目标，不得配置为通用代理，也不得公开 Workspace 的内层监听端口。桌面通过单独的渠道取得 [Xray 凭据](../workspace-desktop/README.md#云端隧道设置)；Workspace API 不下发这些凭据。旧配置须改成上述 TCP 监听及不含端口的域名，并移除额外的监听字段；没有旧传输回退。
+Xray 入站必须专供 Workspace 使用，并在 Xray 服务端将该入站的目标严格限制为 `127.0.0.1:9443`。拒绝其他所有目标，不得配置为通用代理，也不得公开 Workspace 的内层监听端口。服务端配置文件仅限服务用户读取（`0600`）。每个账户使用独立的口令和 UUID。管理员要同时配置 Xray 入站与 Workspace 授权表，修改后重启对应服务。删除授权时还须在 Xray 撤销对应凭据。旧配置须改成上述 TCP 监听及不含端口的域名，并移除额外的监听字段；没有旧传输回退。
 
-已认证的 `/v1/me` 和 `/v1/tunnel/config` 返回协议版本 2、外层主机名、内层 TLS 名称及从监听地址取得的 `gateway_port`。如果内层使用私有 CA，可在 `[tunnel]` 中设置 `trust_certificate`，指向该 CA 的公开 PEM 证书。服务端会通过这些 API 下发公开证书，桌面仍验证 `server_name`。不要将 `trust_certificate` 指向私钥。
+已授权账户的 `/v1/me` 只公布隧道元数据，包括版本、外层主机名、内层 TLS 名称及 `gateway_port`。桌面通过同一个登录会话调用 `/v1/tunnel/config` 获取该账户的连接参数与凭据。响应禁止缓存，反向代理不得记录响应体。未授权的账户不会收到隧道元数据，配置接口返回 404，网关也拒绝该账户的连接。如果内层使用私有 CA，可在 `[tunnel]` 中设置 `trust_certificate`，指向该 CA 的公开 PEM 证书。服务端会通过 `/v1/me` 下发公开证书，桌面仍验证 `server_name`。不要将 `trust_certificate` 指向私钥。
 
 如果 VPS 已有 `he-router` 的 HE 路由，可在 `[tunnel]` 加上 `he_router_config = "/data/he-router/config.toml"`。Workspace 读取 `ipv6_prefix` 和 `[server]` 的 `auth-token`，用它们为每个已认证的 Workspace 会话派生源 IPv6。密钥留在 VPS。支持 IPv6 的目标优先使用 HE 地址。仅支持 IPv4 的目标继续走 VPS 的 IPv4。VPS 需要启用 `net.ipv6.ip_nonlocal_bind`，并将该前缀路由到本机。
 

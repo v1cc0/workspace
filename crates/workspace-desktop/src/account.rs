@@ -429,25 +429,24 @@ impl Account {
         token: String,
         transport: Option<TunnelConfig>,
     ) {
-        if transport.is_none() {
+        if !tunnel::matches_session(&token, transport.as_ref()) {
             self.close_tunnel();
         }
-        if tunnel::connected(&token, transport.as_ref())
-            || self.tunnel_task.with(|task| task.is_some())
-        {
+        if self.tunnel_task.with(|task| task.is_some()) {
             return;
         }
         let task = spawn(async move {
             match network(async move {
                 api.remember(&token, &profile).await?;
                 let transport = transport.ok_or(Error::TunnelUnavailable)?;
-                tunnel::connect(api.notes_scope(profile.id), token, transport).await
+                let carriers = api.cloud_profile(&token).await?;
+                tunnel::connect(api.notes_scope(profile.id), token, transport, carriers).await
             })
             .await
             {
-                Ok(connection) => tunnel::install(Some(connection)),
-                Err(Error::Unauthorized | Error::TunnelUnavailable) => tunnel::install(None),
-                Err(_) => {}
+                Ok(Some(connection)) => tunnel::install(Some(connection)),
+                Ok(None) | Err(Error::Unavailable) => {}
+                Err(_) => tunnel::install(None),
             }
             self.tunnel_task.replace(None);
         });

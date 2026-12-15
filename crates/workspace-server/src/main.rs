@@ -64,6 +64,7 @@ struct App {
     gateway: Url,
     http: reqwest::Client,
     tunnel_config: Option<workspace_protocol::TunnelConfig>,
+    tunnel_accounts: std::collections::HashMap<i64, workspace_protocol::CloudProfile>,
     active: tunnel::Active,
     models: Option<model::Providers>,
 }
@@ -75,6 +76,7 @@ impl App {
             origin,
             gateway,
             tunnel_config: None,
+            tunnel_accounts: Default::default(),
             active: tunnel::Active::default(),
             models: None,
             http: reqwest::Client::builder()
@@ -160,7 +162,8 @@ async fn main() -> StartupResult<()> {
     }
     let mut app = App::new(db, origin, Url::parse(GATEWAY)?)?;
     app.models = settings.model.map(model::Providers::new).transpose()?;
-    let xray = if let Some(settings) = settings.tunnel {
+    let xray = if let Some(mut settings) = settings.tunnel {
+        app.tunnel_accounts = settings.take_accounts()?;
         let pool = settings
             .he_router_config
             .as_ref()
@@ -645,7 +648,9 @@ async fn me(State(app): State<Arc<App>>, headers: HeaderMap) -> ApiResult<Json<s
         login: row.get(1)?,
     };
     let mut profile = json!(user);
-    if let Some(tunnel) = &app.tunnel_config {
+    if let Some(tunnel) = &app.tunnel_config
+        && app.tunnel_accounts.contains_key(&user.id)
+    {
         profile["tunnel"] = json!(tunnel);
     }
     Ok(Json(profile))
@@ -671,12 +676,12 @@ async fn tunnel_config(
 ) -> ApiResult<Json<serde_json::Value>> {
     let hash = bearer_hash(&headers)?;
     let db = app.db.lock().await;
-    session_identity(&db, &hash).await?.ok_or(UNAUTHORIZED)?;
-    let config = app
-        .tunnel_config
-        .as_ref()
+    let (id, _) = session_identity(&db, &hash).await?.ok_or(UNAUTHORIZED)?;
+    let profile = app
+        .tunnel_accounts
+        .get(&id)
         .ok_or(ApiError(StatusCode::NOT_FOUND, "tunnel_disabled"))?;
-    Ok(Json(json!(config)))
+    Ok(Json(json!(profile)))
 }
 
 async fn logout(State(app): State<Arc<App>>, headers: HeaderMap) -> ApiResult<StatusCode> {

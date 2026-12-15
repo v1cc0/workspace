@@ -26,6 +26,38 @@ pub struct TunnelConfig {
     pub gateway_port: u16,
 }
 
+/// Private carrier credentials. Never include these in TunnelConfig or /v1/me.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CloudProfile {
+    pub hysteria_address: std::net::Ipv6Addr,
+    pub hysteria_port: u16,
+    pub hysteria_auth: String,
+    pub xhttp_port: u16,
+    pub xhttp_path: String,
+    pub vless_id: String,
+}
+
+impl CloudProfile {
+    pub fn valid(&self) -> bool {
+        self.hysteria_port != 0
+            && self.xhttp_port != 0
+            && !self.hysteria_address.is_unspecified()
+            && !self.hysteria_address.is_multicast()
+            && self.hysteria_address.to_ipv4_mapped().is_none()
+            && (1..=1024).contains(&self.hysteria_auth.len())
+            && !self.hysteria_auth.chars().any(char::is_control)
+            && self.xhttp_path.starts_with('/')
+            && self.xhttp_path.len() <= TARGET_LIMIT
+            && !self.xhttp_path.chars().any(char::is_control)
+            && self.vless_id.len() == 36
+            && self.vless_id.bytes().enumerate().all(|(i, b)| match i {
+                8 | 13 | 18 | 23 => b == b'-',
+                _ => b.is_ascii_hexdigit(),
+            })
+    }
+}
+
 pub const NOTE_PAGE_SIZE: u32 = 20;
 pub const NOTE_TITLE_LIMIT: u32 = 120;
 pub const NOTE_SEARCH_LIMIT: u32 = 80;

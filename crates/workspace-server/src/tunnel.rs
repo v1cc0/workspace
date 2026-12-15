@@ -34,6 +34,8 @@ pub(crate) struct Settings {
     private_key: PathBuf,
     trust_certificate: Option<PathBuf>,
     pub(crate) he_router_config: Option<PathBuf>,
+    #[serde(default)]
+    accounts: HashMap<String, wire::CloudProfile>,
 }
 
 #[derive(Deserialize)]
@@ -101,6 +103,30 @@ impl SourcePool {
 }
 
 impl Settings {
+    pub(crate) fn take_accounts(&mut self) -> StartupResult<HashMap<i64, wire::CloudProfile>> {
+        let mut grants = HashMap::<i64, wire::CloudProfile>::new();
+        for (id, profile) in self.accounts.drain() {
+            let id = id
+                .parse::<i64>()
+                .ok()
+                .filter(|id| *id > 0)
+                .ok_or("tunnel account keys must be positive GitHub user IDs")?;
+            if !profile.valid() || !public_ip(profile.hysteria_address.into()) {
+                return Err("invalid tunnel account profile".into());
+            }
+            if grants.contains_key(&id)
+                || grants.values().any(|other| {
+                    other.hysteria_auth == profile.hysteria_auth
+                        || other.vless_id.eq_ignore_ascii_case(&profile.vless_id)
+                })
+            {
+                return Err("tunnel accounts require unique IDs and credentials".into());
+            }
+            grants.insert(id, profile);
+        }
+        Ok(grants)
+    }
+
     pub(crate) async fn bind(
         self,
         dir: &Path,
@@ -287,6 +313,9 @@ async fn authorize<'a>(
         let Some((user, expires)) = crate::session_identity(&db, hash).await? else {
             return Ok::<_, turso::Error>(Err(wire::REJECTED));
         };
+        if !app.tunnel_accounts.contains_key(&user) {
+            return Ok(Err(wire::REJECTED));
+        }
         Ok(app
             .active
             .add(user, hash.into(), peer)

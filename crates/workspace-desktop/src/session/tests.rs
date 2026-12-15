@@ -121,6 +121,30 @@ async fn login_does_not_depend_on_a_compatible_gateway() {
 }
 
 #[tokio::test]
+async fn cloud_credentials_require_a_separate_authenticated_request() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api = Api::new(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+    let mock = Router::new().route("/v1/tunnel/config", get(|headers: HeaderMap| async move {
+        if headers.get("authorization").is_some_and(|v| v == format!("Bearer {TOKEN}").as_str()) {
+            (StatusCode::OK, Json(json!({
+                "hysteria_address":"2001:db8::11", "hysteria_port":65443,
+                "hysteria_auth":"fixture-only", "xhttp_port":443,
+                "xhttp_path":"/workspace/", "vless_id":"27848739-7e62-4138-9fd3-098a63964b6b"
+            })))
+        } else {
+            (StatusCode::NOT_FOUND, Json(json!({})))
+        }
+    }));
+    let server = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+    assert!(api.cloud_profile(TOKEN).await.unwrap().valid());
+    assert!(matches!(
+        api.cloud_profile(ID).await,
+        Err(Error::TunnelUnavailable)
+    ));
+    server.abort();
+}
+
+#[tokio::test]
 async fn rejects_cross_origin_browser_handoff() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let api = Api::new(&format!("http://{}", listener.local_addr().unwrap())).unwrap();

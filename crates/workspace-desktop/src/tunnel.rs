@@ -77,15 +77,12 @@ pub(crate) fn browser_state() -> std::io::Result<TunnelState> {
     Ok(local()?.state.clone())
 }
 
-pub(crate) fn connected(token: &str, config: Option<&TunnelConfig>) -> bool {
+pub(crate) fn matches_session(token: &str, config: Option<&TunnelConfig>) -> bool {
+    let Some(config) = config else { return false };
     let Some((_, Some(conn))) = LOCAL.as_ref().ok().map(|local| local.state.snapshot()) else {
-        return false;
+        return true;
     };
-    if conn.0.token != token || Some(&conn.0.config) != config {
-        install(None);
-        return false;
-    }
-    conn.available()
+    conn.0.token == token && &conn.0.config == config
 }
 
 pub(crate) fn http_client() -> Option<(u64, reqwest::ClientBuilder)> {
@@ -108,9 +105,23 @@ pub(crate) async fn connect(
     scope: String,
     token: String,
     transport: TunnelConfig,
-) -> Result<Connection, Error> {
-    local().map_err(|_| Error::Unavailable)?;
-    let carriers = xray::carriers(&transport.endpoint)?;
+    profile: wire::CloudProfile,
+) -> Result<Option<Connection>, Error> {
+    let state = &local().map_err(|_| Error::Unavailable)?.state;
+    let carriers = xray::carriers(profile, &transport.endpoint)?;
+    if let (_, Some(current)) = state.snapshot() {
+        let unchanged = current
+            .0
+            .carriers
+            .iter()
+            .zip(&carriers)
+            .all(|(a, b)| a.outbound == b.outbound);
+        if !unchanged {
+            current.close();
+        } else if current.available() {
+            return Ok(None);
+        }
+    }
     let connection = Connection::new(token, transport.clone(), carriers)?;
     local_db::open()
         .await?
@@ -123,7 +134,7 @@ pub(crate) async fn connect(
         .map_err(|_| Error::TunnelStorage)?;
     // A local CONNECT response alone is not proof of an authenticated route.
     connection.open().await?;
-    Ok(connection)
+    Ok(Some(connection))
 }
 
 #[derive(Clone, Copy, PartialEq)]
