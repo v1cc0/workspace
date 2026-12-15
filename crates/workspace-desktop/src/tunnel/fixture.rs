@@ -45,8 +45,8 @@ impl Fixture {
             "a".repeat(wire::TOKEN_LEN),
             config,
             [
-                xray::Carrier::fixture(address),
-                xray::Carrier::fixture(address),
+                cloud::Carrier::fixture(address),
+                cloud::Carrier::fixture(address),
             ],
         )
         .map_err(|e| anyhow::anyhow!("{e:?}"))?;
@@ -108,7 +108,7 @@ async fn verifies_name_and_stops_on_rejection() -> anyhow::Result<()> {
 async fn retries_only_before_target_and_prefers_working_carrier() -> anyhow::Result<()> {
     let (mut conn, mut server) = Fixture::start().await?;
     let refused = TcpListener::bind("127.0.0.1:0").await?;
-    Arc::get_mut(&mut conn.0).unwrap().carriers[0] = xray::Carrier::fixture(refused.local_addr()?);
+    Arc::get_mut(&mut conn.0).unwrap().carriers[0] = cloud::Carrier::fixture(refused.local_addr()?);
     drop(refused);
     let _stream = conn.open().await.map_err(|e| anyhow::anyhow!("{e:?}"))?;
     server.accept().await?;

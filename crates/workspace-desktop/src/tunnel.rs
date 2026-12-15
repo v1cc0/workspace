@@ -1,7 +1,7 @@
 //! Authenticated Workspace streams over Xray. There is no direct network fallback.
+mod cloud;
 #[cfg(test)]
 pub(crate) mod fixture;
-mod xray;
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use reqwest::Proxy;
@@ -108,7 +108,7 @@ pub(crate) async fn connect(
     profile: wire::CloudProfile,
 ) -> Result<Option<Connection>, Error> {
     let state = &local().map_err(|_| Error::Unavailable)?.state;
-    let carriers = xray::carriers(profile, &transport.endpoint)?;
+    let carriers = cloud::carriers(profile, &transport.endpoint)?;
     if let (_, Some(current)) = state.snapshot() {
         let unchanged = current
             .0
@@ -152,7 +152,7 @@ struct Gateway {
     config: TunnelConfig,
     name: ServerName<'static>,
     tls: TlsConnector,
-    carriers: [xray::Carrier; 2],
+    carriers: [cloud::Carrier; 2],
     preferred: AtomicUsize,
     status: watch::Sender<Status>,
 }
@@ -161,7 +161,7 @@ impl Connection {
     fn new(
         token: String,
         config: TunnelConfig,
-        carriers: [xray::Carrier; 2],
+        carriers: [cloud::Carrier; 2],
     ) -> Result<Self, Error> {
         if token.len() != wire::TOKEN_LEN
             || config.version != wire::VERSION
