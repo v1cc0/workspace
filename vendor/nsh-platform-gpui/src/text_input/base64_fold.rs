@@ -1,19 +1,25 @@
 use std::{borrow::Cow, ops::Range};
 
 const MIN_PAYLOAD_LEN: usize = 128;
+const MAX_EDIT_LINE_LEN: usize = 1024;
 const MARKER: char = '…';
 
 #[derive(Default)]
-pub(super) struct Base64Folds(Vec<Range<usize>>);
+pub(super) struct Base64Folds {
+    ranges: Vec<Range<usize>>,
+    has_wrapped_payload: bool,
+}
 
 impl Base64Folds {
     pub(super) fn new(text: &str) -> Self {
         let mut ranges = Vec::new();
+        let mut has_wrapped_payload = false;
         let mut offset = 0;
         for line in text.split_inclusive('\n') {
             let bare = line.trim();
             let start = offset + line.len() - line.trim_start().len();
             if ranges.last().is_some_and(|r: &Range<usize>| start < r.end) {
+                has_wrapped_payload = true;
                 offset += line.len();
                 continue;
             }
@@ -51,11 +57,64 @@ impl Base64Folds {
             }
             offset += line.len();
         }
-        Self(ranges)
+        Self {
+            ranges,
+            has_wrapped_payload,
+        }
+    }
+
+    /// Reuses the old ranges after inserting `inserted` at `at` in the now-updated `text`.
+    pub(super) fn try_shift_after_insert(&mut self, text: &str, at: usize, inserted: &str) -> bool {
+        if self.is_empty() || self.has_wrapped_payload {
+            return false;
+        }
+        let Some(ch) = inserted.chars().next() else {
+            return false;
+        };
+        if ch.len_utf8() != inserted.len() || matches!(ch, '\r' | '\n') {
+            return false;
+        }
+
+        // shortcut: only check short unfolded lines, widen if profiling shows other edits matter.
+        let bytes = text.as_bytes();
+        let left = at.saturating_sub(MAX_EDIT_LINE_LEN);
+        let start = match bytes[left..at].iter().rposition(|&b| b == b'\n') {
+            Some(i) => left + i + 1,
+            None if left == 0 => 0,
+            None => return false,
+        };
+        let right = (start + MAX_EDIT_LINE_LEN).min(bytes.len());
+        let end = match bytes[at..right].iter().position(|&b| b == b'\n') {
+            Some(i) => at + i,
+            None if right == bytes.len() => right,
+            None => return false,
+        };
+        // Reject wrapping across either boundary, including rows previously too short to fold.
+        if (start > 0 && could_wrap(&bytes[..start - 1]))
+            || (end < bytes.len() && could_wrap(&bytes[start..end]))
+        {
+            return false;
+        }
+
+        let first = self.ranges.partition_point(|range| range.end <= start);
+        let old_end = end - inserted.len();
+        if self
+            .ranges
+            .get(first)
+            .is_some_and(|range| range.start < old_end)
+            || !Self::new(&text[start..end]).is_empty()
+        {
+            return false;
+        }
+        for range in &mut self.ranges[first..] {
+            range.start += inserted.len();
+            range.end += inserted.len();
+        }
+        true
     }
 
     pub(super) fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.ranges.is_empty()
     }
 
     pub(super) fn edge(&self, at: usize, forward: bool) -> usize {
@@ -64,8 +123,8 @@ impl Base64Folds {
     }
 
     fn containing(&self, at: usize) -> Option<&Range<usize>> {
-        let i = self.0.partition_point(|range| range.end <= at);
-        self.0.get(i).filter(|range| range.start < at)
+        let i = self.ranges.partition_point(|range| range.end <= at);
+        self.ranges.get(i).filter(|range| range.start < at)
     }
 
     pub(super) fn selection(&self, anchor: usize, caret: usize) -> (usize, usize) {
@@ -97,7 +156,7 @@ impl Base64Folds {
         };
         let mut end = 0;
         let mut folded = String::new();
-        for range in &self.0 {
+        for range in &self.ranges {
             let (mut start, mut stop) = (range.start, range.end);
             if let Some((at, len)) = composition {
                 if at <= start {
@@ -150,11 +209,21 @@ fn payload_end(text: &str, start: usize, width: usize) -> usize {
     end
 }
 
+// payload_end only crosses a line break after a full 64- or 76-byte row.
+fn could_wrap(before_lf: &[u8]) -> bool {
+    let row = before_lf.strip_suffix(b"\r").unwrap_or(before_lf);
+    row.len() >= 64
+        && row[row.len() - 64..]
+            .iter()
+            .all(|&b| payload_byte(b) || b == b'=')
+}
+
+fn payload_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"+/-_".contains(&b)
+}
+
 fn payload_len(text: &str) -> usize {
-    let len = text
-        .bytes()
-        .take_while(|b| b.is_ascii_alphanumeric() || b"+/-_".contains(b))
-        .count();
+    let len = text.bytes().take_while(|&b| payload_byte(b)).count();
     len + text[len..]
         .bytes()
         .take(2)
@@ -243,10 +312,57 @@ mod tests {
         let projected = folds.project(&source, None);
         assert!(!folds.is_empty());
         assert!(Base64Folds::new("data:image/png;base64,YWJj").is_empty());
-        assert_eq!(folds.0.len(), 3);
+        assert_eq!(folds.ranges.len(), 3);
         assert_eq!(projected.text, source.replace(&payload, "…"));
-        for fold in folds.0 {
+        for fold in folds.ranges {
             assert_eq!(&source[fold], payload);
+        }
+    }
+
+    #[test]
+    fn try_shift_after_insert_matches_fresh_scan_before_between_and_after_folds() {
+        let payload = "aB3/".repeat(1024);
+        let image = format!("![图](data:image/png;base64,{payload})");
+        let mut source = format!("Before.\r\n{image}\r\nBetween.\r\n{image}\r\nAfter.");
+        let mut folds = Base64Folds::new(&source);
+        for (near, inserted) in [("Before.", "🦀"), ("Between.", "字"), ("After.", "!")] {
+            let at = source.find(near).unwrap() + near.len();
+            source.insert_str(at, inserted);
+            assert!(folds.try_shift_after_insert(&source, at, inserted));
+            let fresh = Base64Folds::new(&source);
+            assert_eq!(folds.ranges, fresh.ranges);
+            assert_eq!(
+                folds.project(&source, None).text,
+                fresh.project(&source, None).text
+            );
+        }
+    }
+
+    #[test]
+    fn try_shift_after_insert_rejects_fold_invalidation_and_wrap_dependencies() {
+        let payload = "aB3/".repeat(32);
+        let image = format!("![a](data:image/png;base64,{payload})");
+        let almost_image = format!("![a](data:image/png;base64,{})", &payload[..127]);
+        let row = &payload[..64];
+        let almost_row = &row[..63];
+        let invalidates = format!("{image}\n{payload}");
+        let creates = format!("{image}\n{almost_image}");
+        let wraps_into_edit = format!("{image}\r\n{row}\r\n{almost_row}");
+        let wraps_from_edit = format!("{almost_row}\n{row}\n{image}");
+        let wrapped = format!("Before.\n![a](data:image/png;base64,{row}\n{row}\nYQ==)\nAfter.");
+        for (mut source, at, inserted, before, after) in [
+            (invalidates, image.len() + 1, "!", 2, 1),
+            (creates.clone(), creates.len() - 1, "/", 1, 2),
+            (wraps_into_edit.clone(), wraps_into_edit.len(), "/", 1, 2),
+            (wraps_from_edit, almost_row.len(), "/", 1, 2),
+            (wrapped.clone(), "Before.".len(), "!", 1, 1),
+            (wrapped.clone(), wrapped.len(), "!", 1, 1),
+        ] {
+            let mut folds = Base64Folds::new(&source);
+            assert_eq!(folds.ranges.len(), before);
+            source.insert_str(at, inserted);
+            assert!(!folds.try_shift_after_insert(&source, at, inserted));
+            assert_eq!(Base64Folds::new(&source).ranges.len(), after);
         }
     }
 

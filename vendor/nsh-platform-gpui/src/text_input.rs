@@ -886,7 +886,7 @@ pub(crate) fn set_accessible_value(surface: &Rc<Surface>, view: &NshView, text: 
         let deleted = input.model.borrow_mut().delete(Unit::Char, false);
         after_edit(surface, view, &input, deleted);
     } else {
-        insert(surface, view, &input, &text, false);
+        insert(surface, view, &input, &text, InsertKind::Paste);
     }
     true
 }
@@ -1220,7 +1220,7 @@ fn flush_pending(surface: &Rc<Surface>) {
                     }
                     return;
                 };
-                insert(surface, &view, &input, &text, true);
+                insert(surface, &view, &input, &text, InsertKind::KeyPress);
             }
             Held::Key(event, raw) => {
                 crate::input::key_now_raw(surface, event, raw);
@@ -1406,7 +1406,7 @@ pub(crate) mod ime {
             input.reveal();
             view.changed();
         } else {
-            insert(surface, &view, &input, &text, true);
+            insert(surface, &view, &input, &text, InsertKind::KeyPress);
         }
         report_composition(surface, &view, &input);
     }
@@ -1444,7 +1444,12 @@ pub(crate) mod ime {
             }
             return;
         }
-        insert(surface, &view, &input, &text, true);
+        let kind = if !composed && range.is_none() {
+            InsertKind::Typing
+        } else {
+            InsertKind::KeyPress
+        };
+        insert(surface, &view, &input, &text, kind);
         if composed {
             // After the committed text's `onChangeText`.
             report_composition(surface, &view, &input);
@@ -1740,6 +1745,12 @@ fn report_composition(surface: &Surface, view: &NshView, input: &InputState) {
 fn after_edit(surface: &Surface, view: &NshView, input: &InputState, changed: bool) {
     if changed {
         input.refresh_folds();
+    }
+    finish_edit(surface, view, input, changed);
+}
+
+fn finish_edit(surface: &Surface, view: &NshView, input: &InputState, changed: bool) {
+    if changed {
         input.relayout();
         let count = input.count.get() + 1;
         input.count.set(count);
@@ -1765,20 +1776,40 @@ fn after_edit(surface: &Surface, view: &NshView, input: &InputState, changed: bo
     view.changed();
 }
 
-/// Inserts typed, pasted or composed text (clipped to `maxLength`);
-/// `typed` text is reported as a key press.
-fn insert(surface: &Surface, view: &NshView, input: &InputState, text: &str, typed: bool) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InsertKind {
+    Typing,
+    KeyPress,
+    Paste,
+}
+
+/// Inserts typed, pasted or composed text (clipped to `maxLength`).
+fn insert(surface: &Surface, view: &NshView, input: &InputState, text: &str, kind: InsertKind) {
     if !input.config.borrow().editable {
         return;
     }
     let max = input.config.borrow().max_length;
-    let inserted = input.model.borrow_mut().insert(text, max);
+    let (inserted, at) = {
+        let mut model = input.model.borrow_mut();
+        let at = (kind == InsertKind::Typing && input.fold_base64.get() && !model.has_selection())
+            .then(|| model.caret());
+        (model.insert(text, max), at)
+    };
     input.goal_x.set(None);
-    if let Some(fit) = &inserted
-        && !fit.is_empty()
-        && typed
-    {
-        key_press(surface, view, key_of(fit));
+    if let Some(fit) = &inserted {
+        if !fit.is_empty() && kind != InsertKind::Paste {
+            key_press(surface, view, key_of(fit));
+        }
+        let shifted = at.is_some_and(|at| {
+            input
+                .folds
+                .borrow_mut()
+                .try_shift_after_insert(input.model.borrow().text(), at, fit)
+        });
+        if shifted {
+            finish_edit(surface, view, input, true);
+            return;
+        }
     }
     after_edit(surface, view, input, inserted.is_some());
 }
@@ -1789,7 +1820,7 @@ pub(crate) fn insert_folded_text(surface: &Surface, view: &NshView, text: &str) 
         return false;
     };
     if !input.composing() {
-        insert(surface, view, &input, text, false);
+        insert(surface, view, &input, text, InsertKind::Paste);
     }
     true
 }
@@ -2627,7 +2658,7 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
         _ if vk == VK_RETURN => {
             let behavior = input.config.borrow().submit();
             match return_key(behavior, multiline, m) {
-                None => insert(surface, &view, &input, "\n", true),
+                None => insert(surface, &view, &input, "\n", InsertKind::KeyPress),
                 Some(blur) => submit(surface, &view, &input, blur),
             }
             true
@@ -2751,7 +2782,7 @@ fn paste_content(
     }
     let text = pasted(&text, input.multiline());
     if !text.is_empty() {
-        insert(surface, view, input, &text, false);
+        insert(surface, view, input, &text, InsertKind::Paste);
     }
 }
 
@@ -3065,6 +3096,32 @@ mod tests {
         assert_eq!(input.model.borrow().selected(), payload);
         assert!(insert_folded_text(&surface, &field, ""));
         assert_eq!(input.model.borrow().text(), format!("{prefix}) [题]\n正文"));
+        surface_stopped(surface.key());
+    }
+
+    #[test]
+    fn typing_before_a_fold_moves_its_selection_edges() {
+        let surface = Surface::new(nsh_engine::Environment::default());
+        let field = NshView::new(4, nsh_core::ViewKind::Input);
+        field.insert_before(&surface.root, None);
+        focus_for_test(&surface, &field);
+        let input = input_of(&field).unwrap();
+        input.config.borrow_mut().multiline = true;
+        field.state_mut().props.native_id = Some(FOLD_BASE64_ID.into());
+        props_changed(&field);
+
+        let payload = "aB3/".repeat(512);
+        let prefix = "Before.\n![a](data:image/png;base64,";
+        let draft = format!("{prefix}{payload})");
+        value(&field, &draft, 0);
+        set_selection(&field, 0, 0);
+        ime::replace_text_in_range(&surface, None, "🦀");
+        let at = "🦀".len() + prefix.len();
+        let model = input.model.borrow();
+        assert_eq!(model.text(), format!("🦀{draft}"));
+        assert_eq!(model.caret(), "🦀".len());
+        assert_eq!(input.folds.borrow().edge(at + 1, false), at);
+        assert_eq!(input.folds.borrow().edge(at + 1, true), at + payload.len());
         surface_stopped(surface.key());
     }
 
