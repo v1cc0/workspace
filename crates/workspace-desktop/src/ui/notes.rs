@@ -102,8 +102,6 @@ impl NoteAssistant {
                 self.rendered.set(true);
                 "已打开笔记预览。"
             }
-            #[cfg(all(target_os = "linux", not(feature = "gpui")))]
-            _ => "此操作只能在浏览页使用。",
         }
     }
 }
@@ -148,16 +146,13 @@ pub(crate) fn notes(
     window.clone().on_close_press(move |_| closing.set(true));
     effect(move || {
         if closing.get() && !files.busy.get() {
-            #[cfg(not(all(feature = "gpui", any(target_os = "linux", target_os = "windows"))))]
+            #[cfg(not(any(target_os = "linux", target_os = "windows")))]
             let window = window.clone();
             files.run(async move {
                 if files.confirm_discard().await {
-                    #[cfg(all(feature = "gpui", any(target_os = "linux", target_os = "windows")))]
+                    #[cfg(any(target_os = "linux", target_os = "windows"))]
                     nsh_core::element::desktop::quit();
-                    #[cfg(not(all(
-                        feature = "gpui",
-                        any(target_os = "linux", target_os = "windows")
-                    )))]
+                    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
                     window.close();
                 } else {
                     closing.set(false);
@@ -381,7 +376,7 @@ pub(crate) fn notes(
                     .p(zoom.size(8.0))
                     .text_size(zoom.size(NOTE_TEXT_SIZE))
                     .font_family(nsh_core::element::FONT_MONO);
-                #[cfg(all(feature = "gpui", any(target_os = "linux", target_os = "windows")))]
+                #[cfg(any(target_os = "linux", target_os = "windows"))]
                 let field = nsh_platform_gpui::fold_base64(field);
                 input_selection_menu(
                     field,
@@ -690,7 +685,7 @@ mod selection_tests {
     }
 
     #[test]
-    fn selected_page_text_is_appended_as_a_bounded_quote() {
+    fn selected_text_is_appended_as_a_bounded_quote() {
         assert_eq!(
             selection_markdown("first\n\nthird").as_deref(),
             Some("> first\n> \n> third")

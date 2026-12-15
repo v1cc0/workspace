@@ -6,8 +6,7 @@ use workspace_protocol::TunnelConfig;
 use crate::{
     config,
     session::{Api, Error, Profile, VaultError, network},
-    tunnel::{self, TunnelStatus},
-    ui,
+    tunnel, ui,
 };
 
 #[derive(Clone, PartialEq)]
@@ -190,10 +189,7 @@ pub(crate) fn account_control() -> (impl IntoElement, impl Fn() -> ui::Feedback 
         });
     }
 
-    cleanup(|| {
-        tunnel::install(None);
-        tunnel::set_status(TunnelStatus::SignedOut);
-    });
+    cleanup(|| tunnel::install(None));
     effect(move || announce_for_accessibility(status.get().text()));
 
     let control = view()
@@ -436,27 +432,15 @@ impl Account {
         if tunnel::connected() || self.tunnel_task.with(|task| task.is_some()) {
             return;
         }
-        tunnel::set_status(TunnelStatus::Connecting);
         let task = spawn(async move {
-            match network(async move {
+            if let Ok(connection) = network(async move {
                 api.remember(&token, &profile).await?;
                 let transport = transport.ok_or(Error::TunnelUnavailable)?;
                 tunnel::connect(api.notes_scope(profile.id), token, transport).await
             })
             .await
             {
-                Ok(connection) => {
-                    tunnel::install(Some(connection));
-                    tunnel::set_status(TunnelStatus::Connected);
-                }
-                Err(error) => tunnel::set_status(TunnelStatus::Failed(match error {
-                    Error::TunnelUnavailable
-                    | Error::TunnelStorage
-                    | Error::InvalidResponse
-                    | Error::LocalNotes => error.message(),
-                    Error::Unauthorized => "服务器拒绝了会话，请重新登录。",
-                    _ => "无法连接服务器。",
-                })),
+                tunnel::install(Some(connection));
             }
             self.tunnel_task.replace(None);
         });
@@ -468,7 +452,6 @@ impl Account {
             task.cancel();
         }
         tunnel::install(None);
-        tunnel::set_status(TunnelStatus::SignedOut);
     }
 
     async fn logout(self, api: Api, credential: Credential) {

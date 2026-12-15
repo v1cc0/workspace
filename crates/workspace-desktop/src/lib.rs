@@ -3,10 +3,7 @@
 mod account;
 mod assistant;
 mod atomic_file;
-#[cfg(all(target_os = "linux", not(feature = "gpui")))]
-pub mod browser;
-#[cfg(all(feature = "gpui", any(target_os = "linux", target_os = "windows")))]
-#[path = "browser/servo.rs"]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 pub mod browser;
 mod config;
 mod local_db;
@@ -14,8 +11,7 @@ mod note_file;
 mod note_image;
 mod note_outbox;
 mod note_pdf;
-#[doc(hidden)]
-pub mod proxy;
+mod proxy;
 mod session;
 mod tunnel;
 mod ui;
@@ -39,7 +35,7 @@ pub struct AppProps {
     pub persist_scale: bool,
 }
 
-/// The Workspace window hosts notes, the assistant and the Linux remote browser.
+/// The Workspace window hosts notes, the assistant, and the browser on Linux and Windows.
 #[component]
 pub fn App(props: AppProps) -> impl IntoElement {
     let persist_scale = props.persist_scale;
@@ -54,7 +50,7 @@ pub fn App(props: AppProps) -> impl IntoElement {
 }
 
 /// Mounts Workspace content in the visible GPUI host window on Linux.
-#[cfg(all(feature = "gpui", target_os = "linux"))]
+#[cfg(target_os = "linux")]
 #[component]
 pub fn HostedApp(props: AppProps) -> impl IntoElement {
     workspace(props.persist_scale)
@@ -68,16 +64,11 @@ fn workspace(persist_scale: bool) -> impl IntoElement {
     let chat_search = ui::assistant::ChatSearch::new();
     let (editor, note_actions, title, notes_status, note_assistant) =
         ui::notes(draft, browser_mode, account_state);
-    #[cfg(all(target_os = "linux", not(feature = "gpui")))]
-    let (browser, sites_menu, browser_status, browser_assistant) =
-        browser::browser_view(browser_mode, move |selected| {
-            note_assistant.append_selection(selected)
-        });
-    #[cfg(all(feature = "gpui", any(target_os = "linux", target_os = "windows")))]
-    let (browser, sites_menu, browser_status, ()) = browser::browser_view(browser_mode);
-    #[cfg(not(any(target_os = "linux", all(target_os = "windows", feature = "gpui"))))]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    let (browser, sites_menu, browser_status) = browser::browser_view(browser_mode);
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     let browser_status = ui::Feedback::default;
-    #[cfg(any(target_os = "linux", all(target_os = "windows", feature = "gpui")))]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     {
         let options = KeyOptions {
             when: nsh_core::keymap::When::Always,
@@ -87,7 +78,6 @@ fn workspace(persist_scale: bool) -> impl IntoElement {
         on_key_with("alt+2", options, move |_| browser_mode.set(true));
     }
 
-    // Hidden GTK inputs can still receive clicks at their last size.
     let hide = |style: StyleRefinement| style.hidden().pointer_events(PointerEvents::None);
     let left = view().flex_1().min_w_0().child(
         view()
@@ -97,7 +87,7 @@ fn workspace(persist_scale: bool) -> impl IntoElement {
     let navigation = ui::navigation_tabs(
         browser_mode,
         note_actions,
-        #[cfg(any(target_os = "linux", all(target_os = "windows", feature = "gpui")))]
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
         sites_menu,
     );
     let shell = view()
@@ -149,7 +139,7 @@ fn workspace(persist_scale: bool) -> impl IntoElement {
         .min_h_0()
         .min_w_0()
         .child(page(false).child(editor));
-    #[cfg(any(target_os = "linux", all(target_os = "windows", feature = "gpui")))]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     let content = content.child(page(true).child(browser));
     shell
         .child(ui::assistant::split(
@@ -158,8 +148,6 @@ fn workspace(persist_scale: bool) -> impl IntoElement {
             note_assistant,
             account_state,
             chat_search,
-            #[cfg(all(target_os = "linux", not(feature = "gpui")))]
-            browser_assistant,
         ))
         .child(ui::status_bar(
             browser_mode,

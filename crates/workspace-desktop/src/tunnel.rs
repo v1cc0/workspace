@@ -2,7 +2,7 @@
 
 use std::{
     net::SocketAddr,
-    sync::{Arc, LazyLock, Mutex},
+    sync::{Arc, LazyLock},
     time::Duration,
 };
 
@@ -40,23 +40,13 @@ static LOCAL: LazyLock<std::io::Result<LocalTunnel>> = LazyLock::new(|| {
     })
 });
 
-pub(crate) struct LocalTunnel {
+struct LocalTunnel {
     state: TunnelState,
     address: SocketAddr,
     secret: String,
 }
 
 impl LocalTunnel {
-    #[cfg(all(target_os = "linux", not(feature = "gpui")))]
-    pub fn browser_proxy(&self) -> (u64, SocketAddr, String) {
-        let (generation, _) = self.state.snapshot();
-        (
-            generation,
-            self.address,
-            crate::proxy::session_password(&self.secret, generation),
-        )
-    }
-
     fn http_proxy(&self) -> Option<(u64, Proxy)> {
         let (generation, connection) = self.state.snapshot();
         if connection?.close_reason().is_some() {
@@ -69,32 +59,8 @@ impl LocalTunnel {
     }
 }
 
-pub(crate) fn local() -> std::io::Result<&'static LocalTunnel> {
+fn local() -> std::io::Result<&'static LocalTunnel> {
     LOCAL.as_ref().map_err(std::io::Error::other)
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) enum TunnelStatus {
-    SignedOut,
-    Connecting,
-    Connected,
-    Failed(&'static str),
-}
-
-static STATUS: Mutex<TunnelStatus> = Mutex::new(TunnelStatus::SignedOut);
-
-pub(crate) fn set_status(status: TunnelStatus) {
-    *STATUS.lock().unwrap() = status;
-}
-
-#[cfg(any(target_os = "linux", all(target_os = "windows", feature = "gpui")))]
-pub(crate) fn status() -> TunnelStatus {
-    let status = *STATUS.lock().unwrap();
-    if status == TunnelStatus::Connected && !connected() {
-        TunnelStatus::Failed("与服务器的连接已断开。")
-    } else {
-        status
-    }
 }
 
 pub(crate) fn connected() -> bool {

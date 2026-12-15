@@ -17,13 +17,7 @@ use nsh_platform_gpui::{
 };
 use workspace_protocol::servo::{self as wire, Command, Event, Viewport, frame_len};
 
-#[path = "view.rs"]
-mod view;
-pub(crate) use view::browser_view;
-
-const LOCAL_BROWSER: &str = "workspace.browser.local";
-// The cloud name is never mounted until browser_generation enables that route.
-const CLOUD_BROWSER: &str = "workspace.browser";
+pub(super) const LOCAL_BROWSER: &str = "workspace.browser.local";
 
 pub fn initialize(components: &Components) {
     components.register(
@@ -272,8 +266,9 @@ impl NativeComponent for Browser {
         match name {
             "src" => {
                 self.pending_url = value
-                    .and_then(|value| value[2].is_null().then_some(value))
-                    .and_then(|value| value[0].as_str())
+                    .and_then(JsonValue::as_array)
+                    .filter(|source| source.len() == 2)
+                    .and_then(|source| source[0].as_str())
                     .map(str::to_owned);
                 if self
                     .session

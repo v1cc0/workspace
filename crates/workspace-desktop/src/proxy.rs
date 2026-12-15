@@ -13,7 +13,7 @@ use url::Url;
 use workspace_protocol as wire;
 
 const MAX_INITIAL_REQUEST_BYTES: usize = 32 * 1024;
-pub const REALM: &str = "Workspace browser";
+const REALM: &str = "Workspace browser";
 pub const USER: &str = "workspace";
 
 #[derive(Clone, Default)]

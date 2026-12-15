@@ -9263,5 +9263,9 @@ dependencies = [
 ]
 
 [[patch.unused]]
-name = "nsh-platform-linux"
+name = "gpui-fast-windows"
+version = "0.1.23"
+
+[[patch.unused]]
+name = "nsh-platform-gpui"
 version = "0.9.0"

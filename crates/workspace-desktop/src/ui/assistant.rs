@@ -19,8 +19,6 @@ use super::{
     FAST_MS, Zoom, action_button, active_underline, duration, fast_duration, input_selection_menu,
     menu_action, notes::NoteAssistant, selection_menu, styled_menu, text_input,
 };
-#[cfg(all(target_os = "linux", not(feature = "gpui")))]
-use crate::browser::BrowserAssistant;
 use crate::{
     account::Account,
     assistant::{self, Action, GeneratedImage, ImageRatio, Message, Pdf, Tab},
@@ -44,7 +42,6 @@ pub(crate) fn split(
     notes: NoteAssistant,
     account: Account,
     search: ChatSearch,
-    #[cfg(all(target_os = "linux", not(feature = "gpui")))] web: BrowserAssistant,
 ) -> impl IntoElement {
     let scope = computed(move || account.conversation_scope());
     let zoom = Zoom::current();
@@ -177,8 +174,6 @@ pub(crate) fn split(
                                         account,
                                         scope.get().map(Arc::from),
                                         search,
-                                        #[cfg(all(target_os = "linux", not(feature = "gpui")))]
-                                        web,
                                     )
                                 })),
                         ),
@@ -263,7 +258,7 @@ struct Turn {
     pdf_name: Option<SharedString>,
     prompt_image: Option<GeneratedImage>,
     image: Option<GeneratedImage>,
-    proposal: Option<(Action, Target)>,
+    proposal: Option<(Action, (u64, u64))>,
     applied: Option<String>,
 }
 
@@ -272,6 +267,7 @@ struct TurnText {
     prompt: String,
     reply: String,
     tab: Tab,
+    // Preserve the marker so archived page-sharing turns stay out of model context.
     shared_page: bool,
     pdf_name: Option<String>,
 }
@@ -309,7 +305,7 @@ impl Turn {
             pdf_name: text.pdf_name.map(Into::into),
             prompt_image: decode(turn.prompt_png)?,
             image: decode(turn.reply_png)?,
-            // Old proposals are not valid for the current note or page.
+            // Old proposals are not valid for the current note.
             proposal: None,
             applied: None,
         })
@@ -332,7 +328,7 @@ fn restored_turn_keeps_content_without_replaying_actions() {
         pdf_name: Some("notes.pdf".into()),
         prompt_image: None,
         image: Some(image.clone()),
-        proposal: Some((Action::RenderNote {}, Target::Notes((0, 0)))),
+        proposal: Some((Action::RenderNote {}, (0, 0))),
         applied: None,
     };
     let restored = Turn::from_archive(turn.archive().unwrap()).unwrap();
@@ -344,17 +340,8 @@ fn restored_turn_keeps_content_without_replaying_actions() {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Target {
-    Notes((u64, u64)),
-    #[cfg(all(target_os = "linux", not(feature = "gpui")))]
-    Browser(Option<u64>),
-}
-
-#[derive(Clone, Copy, PartialEq)]
 enum SendMode {
     Chat,
-    #[cfg(all(target_os = "linux", not(feature = "gpui")))]
-    Page,
     Image(ImageRatio),
 }
 
@@ -430,10 +417,9 @@ fn chat(
     account: Account,
     scope: Option<Arc<str>>,
     search: ChatSearch,
-    #[cfg(all(target_os = "linux", not(feature = "gpui")))] web: BrowserAssistant,
 ) -> impl IntoElement {
     let active_tab = move || match browser.get() {
-        #[cfg(any(target_os = "linux", all(target_os = "windows", feature = "gpui")))]
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
         true => Tab::Browser,
         _ => Tab::Notes,
     };
@@ -558,20 +544,7 @@ fn chat(
             follow();
         };
         turns.update(|turns| turns[index].proposal = None);
-        match target {
-            Target::Notes(target) => record(notes.apply(target, action).into()),
-            #[cfg(all(target_os = "linux", not(feature = "gpui")))]
-            Target::Browser(page) => chat_owner.run(move || {
-                spawn(async move {
-                    let result = if let Some(page) = page {
-                        web.run(page, Some(action)).await
-                    } else {
-                        None
-                    };
-                    record(result.unwrap_or_else(|| "当前网页已更改或无法操作。".into()));
-                });
-            }),
-        }
+        record(notes.apply(target, action).into());
     };
     let send = move |mode: SendMode| {
         if busy.get_untracked() || loading.get_untracked() || picking.get_untracked() {
@@ -579,11 +552,7 @@ fn chat(
         }
         let tab = active_tab();
         let attachment = pdf.get_untracked();
-        let prompt_image = match mode {
-            SendMode::Chat | SendMode::Image(_) => pending_image.get_untracked(),
-            #[cfg(all(target_os = "linux", not(feature = "gpui")))]
-            SendMode::Page => None,
-        };
+        let prompt_image = pending_image.get_untracked();
         if attachment.is_some()
             && (mode != SendMode::Chat || tab != Tab::Notes || prompt_image.is_some())
         {
@@ -603,17 +572,7 @@ fn chat(
             };
         }
         let session = account.assistant_session();
-        #[cfg(all(target_os = "linux", not(feature = "gpui")))]
-        let share_page = mode == SendMode::Page;
-        #[cfg(not(all(target_os = "linux", not(feature = "gpui"))))]
-        let share_page = false;
-        let target = Target::Notes(notes.target());
-        #[cfg(all(target_os = "linux", not(feature = "gpui")))]
-        let target = if tab == Tab::Browser {
-            Target::Browser(web.page.get_untracked())
-        } else {
-            target
-        };
+        let target = notes.target();
         let history = turns.with_untracked(|turns| {
             let mut history: Vec<_> = turns
                 .iter()
@@ -640,7 +599,6 @@ fn chat(
                     SendMode::Image(_) if prompt_image.is_some() => "正在修改图片…",
                     SendMode::Image(_) => "正在生成图片…",
                     _ if attachment.is_some() => "正在总结 PDF…",
-                    _ if share_page => "正在读取网页…",
                     _ => "正在等待回复…",
                 }),
                 tab,
@@ -718,35 +676,6 @@ fn chat(
                 }
                 return;
             }
-            #[cfg(all(target_os = "linux", not(feature = "gpui")))]
-            let page_text = if share_page {
-                let text = if let Target::Browser(Some(page)) = target {
-                    web.run(page, None).await.filter(|text| {
-                        !text.trim().is_empty()
-                            && browser.get_untracked()
-                            && web.page.get_untracked() == Some(page)
-                    })
-                } else {
-                    None
-                };
-                let Some(text) = text else {
-                    if draft.with_untracked(String::is_empty) {
-                        draft.set(prompt);
-                    }
-                    finish(Some("未读取到可见网页文字。请确认当前页已加载后重试。"));
-                    return;
-                };
-                turns.update(|turns| {
-                    let turn = turns.last_mut().unwrap();
-                    turn.shared_page = true;
-                    turn.status = Some("正在等待回复…");
-                });
-                Some(text)
-            } else {
-                None
-            };
-            #[cfg(not(all(target_os = "linux", not(feature = "gpui"))))]
-            let page_text: Option<String> = None;
             let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(32);
             let is_pdf = attachment.is_some();
             let request_prompt = prompt.clone();
@@ -769,15 +698,10 @@ fn chat(
                     content: &request_prompt,
                     image: prompt_image.as_ref(),
                 });
-                Ok(assistant::stream(
-                    (&api, &token),
-                    tab,
-                    &messages,
-                    page_text.as_deref(),
-                    attachment.as_ref(),
-                    tx,
+                Ok(
+                    assistant::stream((&api, &token), tab, &messages, attachment.as_ref(), tx)
+                        .await,
                 )
-                .await)
             });
             let receive = async {
                 let mut reply = String::new();
@@ -811,13 +735,9 @@ fn chat(
                                 target,
                             ));
                         });
-                    } else if let Some(action) = action.filter(|_| {
-                        tab == Tab::Notes || cfg!(all(target_os = "linux", not(feature = "gpui")))
-                    }) {
+                    } else if let Some(action) = action.filter(|_| tab == Tab::Notes) {
                         let needs_confirmation = match action {
                             Action::WriteNote { replace, .. } => replace,
-                            #[cfg(all(target_os = "linux", not(feature = "gpui")))]
-                            Action::OpenPageLink { .. } => true,
                             _ => false,
                         };
                         turns.update(|turns| turns[index].proposal = Some((action, target)));
@@ -970,7 +890,7 @@ fn chat(
                 move || turn.with(|turn| turn.as_ref().is_some_and(|t| t.proposal.is_some())),
                 move || {
                     let proposal = turn.get_untracked().and_then(|t| t.proposal);
-                    let Some((action, target)) = proposal else {
+                    let Some((action, _)) = proposal else {
                         return view().into_element();
                     };
                     let (label, detail) = match action {
@@ -985,14 +905,6 @@ fn chat(
                             markdown,
                         ),
                         Action::RenderNote {} => ("打开笔记预览", String::new()),
-                        #[cfg(all(target_os = "linux", not(feature = "gpui")))]
-                        Action::ScrollPage { down } => {
-                            (if down { "向下滚动" } else { "向上滚动" }, String::new())
-                        }
-                        #[cfg(all(target_os = "linux", not(feature = "gpui")))]
-                        Action::FindOnPage { text } => ("在网页中查找", text),
-                        #[cfg(all(target_os = "linux", not(feature = "gpui")))]
-                        Action::OpenPageLink { label } => ("打开同站链接", label),
                     };
                     let show_detail =
                         turn.with_untracked(|t| t.as_ref().is_some_and(|t| t.pdf_name.is_none()));
@@ -1010,18 +922,7 @@ fn chat(
                             "assistant-apply",
                             move || label,
                             false,
-                            move || {
-                                busy.get()
-                                    || match target {
-                                        Target::Notes(_) => active_tab() != Tab::Notes,
-                                        #[cfg(all(target_os = "linux", not(feature = "gpui")))]
-                                        Target::Browser(page) => {
-                                            !browser.get()
-                                                || page.is_none()
-                                                || web.page.get() != page
-                                        }
-                                    }
-                            },
+                            move || busy.get() || active_tab() != Tab::Notes,
                             move || apply(at.index()),
                         )))
                         .into_element()
@@ -1255,35 +1156,6 @@ fn chat(
                                         input.focus();
                                     })
                                 }))
-                        })
-                        .child({
-                            #[cfg(all(target_os = "linux", not(feature = "gpui")))]
-                            let attach = Some(when(
-                                move || browser.get(),
-                                move || {
-                                    action_button(
-                                        "assistant-share-page",
-                                        || "共享网页并发送",
-                                        false,
-                                        move || {
-                                            busy.get() || loading.get() || picking.get() || pdf.with(Option::is_some)
-                                                || pending_image.with(Option::is_some)
-                                                || web.page.get().is_none()
-                                                || draft.with(|value| value.trim().is_empty())
-                                        },
-                                        move || {
-                                            send(SendMode::Page);
-                                            input.focus();
-                                        },
-                                    )
-                                    .icon(Some(IconName::Share))
-                                    .px(zoom.size(6.0))
-                                    .h(toolbar_button_height)
-                                },
-                            ));
-                            #[cfg(not(all(target_os = "linux", not(feature = "gpui"))))]
-                            let attach = None::<nsh_core::element::View>;
-                            attach
                         })
                         .child(action_button(
                             "assistant-send",

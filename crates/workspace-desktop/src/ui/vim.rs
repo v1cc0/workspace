@@ -94,10 +94,10 @@ fn select(text: &str, at: usize, block: bool, selection: Stored<Selection>, edit
 }
 
 fn cursor(text: &str, at: usize, key: &str) -> usize {
-    #[cfg(all(feature = "gpui", any(target_os = "linux", target_os = "windows")))]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     let target =
         nsh_platform_gpui::move_base64_cursor(text, at, |shown, at| cursor_in_text(shown, at, key));
-    #[cfg(not(all(feature = "gpui", any(target_os = "linux", target_os = "windows"))))]
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     let target = cursor_in_text(text, at, key);
     target
 }
@@ -153,11 +153,7 @@ fn vim_moves_across_unicode_lines_without_splitting_characters() {
     assert_eq!(cursor(text, text.len(), "l"), text.len());
 }
 
-#[cfg(all(
-    test,
-    feature = "gpui",
-    any(target_os = "linux", target_os = "windows")
-))]
+#[cfg(all(test, any(target_os = "linux", target_os = "windows")))]
 #[test]
 fn vim_moves_across_a_fold_as_one_character() {
     let payload = "aB3/".repeat(128);

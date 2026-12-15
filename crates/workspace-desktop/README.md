@@ -1,39 +1,24 @@
-# Workspace NSH desktop — P0
+# Workspace 桌面版
 
-Workspace 使用 NSH 0.9.0，应用 ID 是 `com.v1cc0.workspace`，命令仍为 `workspace`。笔记默认显示 Markdown 源码，可按需渲染整篇。
+Linux 和 Windows 默认使用 NSH Rust + GPUI。编辑器、Markdown 预览和助手在主程序 `workspace` 中运行。「浏览」页使用独立的 Servo 0.9.0 子进程。macOS 保留原生入口。
 
-Linux 需要 GTK4、NSH 对应的 GStreamer 开发库和 WebKitGTK 6（`webkitgtk-6.0`）。使用 fcitx5 的机器还需要 `fcitx5-gtk`；该 GTK 模块的进程环境名为 `GTK_IM_MODULE=fcitx`。
+## 构建与启动
 
-从仓库根目录执行：
-
-```sh
-cargo build --release --locked
-cargo test --locked
-GTK_IM_MODULE=fcitx cargo run --release --locked --bin workspace
-nsh check crates/workspace-desktop
-# 无头和原生测试都使用单独的本地地址，避免连接已登录的笔记服务
-WORKSPACE_PUBLIC_ORIGIN=http://127.0.0.1:1 nsh test crates/workspace-desktop
-WORKSPACE_PUBLIC_ORIGIN=http://127.0.0.1:1 GTK_IM_MODULE=fcitx nsh test crates/workspace-desktop --target linux
-# 需要 Linux 显示会话的真实浏览器路由测试
-# Run each WebKit test in a separate GTK process.
-GTK_IM_MODULE=fcitx cargo test --locked --test browser_proxy native_browser_uses_quic -- --ignored --nocapture
-GTK_IM_MODULE=fcitx cargo test --locked --test browser_proxy native_browser_switches -- --ignored --nocapture
-```
-
-### GPUI 开发版
-
-在 Linux 或 Windows 上可构建 GPUI 和 Servo 0.9.0 开发版。Servo 使用独立的 Cargo 工作区，运行时与 `workspace` 放在同一目录。Linux 需要可用的 Vulkan 驱动。Windows 需要 x64 MSVC 工具链和 Windows SDK，并使用 ANGLE 进行离屏渲染。
-
-在仓库根目录分别构建两个程序。
+Linux 需要可用的 Vulkan 驱动。Windows 需要 x64 MSVC 工具链、Windows SDK 和 ANGLE。主程序和 Servo 分开构建，因为它们依赖不同版本的 ICU。请把两个可执行文件放在同一目录。下面是从仓库根目录构建 Linux 发行版的命令。
 
 ```sh
-cargo build --locked -p nsh-app-workspace --no-default-features --features gpui --bin workspace
-cargo build --locked --manifest-path crates/workspace-servo/Cargo.toml
+cargo build --release --locked -p nsh-app-workspace --bin workspace
+cargo build --release --locked --manifest-path crates/workspace-servo/Cargo.toml --target-dir target
+./target/release/workspace
 ```
 
-Linux 把 `crates/workspace-servo/target/debug/workspace-servo` 复制到 `target/debug/`，然后运行 `./target/debug/workspace`。Windows 把 `workspace-servo.exe` 以及 Servo 构建目录 `debug/build/mozangle-*/out/` 生成的 `libEGL.dll` 和 `libGLESv2.dll` 放到 `workspace.exe` 同目录。
+如果所用 Cargo 忽略 `--target-dir`，把 `crates/workspace-servo/target/release/workspace-servo` 复制到 `target/release/`。Windows 使用相同的两条构建命令，把 Servo 构建目录 `release/build/mozangle-*/out/` 的 `libEGL.dll` 和 `libGLESv2.dll` 放到 `workspace.exe` 和 `workspace-servo.exe` 旁边。
 
-打开「浏览」菜单，选择「使用本机网络浏览」后输入网址。无需登录。开发版的云端浏览暂不可用。切回「使用云端网络浏览」会关闭本机 Servo 进程。网页中文输入、读屏、助手读取网页和视频播放仍待验收。Linux 默认桌面继续使用 WebKitGTK。
+### 测试
+
+从仓库根目录运行 `cargo test --locked` 和 `nsh check crates/workspace-desktop`。NSH CLI 0.9.0 的无头测试使用 `nsh test crates/workspace-desktop`。无头和窗口测试都可能恢复已登录账户。测试前请使用隔离的配置、数据、运行目录、凭据和独立的 D-Bus 会话，设置 `WORKSPACE_PUBLIC_ORIGIN=http://127.0.0.1:1`。原生验收直接运行构建出的 `workspace`，检查窗口、浏览和退出。
+
+### 账户和设置
 
 桌面默认连接 `https://ws.studiov.top`。点击「使用 GitHub 登录」，在系统浏览器授权，再回到桌面确认 GitHub 用户名。开发或自托管时，可设置 `WORKSPACE_PUBLIC_ORIGIN` 覆盖地址，例如 `WORKSPACE_PUBLIC_ORIGIN=http://127.0.0.1:8789 workspace`。本机服务的安装见 [登录服务说明](../workspace-server/README.md)。
 
@@ -71,15 +56,11 @@ Linux 把 `crates/workspace-servo/target/debug/workspace-servo` 复制到 `targe
 
 「笔记」和「浏览」位于窗口顶部正中。点未选中的标签可切换页面，点当前标签可打开菜单。Linux 桌面可用 `Alt+1` 和 `Alt+2` 切换。浏览器页内按 `Ctrl+L` 聚焦地址栏。
 
-默认 Linux 桌面的「浏览」菜单第一项用于切换网络。默认使用云端，点蓝色地球「使用本机网络浏览」可直接从本机访问网页，无需登录。点橙色云朵「使用云端网络浏览」切回已认证的 QUIC 隧道。切换时用新会话重新打开当前网页，之前的网页历史和网站登录状态会清空。网站要求验证时，请按网页提示手动完成。
+「浏览」默认选择云端网络。云端浏览暂不可用，应用会显示提示。选择「使用本机网络浏览」后，Servo 才会直接从本机加载网页，无需登录。切回云端会关闭本机 Servo 进程。网页历史和网站登录状态不会跨进程保留。详见[浏览器验收计划](../../BROWSER_MIGRATION_PLAN.md)。
 
 本机模式下，可在「浏览」菜单选择「在默认浏览器打开」，把地址栏里的网址交给系统默认浏览器。网站可使用默认浏览器中已有的登录状态。
 
-云端模式要求登录且隧道可用。注销、服务端撤销会话或隧道中断会关闭云端网页并清空其地址和历史。登录服务暂时不可用时，已连接且仍由服务器验证的 QUIC 隧道继续工作。隧道连接恢复后可重新打开网页。
-
-登录或恢复会话时，桌面从服务器取得 QUIC 地址、TLS 名称和可选的公开信任证书，并按服务器和账户保存在 `workspace.db`。旧的 `connections.db` 仅缓存这些可重新取得的设置，新版不再使用。远程浏览要求客户端能直接访问服务器公布的 UDP 端口。
-
-`tests/browser_proxy.rs` 使用正式的本机代理和受控 QUIC 测试出口，验证 HTTP、HTTPS、重定向、子资源、WebSocket 及断连后无直连。它也验证隧道和代理关闭后，本机模式可直连。测试证书只在临时测试会话中受信任。
+笔记外链图片等功能仍使用 QUIC。登录或恢复会话时，桌面从服务器取得 QUIC 地址、TLS 名称和可选的公开信任证书，并按服务器和账户保存在 `workspace.db`。客户端需要能访问服务器公布的 UDP 端口。
 
 根目录的 `cargo build --release` 生成 `workspace`（NSH 桌面）和 `workspace-server`（登录服务）。二进制位于 Cargo 构建目录的 `release/` 下，本项目默认路径为 `target/release/`。如果 Cargo 配置了自定义构建目录，运行 `cargo metadata --no-deps --format-version 1` 查看 `target_directory`。要直接输入 `workspace` 启动，请将对应的 `release/` 目录加入 `PATH`。
 
@@ -95,24 +76,22 @@ Linux 把 `crates/workspace-servo/target/debug/workspace-servo` 复制到 `targe
 
 输入描述后点「生成图片」，再选 4:3、16:9、16:10、3:4、9:16 或 10:16。配置的图片模型需要支持自定义尺寸。双击结果可在系统图片查看器中打开，也可保存原始 PNG、追加到当前笔记或加入聊天草稿。大图会缩小副本以适应笔记的 1 MiB 上限。可先点结果下方的「插入到聊天」，输入想改的内容，然后点「生成图片」并选比例。选比例后，原图和修改说明才会发送到图片 API 的 `/images/edits`，修改结果作为新图保留，不覆盖原图。普通「发送」仍把附件交给聊天模型。
 
-在笔记、助手消息或 Linux 网页中选中文字，然后右键选择「加入当前笔记」。选区会作为引用追加到当前笔记，并沿用现有保存与同步流程。Linux 网页支持主页面与可读取的同源框架。
+在笔记或助手消息中选中文字，右键选择「加入当前笔记」。选区会作为引用追加到当前笔记。Servo 的网页选区、网页共享和助手网页操作仍待接入。
 
-在 Linux 的「浏览」页，输入任务后点「共享网页并发送」，可让助手摘取或总结当前视口的可见文字。普通「发送」只传聊天消息。助手每条消息可执行一次网页操作，支持滚动主页面、查找文字、打开当前站点上的可见链接。打开链接前会显示链接文字供确认。
-
-完成的对话（含图片）按服务器和账户保存在本机，重开后可继续。未发送的草稿、中断的回复、PDF 原件和待确认操作不保存。每次发送会附带当前标签页最近 12 轮普通成功对话。共享过网页、附加过 PDF 或图片、生成过图片的对话不会随之后的请求重发，已有笔记和浏览历史也不会自动发送。请求关闭 Responses 对象存储。API 用量由配置的服务商计费。
+完成的对话（含图片）按服务器和账户保存在本机，重开后可继续。未发送的草稿、中断的回复、PDF 原件和待确认操作不保存。每次发送会附带当前标签页最近 12 轮普通成功对话。附加过 PDF 或图片、生成过图片的对话不会随之后的请求重发，已有笔记和浏览历史也不会自动发送。请求关闭 Responses 对象存储。API 用量由配置的服务商计费。
 
 ### GPUI 笔记性能与复测
 
-Servo Preview 已经使用 NSH Rust。入口在 `src/main.rs` 的 `AppSource::Rust`，`App.test.tsx` 用于测试。GPUI 负责编辑和 Markdown 预览，Servo 子进程负责「浏览」页。默认浏览器的切换条件见[桌面浏览器迁移](../../BROWSER_MIGRATION_PLAN.md)。
+桌面使用 NSH Rust。入口在 `src/main.rs` 的 `AppSource::Rust`，`App.test.tsx` 用于测试。GPUI 负责编辑和 Markdown 预览，Servo 子进程负责「浏览」页。云端浏览的启用条件见[桌面浏览器验收计划](../../BROWSER_MIGRATION_PLAN.md)。
 
-在 `258f2a2`，编辑器把大段 Base64 显示为省略号。每次改字，`text_input.rs` 的 `after_edit` 仍会更新全文折叠范围，并复制全文发送给应用。`src/ui/note_files.rs` 的 `change_draft` 还会复制草稿。助手追加图片另有缩图、编码和自动预览开销。
+性能基线为 `258f2a2`。当时编辑器已把大段 Base64 显示为省略号，但每次改字仍会重新扫描整篇笔记。助手追加图片另有缩图、编码和自动预览开销。
 
 1. **先测优化构建。** 在同一机器和窗口下比较开发版与下方的 release 主程序，保持 Servo 版本不变。使用隔离的测试配置、凭据和本地服务。用相同正文分别测试纯文本、单图和多图，编码总量取 64、512、960 KiB，整篇不超过 1 MiB。分别测图片前后连续输入、粘贴、助手追加、进入预览和返回编辑。记录按键到画面的中位数和第 95 百分位、最长主线程停顿、峰值内存和预览首图耗时。只记录耗时与大小。
 2. **先处理实测最慢的环节。** 若输入慢，分别计时折叠扫描、文本复制、光标位置转换和排版。优先复用未变的折叠区间，仅重扫改动附近及相邻折行。跨区删除、撤销或无法确定边界时回退全文扫描。若复制仍占主要时间，再评估共享草稿快照或增量编辑。若追加或预览慢，分开测缩图、Markdown 解析和图片解码，再决定是否复用解码结果或把耗时工作移出界面线程。
 3. **达到目标即停止。** 建议在 Linux 和 Windows 各测至少 200 次按键。目标为 60 Hz 下 95% 的按键在 33 毫秒内显示，且带图笔记比同正文纯文本多用不超过一帧。检查中文输入、选区、复制、撤销、预览往返、自动保存和重新打开，图片数据须逐字节一致。保留现有 Markdown 和同步格式。
 
 ```sh
-cargo build --release --locked -p nsh-app-workspace --no-default-features --features gpui --bin workspace
+cargo build --release --locked -p nsh-app-workspace --bin workspace
 ```
 
 #### 实测结果
@@ -137,6 +116,4 @@ Windows 11 的独立 Release 测试窗口从合成文件初始化草稿。纯文
 
 从仓库根目录运行 `./build-remote.sh dev`，通过 SSH 在 `dev` 上构建桌面和服务端 Release 版。也可以运行 `./build-remote.sh`，使用本地 `.cargo-remote.toml` 中第一个 `[[remote]]` 的 `host`（需 Python 3.11 或更新版本）。脚本同步 Git 已跟踪的源码及其未提交修改。新文件需先 `git add`。
 
-构建机需要 Rust、`rsync`、`flock` 和上文的 Linux 开发库。`dev` 的 WebKitGTK 6 库也可以放在 `~/.cache/workspace-remote/webkitgtk-6.0/usr`，其中的 `.pc` 文件应指向该目录下的头文件和库。构建产物在 `dev:~/.cache/workspace-remote/target/release/`，供同架构且系统库兼容的机器使用。
-
-根目录的 `cargo test --locked` 同时测试桌面和登录服务。使用 NSH CLI 0.9.0 运行 `nsh` 命令。Linux 后端保留本地 GTK 主题补丁，GTK 4.20 及更新版本只写入 `gtk-interface-color-scheme`。Linux 的 `workspace` 进程默认使用 OpenGL 渲染器。如果设置 `GSK_RENDERER`，则使用该值。设计与验证记录见 `DESIGN.md`。
+构建机需要 Rust、`rsync`、`flock` 和桌面及 Servo 的构建依赖。两个 Cargo 工作区共用输出目录。使用标准 Cargo 时，桌面主程序、Servo 和服务端位于 `dev:~/.cache/workspace-remote/target/release/`。

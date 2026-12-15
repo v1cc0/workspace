@@ -12,8 +12,6 @@ use reqwest::{RequestBuilder, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
-#[cfg(all(target_os = "linux", not(feature = "gpui")))]
-pub(crate) use wire::PAGE_TEXT_LIMIT;
 pub(crate) use wire::{ImageRatio, PROMPT_LIMIT, Role};
 use workspace_protocol::model as wire;
 
@@ -22,7 +20,7 @@ use crate::session::Api;
 #[derive(Clone, Copy, PartialEq, Deserialize, Serialize)]
 pub(crate) enum Tab {
     Notes,
-    #[cfg(any(target_os = "linux", all(target_os = "windows", feature = "gpui")))]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     Browser,
 }
 
@@ -40,18 +38,6 @@ pub(crate) enum Action {
         preview: bool,
     },
     RenderNote {},
-    #[cfg(all(target_os = "linux", not(feature = "gpui")))]
-    ScrollPage {
-        down: bool,
-    },
-    #[cfg(all(target_os = "linux", not(feature = "gpui")))]
-    FindOnPage {
-        text: String,
-    },
-    #[cfg(all(target_os = "linux", not(feature = "gpui")))]
-    OpenPageLink {
-        label: String,
-    },
 }
 
 impl Tab {
@@ -69,16 +55,6 @@ impl Tab {
                 Ok(action)
             }
             (Action::RenderNote {}, Self::Notes) => Ok(action),
-            #[cfg(all(target_os = "linux", not(feature = "gpui")))]
-            (Action::ScrollPage { .. }, Self::Browser) => Ok(action),
-            #[cfg(all(target_os = "linux", not(feature = "gpui")))]
-            (Action::FindOnPage { text } | Action::OpenPageLink { label: text }, Self::Browser)
-                if !text.trim().is_empty()
-                    && text.chars().count() <= 200
-                    && !text.chars().any(char::is_control) =>
-            {
-                Ok(action)
-            }
             _ => Err(Error::InvalidResponse),
         }
     }
@@ -321,7 +297,6 @@ pub(crate) async fn stream(
     session: (&Api, &str),
     tab: Tab,
     history: &[Message<'_>],
-    page_text: Option<&str>,
     pdf: Option<&Pdf>,
     output: mpsc::Sender<String>,
 ) -> Result<Option<Action>, Error> {
@@ -337,13 +312,11 @@ pub(crate) async fn stream(
     let request = wire::Chat {
         tab: match tab {
             Tab::Notes => wire::Tab::Notes,
-            #[cfg(any(target_os = "linux", all(target_os = "windows", feature = "gpui")))]
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
             Tab::Browser => wire::Tab::Browser,
         },
         messages: history.iter().map(Into::into).collect(),
-        page_text: page_text
-            .filter(|_| !matches!(tab, Tab::Notes))
-            .map(str::to_owned),
+        page_text: None,
         pdf: pdf.map(Pdf::input),
     };
     let events = events(
@@ -574,7 +547,6 @@ mod tests {
                         image: None
                     }],
                     None,
-                    None,
                     tx
                 )
                 .await,
@@ -633,7 +605,7 @@ mod tests {
         ];
         let (tx, mut rx) = mpsc::channel(1);
         assert_eq!(
-            stream(session, Tab::Notes, &history, None, Some(&pdf), tx).await,
+            stream(session, Tab::Notes, &history, Some(&pdf), tx).await,
             Ok(None)
         );
         assert_eq!(rx.recv().await.as_deref(), Some("## 摘要"));
@@ -676,10 +648,10 @@ mod tests {
                 .action("render_note", r#"{"path":"other.md"}"#)
                 .is_err()
         );
-        #[cfg(all(target_os = "linux", not(feature = "gpui")))]
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
         {
             assert!(
-                Tab::Notes
+                Tab::Browser
                     .action("scroll_page", r#"{"down":true}"#)
                     .is_err()
             );

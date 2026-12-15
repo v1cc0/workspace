@@ -45,12 +45,9 @@ test("assistant collapses to the right edge and restores its width and draft acr
   await app.press(toggle);
   await app.waitFor(field);
   await app.waitUntil(() => Math.abs(width() - resizedWidth) < 2);
-  await app.waitFor("id:assistant-share-page");
-  expect(app.enabled("id:assistant-share-page")).toBe(false);
   expect(app.value(field)).toBe("只保留在聊天框");
   await app.keyboard.press("alt+1");
   await app.waitFor(editor);
-  expect(app.shows("id:assistant-share-page")).toBe(false);
   expect(app.value(field)).toBe("只保留在聊天框");
   expect(app.value(editor)?.startsWith("# 中文笔记")).toBe(true);
 });
@@ -355,20 +352,27 @@ test("centered tabs switch pages on the first press and open the menu on the sec
   await app.waitFor(editor);
 });
 
-test("browser network switches from the first menu item and works signed out", async () => {
+test("Servo browsing requires opting into local network while signed out", async () => {
   const app = await open(".", { width: 800, height: 600, platform: "linux", reducedMotion: true });
   const tab = "id:tab-browser";
   const item = "id:browser-network";
+  const address = "id:browser-address";
   const openPage = "id:browser-open";
+  const cloudUnavailable = "Servo 云端网络暂不可用。可在「浏览」菜单切换到本机网络。 · 未登录";
   await app.press(tab);
-  await app.waitFor("请先使用 GitHub 登录。 · 未登录");
+  await app.waitFor(cloudUnavailable);
   expect(app.enabled(openPage)).toBe(false);
+  await app.type(address, "example.test");
+  await app.keyboard.press("enter");
+  expect(app.value(address)).toBe("example.test");
   await app.press(tab);
   await app.waitFor("label:使用本机网络浏览");
   expect(app.layout(item)!.y).toBeLessThan(app.layout("id:Google")!.y);
+  expect(app.enabled("id:Google")).toBe(false);
   await app.press(item);
   await app.waitFor("正在使用本机网络 · 未登录");
   expect(app.enabled(openPage)).toBe(true);
+  expect(app.enabled("id:browser-reload")).toBe(false);
   expect(app.shows(item)).toBe(false);
 
   await app.press(tab);
@@ -376,9 +380,10 @@ test("browser network switches from the first menu item and works signed out", a
   expect(app.enabled("id:Google")).toBe(true);
   await app.keyboard.press("home");
   await app.keyboard.press("enter");
-  await app.waitFor("请先使用 GitHub 登录。 · 未登录");
+  await app.waitFor(cloudUnavailable);
   expect(app.enabled(openPage)).toBe(false);
   expect(app.shows(item)).toBe(false);
+  expect(app.openedUrls()).toEqual([]);
 });
 
 test("the default browser opens a valid address only in local mode", async () => {
@@ -398,7 +403,7 @@ test("the default browser opens a valid address only in local mode", async () =>
   await app.keyboard.press("enter");
   expect(app.openedUrls()).toEqual(["https://example.test/watch?v=1"]);
   await app.clear(address);
-  await app.type(address, "file:///etc/passwd");
+  await app.type(address, "file:///example.txt");
   await app.press(tab);
   expect(app.enabled(item)).toBe(false);
 });

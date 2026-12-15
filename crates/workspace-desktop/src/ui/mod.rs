@@ -201,8 +201,9 @@ pub(crate) fn fast_duration() -> f32 {
 pub(crate) fn navigation_tabs(
     selected: Signal<bool>,
     notes: impl IntoIterator<Item = impl IntoElement>,
-    #[cfg(any(target_os = "linux", all(target_os = "windows", feature = "gpui")))]
-    sites: impl IntoIterator<Item = impl IntoElement>,
+    #[cfg(any(target_os = "linux", target_os = "windows"))] sites: impl IntoIterator<
+        Item = impl IntoElement,
+    >,
 ) -> impl IntoElement {
     let zoom = Zoom::current();
     let refs = [element_ref(), element_ref()];
@@ -215,7 +216,7 @@ pub(crate) fn navigation_tabs(
         .gap(zoom.size(4.0))
         .pb(px(4.0))
         .child(nav_tab("tab-notes", "笔记", false, selected, refs, notes));
-    #[cfg(any(target_os = "linux", all(target_os = "windows", feature = "gpui")))]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     let navigation = navigation.child(nav_tab("tab-browser", "浏览", true, selected, refs, sites));
     navigation.child(
         view()
@@ -253,10 +254,7 @@ fn nav_tab(
         }
     });
     // A Tab in a Menu trigger slot does not join NSH's Tabs focus group.
-    if cfg!(any(
-        target_os = "linux",
-        all(target_os = "windows", feature = "gpui")
-    )) {
+    if cfg!(any(target_os = "linux", target_os = "windows")) {
         effect(move || {
             if !focused.get() || open.get() {
                 return;
@@ -371,7 +369,7 @@ pub(crate) fn action_button<L: Into<SharedString>>(
         .child(text(move || label().into()).truncate())
 }
 
-#[cfg(any(target_os = "linux", all(target_os = "windows", feature = "gpui")))]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 pub(crate) fn browser_address(
     handle: ElementRef,
     value: impl Fn() -> String + 'static,
@@ -914,7 +912,7 @@ pub(crate) fn menu_action_icon(
         .child(text(label).text_size(zoom.size(13.0)))
 }
 
-#[cfg(any(target_os = "linux", all(target_os = "windows", feature = "gpui")))]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 pub(crate) async fn external_browser_error() {
     let _ = nsh_base::alert_dialog()
         .title("无法启动默认浏览器")
@@ -925,7 +923,7 @@ pub(crate) async fn external_browser_error() {
         .await;
 }
 
-#[cfg(any(target_os = "linux", all(target_os = "windows", feature = "gpui")))]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 pub(crate) fn browser_network_action(
     local: Signal<bool>,
     press: impl Fn() + 'static,

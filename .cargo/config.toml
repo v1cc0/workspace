@@ -1,3 +1,4 @@
-# NSH generates a separate Cargo workspace for its Linux host.
+# NSH generates a separate Cargo workspace for its headless runner.
 [patch.crates-io]
-nsh-platform-linux = { path = "vendor/nsh-platform-linux" }
+nsh-platform-gpui = { path = "vendor/nsh-platform-gpui" }
+gpui-fast-windows = { path = "vendor/gpui-fast-windows" }

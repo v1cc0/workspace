@@ -27,12 +27,8 @@ mkdir -p "$build_root/source"
 # Keep file modification times when contents match so Cargo can reuse builds.
 rsync -rlpc --delete -- "$incoming/" "$build_root/source/"
 cd "$build_root/source"
-webkit="$build_root/webkitgtk-6.0/usr"
-if [ -d "$webkit/lib/pkgconfig" ]; then
-    export PKG_CONFIG_PATH="$webkit/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
-    export LD_LIBRARY_PATH="$webkit/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-fi
 cargo build --release --locked --workspace --target-dir "$build_root/target"
+cargo build --release --locked --manifest-path crates/workspace-servo/Cargo.toml --target-dir "$build_root/target"
 printf "%s\n" "Release binaries: $build_root/target/release"
 SH
 

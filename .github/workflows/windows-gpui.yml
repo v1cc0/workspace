@@ -27,10 +27,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Update the stable MSVC toolchain
         run: rustup update stable-x86_64-pc-windows-msvc
-      - name: Build the desktop app with GPUI
-        run: cargo +stable-x86_64-pc-windows-msvc build --locked --package nsh-app-workspace --no-default-features --features gpui --bin workspace
+      - name: Build the desktop app
+        run: cargo +stable-x86_64-pc-windows-msvc build --locked --package nsh-app-workspace --bin workspace
       - name: Test the desktop root
-        run: cargo +stable-x86_64-pc-windows-msvc test --locked --package nsh-app-workspace --no-default-features --features gpui --bin workspace
-      - name: Build the Servo browser with ANGLE
-        run: cargo +stable-x86_64-pc-windows-msvc build --locked
-        working-directory: crates/workspace-servo
+        run: cargo +stable-x86_64-pc-windows-msvc test --locked --package nsh-app-workspace --bin workspace
+      - name: Build the Servo browser with ANGLE alongside the desktop app
+        run: cargo +stable-x86_64-pc-windows-msvc build --locked --manifest-path crates/workspace-servo/Cargo.toml --target-dir target
