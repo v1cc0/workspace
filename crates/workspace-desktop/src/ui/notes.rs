@@ -5,7 +5,8 @@ use mermaid_rs_renderer::{RenderOptions, Theme};
 use nsh_base::{
     text_view,
     text_view::{
-        CustomNode, Image, MarkdownExtension, PartStyle, TextViewImageContext, TextViewStyles,
+        Block, CustomNode, Document, Image, Inline, MarkdownExtension, MarkdownPlugins, Parser,
+        PartStyle, TextViewImageContext, TextViewStyles,
     },
     theme,
 };
@@ -419,6 +420,54 @@ pub(crate) fn notes(
     (page, actions, title, move || files.feedback(), assistant)
 }
 
+// Shorten large PNG destinations only while parsing. Accept the result only if
+// every temporary URL resolves to a paragraph image, in source order.
+fn inline_png_document(markdown: &str, parser: &Parser) -> Option<Document> {
+    const PREFIX: &str = "](data:image/png;base64,";
+    const MIN_SIZE: usize = 4096;
+    if markdown.len() < MIN_SIZE || !markdown.contains(PREFIX) {
+        return None;
+    }
+    let nonce = getrandom::u64().ok()?;
+    let mut compact = String::new();
+    let mut images = Vec::new();
+    let mut from = 0;
+    for (at, _) in markdown.match_indices(PREFIX) {
+        let start = at + PREFIX.len();
+        let len = markdown[start..]
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || b"+/=".contains(b))
+            .count();
+        let end = start + len;
+        if len < MIN_SIZE || !markdown[end..].starts_with(')') {
+            continue;
+        }
+        let placeholder = format!("data:image/png;base64,{nonce}-{at}");
+        compact.push_str(&markdown[from..at + 2]);
+        compact.push_str(&placeholder);
+        images.push((placeholder, &markdown[at + 2..end]));
+        from = end;
+    }
+    if images.is_empty() {
+        return None;
+    }
+    compact.push_str(&markdown[from..]);
+    let mut document = parser.markdown(&compact);
+    let mut remaining = images.into_iter().peekable();
+    for block in &mut document.blocks {
+        if let Block::Paragraph { content, .. } = block {
+            for node in content {
+                if let Inline::Image(image) = node
+                    && let Some((_, original)) = remaining.next_if(|(url, _)| *url == image.src)
+                {
+                    image.src = original.to_owned();
+                }
+            }
+        }
+    }
+    remaining.peek().is_none().then_some(document)
+}
+
 fn preview(
     markdown: String,
     notes: NoteAssistant,
@@ -426,7 +475,15 @@ fn preview(
 ) -> impl IntoElement {
     let zoom = Zoom::current();
     let selection = signal(SharedString::default());
-    let document = text_view()
+    let extensions = vec![MarkdownExtension::language("mermaid", "mermaid")];
+    let parser = Parser::new()
+        .extensions(extensions.clone())
+        .plugins(&use_context::<MarkdownPlugins>().unwrap_or_default());
+    let document = match inline_png_document(&markdown, &parser) {
+        Some(parsed) => text_view().document(parsed),
+        None => text_view().markdown(markdown),
+    };
+    let document = document
         .selectable(true)
         .on_selection_change(move |event: &nsh_base::text_view::TextViewSelectionEvent| {
             selection.set(event.text.clone())
@@ -455,8 +512,7 @@ fn preview(
                 ..Default::default()
             }
         })
-        .markdown(markdown)
-        .extensions(vec![MarkdownExtension::language("mermaid", "mermaid")])
+        .extensions(extensions)
         .render_custom(|node: &CustomNode| mermaid_preview(node.text.clone()))
         .render_image(
             move |InContext(source, _): &InContext<Image, TextViewImageContext>| {
@@ -611,7 +667,27 @@ fn render_mermaid(source: &str, dark: bool) -> Option<(ImageSrc, Size<Points>)> 
 
 #[cfg(test)]
 mod selection_tests {
-    use super::selection_markdown;
+    use super::{Parser, inline_png_document, selection_markdown};
+
+    #[test]
+    fn large_png_preview_matches_the_full_parser_and_preserves_literals() {
+        let parser = Parser::new();
+        let url = format!("data:image/png;base64,{}", "aB+/".repeat(1024));
+        let image = format!("![图🙂]({url})");
+        let note = format!("# Test\n\n{image} ![second]({url}AA==)\n\nAfter");
+        assert_eq!(
+            inline_png_document(&note, &parser).unwrap(),
+            parser.markdown(&note)
+        );
+        for literal in [
+            format!("`{image}`"),
+            format!("```\n{image}\n```"),
+            format!("[link]({url})"),
+            format!("{image}\n\n> {image}"),
+        ] {
+            assert!(inline_png_document(&literal, &parser).is_none());
+        }
+    }
 
     #[test]
     fn selected_page_text_is_appended_as_a_bounded_quote() {
