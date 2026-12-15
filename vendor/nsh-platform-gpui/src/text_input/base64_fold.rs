@@ -113,6 +113,21 @@ impl Base64Folds {
         true
     }
 
+    // All bytes inside a fold (including CR/LF) are one UTF-16 unit each.
+    pub(super) fn utf16_at(&self, text: &str, at: usize) -> u32 {
+        let mut units = 0;
+        let mut from = 0;
+        for range in &self.ranges {
+            if range.start >= at {
+                break;
+            }
+            units += text[from..range.start].encode_utf16().count();
+            from = at.min(range.end);
+            units += from - range.start;
+        }
+        (units + text[from..at].encode_utf16().count()) as u32
+    }
+
     pub(super) fn is_empty(&self) -> bool {
         self.ranges.is_empty()
     }
@@ -363,6 +378,20 @@ mod tests {
             source.insert_str(at, inserted);
             assert!(!folds.try_shift_after_insert(&source, at, inserted));
             assert_eq!(Base64Folds::new(&source).ranges.len(), after);
+        }
+    }
+
+    #[test]
+    fn folded_offsets_match_the_original_text_at_every_boundary() {
+        let row = "ab3/".repeat(16);
+        let text = format!("🦀中文\n{row}\r\n{row}\n🙂![图](data:image/png;base64,{row}{row})后");
+        let folds = Base64Folds::new(&text);
+        assert_eq!(folds.ranges.len(), 2);
+        for at in (0..=text.len()).filter(|i| text.is_char_boundary(*i)) {
+            assert_eq!(
+                folds.utf16_at(&text, at),
+                text[..at].encode_utf16().count() as u32
+            );
         }
     }
 

@@ -271,6 +271,27 @@ impl InputState {
         };
     }
 
+    fn display_caret(&self) -> u32 {
+        let model = self.model.borrow();
+        if self.folds.borrow().is_empty() || model.composition.is_some() {
+            return model.display_caret(self.secure());
+        }
+        self.folds.borrow().utf16_at(model.text(), model.caret())
+    }
+
+    fn selection_utf16(&self) -> (u32, u32) {
+        let model = self.model.borrow();
+        let folds = self.folds.borrow();
+        let (s, e) = model.selection();
+        let start = folds.utf16_at(model.text(), s);
+        let end = if s == e {
+            start
+        } else {
+            folds.utf16_at(model.text(), e)
+        };
+        (start, end)
+    }
+
     fn normalize_selection(&self) {
         let folds = self.folds.borrow();
         if folds.is_empty() {
@@ -479,7 +500,7 @@ impl InputState {
     /// shown position `pos`, or at the caret.
     fn caret_rect(&self, pos: Option<u32>) -> Option<(f32, f32, f32)> {
         let layout = self.layout()?;
-        let pos = pos.unwrap_or_else(|| self.model.borrow().display_caret(self.secure()));
+        let pos = pos.unwrap_or_else(|| self.display_caret());
         let (ox, oy) = self.origin(&layout);
         let (x, y, h) = layout.caret(pos);
         Some((ox + x, oy + y, h))
@@ -542,7 +563,7 @@ impl InputState {
     }
 
     fn reveal_in(&self, layout: &Layout) {
-        let pos = self.model.borrow().display_caret(self.secure());
+        let pos = self.display_caret();
         let (x, y, h) = layout.caret(pos);
         let (w, height) = self.size.get();
         let scroll = self.scroll.get();
@@ -709,7 +730,7 @@ impl Hosted for InputState {
             && !config.caret_hidden
             && (!model.has_selection() || composing);
         if caret_shown {
-            let pos = model.display_caret(secure);
+            let pos = self.display_caret();
             let (x, y, ch) = layout.drawn_caret(pos);
             // On whole pixels, so that the caret stays sharp.
             let snap = |v: f32| (v * cx.scale).round() / cx.scale;
@@ -1374,10 +1395,10 @@ pub(crate) mod ime {
                 reversed: false,
             });
         }
-        let text = model.text();
         let (s, e) = model.selection();
+        let (start, end) = input.selection_utf16();
         Some(gpui::UTF16Selection {
-            range: model::byte_to_utf16(text, s) as usize..model::byte_to_utf16(text, e) as usize,
+            range: start as usize..end as usize,
             reversed: s < e && model.caret() == s,
         })
     }
@@ -1661,12 +1682,7 @@ fn key_press(surface: &Surface, view: &NshView, key: &str) {
 /// Reports the selection if it moved and JS listens, then the caret.
 fn report_selection(surface: &Surface, view: &NshView, input: &InputState) {
     if view.state().events.contains(EventKind::SelectionChange) {
-        let range = {
-            let model = input.model.borrow();
-            let (s, e) = model.selection();
-            let text = model.text();
-            (model::byte_to_utf16(text, s), model::byte_to_utf16(text, e))
-        };
+        let range = input.selection_utf16();
         if input.reported.replace(range) != range {
             send(surface, view, EventKind::SelectionChange, || {
                 EventPayload::Map(vec![
@@ -2839,7 +2855,7 @@ fn line_edge(input: &InputState, end: bool) -> usize {
         return 0;
     };
     let secure = input.secure();
-    let pos = input.model.borrow().display_caret(secure);
+    let pos = input.display_caret();
     let (start, stop) = layout.line_edges(pos);
     input
         .model
@@ -2854,7 +2870,7 @@ fn vertical(input: &InputState, down: bool, page: bool) -> usize {
         return 0;
     };
     let secure = input.secure();
-    let pos = input.model.borrow().display_caret(secure);
+    let pos = input.display_caret();
     let (x, y, h) = layout.caret(pos);
     let goal = *input.goal_x.get().get_or_insert(x);
     input.goal_x.set(Some(goal));
