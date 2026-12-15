@@ -224,6 +224,8 @@ fn run(
         network_http_proxy_uri: proxy.clone(),
         network_https_proxy_uri: proxy,
         network_http_no_proxy: String::new(),
+        // Keep navigation history, but reload old documents instead of keeping them in RAM.
+        session_history_max_length: 0,
         ..Preferences::default()
     };
     let servo = ServoBuilder::default()
