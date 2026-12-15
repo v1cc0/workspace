@@ -69,9 +69,9 @@ certificate = "fullchain.pem"
 private_key = "privkey.pem"
 ```
 
-`listen` 是 Workspace 内层 TLS 的 TCP 监听地址，只允许 `127.0.0.1` 和非零端口。`endpoint` 是外层 Xray 的公开 DNS 主机名，不含端口；`server_name` 用于验证内层 Workspace 网关 TLS 证书。浏览流量通过 `cloud.ws.studiov.top` 上 Ferron 后面的 Xray XHTTP 入站，登录及 API 单独使用 `https://ws.studiov.top`。外层 HTTPS 和内层 Workspace 网关 TLS 均应使用受信任的公共 CA 签发并与各自主机名匹配的证书。内层证书和私钥可使用绝对路径，也可相对于服务端配置目录；续期后重启服务。
+`listen` 是 Workspace 内层 TLS 的 TCP 监听地址，只允许 `127.0.0.1` 和非零端口。`endpoint` 是外层 Xray 的公开 DNS 主机名，不含端口；`server_name` 用于验证内层 Workspace 网关 TLS 证书。浏览流量通过 `cloud.ws.studiov.top` 上的 Hysteria 2 入站，或通过 Ferron 反向代理到 VLESS/XHTTP 入站，登录及 API 单独使用 `https://ws.studiov.top`。两个 Xray 入口和内层 Workspace 网关 TLS 均应使用受信任的公共 CA 签发并与各自主机名匹配的证书。内层证书和私钥可使用绝对路径，也可相对于服务端配置目录；续期后重启服务。
 
-Xray 入站必须专供 Workspace 使用，并在 Xray 服务端将该入站的目标严格限制为 `127.0.0.1:9443`。拒绝其他所有目标，不得配置为通用代理，也不得公开 Workspace 的内层监听端口。桌面通过单独的渠道取得 Xray 凭据；Workspace API 不下发这些凭据。旧配置须改成上述 TCP 监听及不含端口的域名，并移除额外的监听字段；没有旧传输回退。
+Xray 入站必须专供 Workspace 使用，并在 Xray 服务端将该入站的目标严格限制为 `127.0.0.1:9443`。拒绝其他所有目标，不得配置为通用代理，也不得公开 Workspace 的内层监听端口。桌面通过单独的渠道取得 [Xray 凭据](../workspace-desktop/README.md#云端隧道设置)；Workspace API 不下发这些凭据。旧配置须改成上述 TCP 监听及不含端口的域名，并移除额外的监听字段；没有旧传输回退。
 
 已认证的 `/v1/me` 和 `/v1/tunnel/config` 返回协议版本 2、外层主机名、内层 TLS 名称及从监听地址取得的 `gateway_port`。如果内层使用私有 CA，可在 `[tunnel]` 中设置 `trust_certificate`，指向该 CA 的公开 PEM 证书。服务端会通过这些 API 下发公开证书，桌面仍验证 `server_name`。不要将 `trust_certificate` 指向私钥。
 

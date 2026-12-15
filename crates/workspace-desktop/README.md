@@ -4,15 +4,16 @@ Linux 和 Windows 默认使用 NSH Rust + GPUI。编辑器、Markdown 预览和�
 
 ## 构建与启动
 
-Linux 需要可用的 Vulkan 驱动。Windows 需要 x64 MSVC 工具链、Windows SDK 和 ANGLE。主程序和 Servo 分开构建，因为它们依赖不同版本的 ICU。请把两个可执行文件放在同一目录。下面是从仓库根目录构建 Linux 发行版的命令。
+Linux 需要可用的 Vulkan 驱动。Windows 需要 x64 MSVC 工具链、Windows SDK 和 ANGLE。主程序和 Servo 分开构建，因为它们依赖不同版本的 ICU。云端浏览和笔记外链图片还需要单独构建的 `workspace-xray`。请把三个可执行文件放在同一目录。下面是从仓库根目录构建 Linux 发行版的命令。
 
 ```sh
 cargo build --release --locked -p nsh-app-workspace --bin workspace
 cargo build --release --locked --manifest-path crates/workspace-servo/Cargo.toml --target-dir target
+cargo build --release --locked --manifest-path crates/workspace-xray/Cargo.toml --target-dir target
 ./target/release/workspace
 ```
 
-如果所用 Cargo 忽略 `--target-dir`，把 `crates/workspace-servo/target/release/workspace-servo` 复制到 `target/release/`。Windows 使用相同的两条构建命令，把 Servo 构建目录 `release/build/mozangle-*/out/` 的 `libEGL.dll` 和 `libGLESv2.dll` 放到 `workspace.exe` 和 `workspace-servo.exe` 旁边。
+如果所用 Cargo 忽略 `--target-dir`，把 `crates/workspace-servo/target/release/workspace-servo` 和 `crates/workspace-xray/target/release/workspace-xray` 复制到 `target/release/`。Windows 使用相同的三条构建命令，把 Servo 构建目录 `release/build/mozangle-*/out/` 的 `libEGL.dll` 和 `libGLESv2.dll` 放到 `workspace.exe` 和 `workspace-servo.exe` 旁边。
 
 ### 测试
 
@@ -50,13 +51,13 @@ cargo build --release --locked --manifest-path crates/workspace-servo/Cargo.toml
 
 选择「另存为 PDF」，在系统对话框中指定文件名和位置。PDF 在本机排版并包含当前标题和正文。不加载引用图片，不覆盖已有 PDF，也不修改笔记。Mermaid 在 PDF 中保留代码块。导出中文时，系统需要安装覆盖中文的字体，例如 Noto Sans CJK。
 
-在「笔记」菜单选择「渲染笔记」可预览整篇。预览会在本机把 `mermaid` 代码块渲染成图表，例如流程图和时序图。单个图表的源码上限为 16 KiB。遇到语法错误或不支持的写法时，预览会保留该图的源码并显示提示。预览正文、表格和代码使用与编辑器相同的字号。外链 PNG、JPEG、GIF 和 WebP 通过已认证的 QUIC 隧道加载，不会从桌面直连。支持网站默认端口上的 HTTPS 和 HTTP，单张最多 8 MiB、每边最多 4096 像素；离线时内嵌 PNG 仍可预览。点击「返回编辑原文」可继续编辑原有草稿。
+在「笔记」菜单选择「渲染笔记」可预览整篇。预览会在本机把 `mermaid` 代码块渲染成图表，例如流程图和时序图。单个图表的源码上限为 16 KiB。遇到语法错误或不支持的写法时，预览会保留该图的源码并显示提示。预览正文、表格和代码使用与编辑器相同的字号。外链 PNG、JPEG、GIF 和 WebP 通过已认证的 Xray 隧道加载，不会从桌面直连。支持网站默认端口上的 HTTPS 和 HTTP，单张最多 8 MiB、每边最多 4096 像素；离线时内嵌 PNG 仍可预览。点击「返回编辑原文」可继续编辑原有草稿。
 
 在「笔记」菜单中选择「启用 Vim」。普通模式可用 `h` `j` `k` `l` 移动，`0` 和 `$` 跳到行首、行尾。`i` 在当前位置插入，`a` 在下一个位置插入，`Esc` 返回普通模式。在同一菜单选择「关闭 Vim」。
 
 「笔记」和「浏览」位于窗口顶部正中。点未选中的标签可切换页面，点当前标签可打开菜单。Linux 桌面可用 `Alt+1` 和 `Alt+2` 切换。浏览器页内按 `Ctrl+L` 聚焦地址栏。
 
-「浏览」默认选择云端网络。登录 Workspace 并建立 QUIC 隧道后，状态栏会显示「正在使用云端网络」。Linux 需要 `/usr/bin/bwrap`（Bubblewrap）和可用的非特权用户命名空间。Windows 使用独立的 AppContainer，首次打开网页时会把 Servo 和 ANGLE 复制到临时配置目录。网络隔离或隧道不可用时，不会改用本机直连。
+「浏览」默认选择云端网络。登录 Workspace 并建立 Xray 隧道后，状态栏会显示「正在使用云端网络」。Linux 需要 `/usr/bin/bwrap`（Bubblewrap）和可用的非特权用户命名空间。Windows 使用独立的 AppContainer，首次打开网页时会把 Servo 和 ANGLE 复制到临时配置目录。网络隔离或隧道不可用时，不会改用本机直连。
 
 同一会话短暂断线时，已打开的页面仍可操作。客户端每 60 秒检查登录状态并尝试恢复已断开的隧道。原连接上的请求可能失败，应用不会自动重发。重连后可刷新。退出登录或会话失效时关闭云端页面。
 
@@ -64,13 +65,28 @@ cargo build --release --locked --manifest-path crates/workspace-servo/Cargo.toml
 
 本机模式下，可在「浏览」菜单选择「在默认浏览器打开」，把地址栏里的网址交给系统默认浏览器。网站可使用默认浏览器中已有的登录状态。
 
-笔记外链图片等功能仍使用 QUIC。登录或恢复会话时，桌面从服务器取得 QUIC 地址、TLS 名称和可选的公开信任证书，并按服务器和账户保存在 `workspace.db`。客户端需要能访问服务器公布的 UDP 端口。
+### 云端隧道设置
+
+登录、同步和助手只使用 Workspace HTTPS API，默认是 `https://ws.studiov.top`。云端浏览和笔记外链图片使用 [Workspace 网关](../workspace-server/README.md#远程浏览)。API 下发网关主机名、内层 TLS 名称、端口和可选的公开信任证书。主程序在内层 TLS 中验证 Workspace 会话。Servo 不接收 Xray 凭据，Xray 不接收 Workspace 登录令牌的明文。
+
+在与 `config.toml` 相同的目录创建 `xray.toml`，仅允许当前用户读取。以下端口和路径仅为示例。请替换为管理员分配的专用入口和凭据，不要把文件提交到仓库。
+
+```toml
+endpoint = "cloud.ws.studiov.top"
+hysteria_port = 443
+hysteria_auth = "<设备专用凭据>"
+xhttp_port = 443
+xhttp_path = "/workspace/"
+vless_id = "<设备专用 UUID>"
+```
+
+`endpoint` 必须与服务端下发的域名一致。两个入口都要提供该域名的受信任证书。优先尝试 Hysteria 2；若建立连接失败，尝试 Ferron 后的 VLESS/XHTTP，后续优先复用成功的通道。网关拒绝认证时立即停用会话，不切换入口。发出目标地址后不重试。没有匹配配置或可用通道时，云端浏览和外链图片不可用，不影响登录或本机浏览。
 
 根目录的 `cargo build --release` 生成 `workspace`（NSH 桌面）和 `workspace-server`（登录服务）。二进制位于 Cargo 构建目录的 `release/` 下，本项目默认路径为 `target/release/`。如果 Cargo 配置了自定义构建目录，运行 `cargo metadata --no-deps --format-version 1` 查看 `target_directory`。要直接输入 `workspace` 启动，请将对应的 `release/` 目录加入 `PATH`。
 
 ### 助手
 
-通过 GitHub 登录 Workspace 后，桌面向 Workspace 的 HTTPS API 发送助手请求。服务器使用 `~/.workspace-server/config.toml` 中的模型和密钥调用供应商。文字回复逐段显示，图片完成后返回原始 PNG。所有已登录用户都可使用服务器配置好的模型。助手可独立于浏览用的 QUIC 隧道运行。见[服务端模型配置](../workspace-server/README.md#助手模型)。
+通过 GitHub 登录 Workspace 后，桌面向 Workspace 的 HTTPS API 发送助手请求。服务器使用 `~/.workspace-server/config.toml` 中的模型和密钥调用供应商。文字回复逐段显示，图片完成后返回原始 PNG。所有已登录用户都可使用服务器配置好的模型。助手可独立于浏览用的 Xray 隧道运行。见[服务端模型配置](../workspace-server/README.md#助手模型)。
 
 拖动分隔线或按 `Alt+Shift+←/→` 调整助手宽度。点分隔线旁的 `›` 收起右栏，点窗口右缘的 `‹` 恢复原来的宽度。笔记和浏览共用对话与输入草稿。`Enter` 发送，`Shift+Enter` 换行，生成时可点「停止」。
 

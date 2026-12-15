@@ -408,7 +408,7 @@ impl Account {
                 }));
             }
             Err(error) => {
-                // The QUIC server checks expiry and revocation without the HTTPS API.
+                // The gateway checks expiry and revocation without the HTTPS API.
                 if error != Error::Unavailable {
                     self.close_tunnel();
                 }
@@ -429,7 +429,12 @@ impl Account {
         token: String,
         transport: Option<TunnelConfig>,
     ) {
-        if tunnel::connected() || self.tunnel_task.with(|task| task.is_some()) {
+        if transport.is_none() {
+            self.close_tunnel();
+        }
+        if tunnel::connected(&token, transport.as_ref())
+            || self.tunnel_task.with(|task| task.is_some())
+        {
             return;
         }
         let task = spawn(async move {

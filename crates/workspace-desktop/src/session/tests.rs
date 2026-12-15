@@ -80,7 +80,7 @@ async fn github_flow_is_bound_to_workspace_and_verifier() {
                 } else if outage.swap(false, Ordering::SeqCst) {
                     (StatusCode::SERVICE_UNAVAILABLE, Json(json!({})))
                 } else {
-                    (StatusCode::OK, Json(json!({"id": 42, "login": "octocat", "tunnel": {"version": 1, "endpoint": "tunnel.example.org:4433", "server_name": "tunnel.example.org"}})))
+                    (StatusCode::OK, Json(json!({"id": 42, "login": "octocat", "tunnel": {"version": workspace_protocol::VERSION, "endpoint": "tunnel.example.org", "gateway_port": 9443, "server_name": "tunnel.example.org"}})))
                 }
             }
         }))
@@ -99,9 +99,24 @@ async fn github_flow_is_bound_to_workspace_and_verifier() {
         .unwrap();
     let (profile, tunnel) = api.verify_user(&session.token).await.unwrap();
     assert_eq!(profile.login, "octocat");
-    assert_eq!(tunnel.unwrap().endpoint, "tunnel.example.org:4433");
+    assert_eq!(tunnel.unwrap().endpoint, "tunnel.example.org");
     assert_eq!(api.verify_user(ID).await, Err(Error::Unauthorized));
     api.revoke(&session.token).await.unwrap();
+    server.abort();
+}
+
+#[tokio::test]
+async fn login_does_not_depend_on_a_compatible_gateway() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api = Api::new(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+    let mock = Router::new().route(
+        "/v1/me",
+        get(|| async { Json(json!({"id":42, "login":"octocat", "tunnel":{"version":1}})) }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+    let (profile, tunnel) = api.verify_user(TOKEN).await.unwrap();
+    assert_eq!(profile.id, 42);
+    assert!(tunnel.is_none());
     server.abort();
 }
 

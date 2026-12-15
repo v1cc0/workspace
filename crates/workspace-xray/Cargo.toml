@@ -11,3 +11,7 @@ serde_json = "1"
 tokio = { version = "1", features = ["io-std", "io-util", "macros", "rt"] }
 xray-config = { git = "https://github.com/3h2oto/xray-rust", rev = "a44b3bbf9172744dc1b4d5f68f32d0c812453f19" }
 xray-core-rs = { git = "https://github.com/3h2oto/xray-rust", rev = "a44b3bbf9172744dc1b4d5f68f32d0c812453f19" }
+
+# The pinned gotatun references WinTun even in its device-only build on Windows.
+[target.'cfg(windows)'.dependencies]
+xray-gotatun = { git = "https://github.com/3h2oto/xray-rust", rev = "a44b3bbf9172744dc1b4d5f68f32d0c812453f19", default-features = false, features = ["tun"] }

@@ -52,7 +52,7 @@ impl Error {
             Self::NoteTooLarge => "标题最多 120 字，正文最多 1 MiB。",
             Self::NoteDirectory => "无法读取所选目录。",
             Self::LocalNotes => "无法访问本机加密数据库。",
-            Self::TunnelUnavailable => "服务器尚未启用 QUIC 隧道。",
+            Self::TunnelUnavailable => "云端隧道未配置。",
             Self::TunnelStorage => "无法保存服务器下发的隧道设置。",
         }
     }
@@ -66,7 +66,7 @@ pub(crate) fn start_proxy(
         .map_err(|error| std::io::Error::other(error.to_string()))?;
     let task = runtime.spawn(async move {
         if let Err(error) = task.await {
-            log::error!("Local QUIC proxy stopped: {error}");
+            log::error!("Local cloud proxy stopped: {error}");
         }
     });
     Ok(task.abort_handle())
@@ -212,7 +212,7 @@ pub(crate) struct Profile {
 struct AccountResponse {
     #[serde(flatten)]
     profile: Profile,
-    tunnel: Option<workspace_protocol::TunnelConfig>,
+    tunnel: Option<serde_json::Value>,
 }
 
 impl Api {
@@ -356,6 +356,8 @@ impl Api {
         {
             return Err(Error::InvalidResponse);
         }
+        // An unsupported gateway must not break sign-in or note sync.
+        let tunnel = tunnel.and_then(|value| serde_json::from_value(value).ok());
         Ok((profile, tunnel))
     }
 

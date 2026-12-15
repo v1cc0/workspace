@@ -1,9 +1,10 @@
 //! Run with a built Servo child in a desktop session. No real accounts or origins.
 use super::cloud::Browser;
 use crate::proxy::TunnelState;
-use std::{sync::Arc, time::Duration};
+use crate::tunnel::fixture::Fixture;
+use std::time::Duration;
 use tokio::{
-    io::{AsyncBufReadExt, BufReader},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     time::timeout,
 };
 use workspace_protocol::servo::{Command, Viewport, write_line};
@@ -12,27 +13,13 @@ use workspace_protocol::servo::{Command, Viewport, write_line};
 #[ignore = "requires workspace-servo and Bubblewrap or a Windows desktop session"]
 async fn cloud_page_survives_transport_loss() -> anyhow::Result<()> {
     let name = "browser.fixture.invalid";
-    let cert = rcgen::generate_simple_self_signed(vec![name.into()])?;
-    let key = rustls::pki_types::PrivateKeyDer::Pkcs8(cert.signing_key.serialize_der().into());
-    let server = quinn::Endpoint::server(
-        quinn::ServerConfig::with_single_cert(vec![cert.cert.der().clone()], key)?,
-        "127.0.0.1:0".parse()?,
-    )?;
-    let mut roots = rustls::RootCertStore::empty();
-    roots.add(cert.cert.der().clone())?;
-    let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse()?)?;
-    endpoint.set_default_client_config(quinn::ClientConfig::with_root_certificates(Arc::new(
-        roots,
-    ))?);
     let state = TunnelState::default();
     let connect = async || -> anyhow::Result<_> {
-        let client = endpoint.connect(server.local_addr()?, name)?;
-        let (client, upstream) =
-            tokio::join!(client, async { server.accept().await.unwrap().await });
-        state.set(Some(client?));
-        Ok(upstream?)
+        let (client, upstream) = Fixture::start().await?;
+        state.set(Some(client));
+        Ok(upstream)
     };
-    let upstream = connect().await?;
+    let mut upstream = connect().await?;
     let session = state.browser_snapshot().0;
     #[cfg(target_os = "linux")]
     let executable = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -63,7 +50,7 @@ async fn cloud_page_survives_transport_loss() -> anyhow::Result<()> {
         )?;
         let mut seen = std::collections::HashSet::new();
         while seen.len() < 7 {
-            let path = serve(&upstream).await?;
+            let path = serve(&mut upstream).await?;
             if matches!(
                 path.as_str(),
                 "/start"
@@ -77,19 +64,19 @@ async fn cloud_page_survives_transport_loss() -> anyhow::Result<()> {
                 seen.insert(path);
             }
         }
-        upstream.close(0u32.into(), b"fixture offline");
+        drop(upstream);
         while state.browser_snapshot().1.is_some() {
             tokio::task::yield_now().await;
         }
         tokio::time::sleep(Duration::from_millis(800)).await;
-        let restored = connect().await?;
+        let mut restored = connect().await?;
         assert_eq!(state.browser_snapshot().0, session);
-        assert_eq!(serve(&restored).await?, "/resumed");
+        assert_eq!(serve(&mut restored).await?, "/resumed");
         state.set(None);
-        let replacement = connect().await?;
+        let mut replacement = connect().await?;
         assert_ne!(state.browser_snapshot().0, session);
         assert!(
-            timeout(Duration::from_millis(500), replacement.accept_bi())
+            timeout(Duration::from_millis(500), replacement.accept())
                 .await
                 .is_err()
         );
@@ -103,8 +90,8 @@ async fn cloud_page_survives_transport_loss() -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn serve(connection: &quinn::Connection) -> anyhow::Result<String> {
-    let (mut send, mut recv) = connection.accept_bi().await?;
+async fn serve(connection: &mut Fixture) -> anyhow::Result<String> {
+    let (mut recv, mut send) = tokio::io::split(connection.accept().await?);
     let mut size = [0; 2];
     recv.read_exact(&mut size).await?;
     let mut bytes = vec![0; u16::from_be_bytes(size).into()];
@@ -143,6 +130,6 @@ async fn serve(connection: &quinn::Connection) -> anyhow::Result<String> {
         _ => ("200 OK", "ok"),
     };
     send.write_all(format!("HTTP/1.1 {status}\r\nConnection: close\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\r\n{body}",body.len()).as_bytes()).await?;
-    send.finish()?;
+    send.shutdown().await?;
     Ok(path.to_owned())
 }

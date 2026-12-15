@@ -13,7 +13,7 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObjec
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpSocket, TcpStream},
     sync::{Notify, Semaphore},
     time,
@@ -181,29 +181,44 @@ fn tls_config(
 
 #[derive(Default)]
 pub(crate) struct Active {
-    streams: Mutex<HashMap<SocketAddr, (i64, String, Arc<Notify>)>>,
+    streams: Mutex<HashMap<SocketAddr, ActiveStream>>,
+}
+
+struct ActiveStream {
+    user: i64,
+    hash: String,
+    cancel: Arc<Notify>,
 }
 
 impl Active {
     pub(crate) fn revoke(&self, hash: &str) {
-        for (_, _, cancel) in self
+        for stream in self
             .streams
             .lock()
             .unwrap()
             .values()
-            .filter(|(_, token, _)| token == hash)
+            .filter(|stream| stream.hash == hash)
         {
-            cancel.notify_one();
+            stream.cancel.notify_one();
         }
     }
 
     fn add(&self, user: i64, hash: String, peer: SocketAddr) -> Option<Registration<'_>> {
         let mut active = self.streams.lock().unwrap();
-        if active.values().filter(|(id, _, _)| *id == user).count() >= 128 {
+        if active.contains_key(&peer)
+            || active.values().filter(|stream| stream.user == user).count() >= 128
+        {
             return None;
         }
         let cancel = Arc::new(Notify::new());
-        active.insert(peer, (user, hash, cancel.clone()));
+        active.insert(
+            peer,
+            ActiveStream {
+                user,
+                hash,
+                cancel: cancel.clone(),
+            },
+        );
         Some(Registration {
             active: self,
             peer,
@@ -324,15 +339,13 @@ pub(crate) async fn xray_session(
                 stream.write_u8(wire::OK).await?;
                 stream.flush().await
             }).await??;
-            let (recv, send) = tokio::io::split(stream);
-            forward(send, recv, pool, source, connect).await
+            forward(stream, pool, source, connect).await
         } => result,
     }
 }
 
 async fn forward(
-    mut send: impl AsyncWrite + Unpin,
-    mut recv: impl AsyncRead + Unpin,
+    stream: &mut tokio_rustls::server::TlsStream<TcpStream>,
     pool: Option<Arc<SourcePool>>,
     source: Option<Ipv6Addr>,
     connect: impl AsyncFnOnce(&[SocketAddr], Option<Ipv6Addr>) -> io::Result<TcpStream>,
@@ -340,21 +353,21 @@ async fn forward(
     let upstream = time::timeout(wire::TIMEOUT, async {
         let mut length = [0; 2];
         // A TLS health check disconnects without sending any target bytes.
-        match recv.read(&mut length[..1]).await {
+        match stream.read(&mut length[..1]).await {
             Ok(0) => return Ok(None),
             Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
             result => {
                 result?;
             }
         }
-        recv.read_exact(&mut length[1..]).await?;
+        stream.read_exact(&mut length[1..]).await?;
         let length = usize::from(u16::from_be_bytes(length));
         anyhow::ensure!(
             (1..=wire::TARGET_LIMIT).contains(&length),
             "invalid target size"
         );
         let mut target = vec![0; length];
-        recv.read_exact(&mut target).await?;
+        stream.read_exact(&mut target).await?;
         let (host, port) = wire::authority(std::str::from_utf8(&target)?)
             .ok_or_else(|| anyhow::anyhow!("invalid target"))?;
         anyhow::ensure!(matches!(port, 80 | 443), "port denied");
@@ -379,7 +392,7 @@ async fn forward(
             .map_err(|error| anyhow::anyhow!("egress connection failed: {:?}", error.kind()))
     })
     .await;
-    let socket = match upstream {
+    let mut socket = match upstream {
         Ok(Ok(Some(socket))) => socket,
         Ok(Ok(None)) => return Ok(()),
         rejected => {
@@ -387,32 +400,23 @@ async fn forward(
                 log::warn!("Remote browser egress failed: {error}");
             }
             time::timeout(wire::TIMEOUT, async {
-                send.write_u8(wire::REJECTED).await?;
-                send.shutdown().await
+                stream.write_u8(wire::REJECTED).await?;
+                stream.shutdown().await
             })
             .await??;
             return Ok(());
         }
     };
     time::timeout(wire::TIMEOUT, async {
-        send.write_u8(wire::OK).await?;
-        send.flush().await
+        stream.write_u8(wire::OK).await?;
+        stream.flush().await
     })
     .await??;
-    let (mut read, mut write) = socket.into_split();
     // shortcut: a stream has a 30-minute lifetime, use activity-based limits when long-lived streams are needed.
-    time::timeout(Duration::from_secs(1800), async {
-        tokio::try_join!(
-            async {
-                tokio::io::copy(&mut recv, &mut write).await?;
-                write.shutdown().await
-            },
-            async {
-                tokio::io::copy(&mut read, &mut send).await?;
-                send.shutdown().await
-            }
-        )
-    })
+    time::timeout(
+        Duration::from_secs(1800),
+        tokio::io::copy_bidirectional(stream, &mut socket),
+    )
     .await??;
     Ok(())
 }

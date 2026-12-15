@@ -6,11 +6,12 @@ Linux Wayland 和 Windows 11 x64 的受控页面已验证同窗显示、网页�
 
 ## 云端浏览
 
-云端模式下，Servo 的 HTTP、HTTPS、WS 和 WSS 请求经过隔离环境内的回环代理。Linux 通过只挂载给该进程的 Unix 套接字连接主程序。Windows 使用无网络能力的 AppContainer 和私有命名管道。主程序验证当前浏览进程的代理凭据，经已认证的 QUIC 隧道发送目标主机名与端口。服务端解析域名，限制目的地址和端口。Workspace 登录令牌留在主程序。
+云端模式下，Servo 的 HTTP、HTTPS、WS 和 WSS 请求经过隔离环境内的回环代理。Linux 通过只挂载给该进程的 Unix 套接字连接主程序。Windows 使用无网络能力的 AppContainer 和私有命名管道。主程序验证当前浏览进程的代理凭据，经 Xray 子进程连接 Workspace TLS 网关。Hysteria 2 和 Ferron 后的 VLESS/XHTTP 仅承载内层 TLS。主程序验证网关身份并完成会话认证后才发送目标主机名与端口。服务端解析域名，限制目的地址和端口。Workspace 登录令牌留在主程序。
 
 [servo-net](vendor/servo-net) 来自 crates.io 的 0.9.0 版，保留 MPL-2.0 源文件头。修改限定在 `connector.rs` 和 `websocket_loader.rs`，修正普通 HTTP 的默认 CONNECT 端口，让 WebSocket 共用代理连接器。升级 Servo 时复测这两项。
 
-- 先构建 Servo。在 Linux 仓库根目录运行 `cargo test -p nsh-app-workspace --lib browser:: -- --ignored --nocapture`。Windows 在交互桌面运行同一测试，需将 Servo 和 ANGLE 放在测试可执行文件旁。测试使用临时证书、本地 QUIC 和合成网页，覆盖重定向、子资源、fetch、WS 升级、HTTPS 和 WSS 的 TLS 握手起始、断线恢复与会话更换。
+- 先构建 Servo。在 Linux 仓库根目录运行 `cargo test -p nsh-app-workspace --lib browser:: -- --ignored --nocapture`。Windows 在交互桌面运行同一测试，需将 Servo 和 ANGLE 放在测试可执行文件旁。测试使用临时证书、模拟 Xray 回环代理、TLS 网关和合成网页，覆盖重定向、子资源、fetch、WS 升级、HTTPS 和 WSS 的 TLS 握手起始、断线恢复与会话更换。
+- 单独构建 `cargo build --locked --manifest-path crates/workspace-xray/Cargo.toml` 后运行 `cargo test -p nsh-app-workspace --lib sidecars_contact -- --ignored`。两个真实 Xray 子进程应分别连接测试 UDP 和 TCP 端口，而非桌面上的网关地址。该检查不代表已完成真实服务端认证或转发。
 - Linux 补充验收使用隔离的临时根证书，验证 HTTPS 加载和 WS、WSS 收发。窗口测试检查断网期间的页面点击和恢复后的刷新。切换网络使用不同进程，云端页面不得自动在本机重发。
 - 发布前继续验证实际部署的服务器、WebRTC、外部协议、系统权限限制和目标站点登录。服务端出口检查和笔记外链图片测试独立运行。
 

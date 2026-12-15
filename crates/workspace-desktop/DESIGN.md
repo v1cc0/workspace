@@ -21,7 +21,7 @@ In an isolated Linux window, light and dark captures show the tab, search and co
 
 Notes open in a full-document Markdown editor. The Notes menu offers Render Note, Open, Save, Save As and Vim. The same render action returns to the source. The system folder chooser imports Markdown into the active account's local library. Open Cloud Note and Open Local Note share the keyboard-dismissible picker. The title is a single-line field in the top bar. The bottom bar reports import results and save errors. Native confirmation protects the draft before replacing it or closing the window. UI text uses the system font and raw Markdown uses monospace. Window zoom scales the chrome, document and web page.
 
-The Browse tab opens the sites menu when selected. Its first action changes the browser network for this window. The blue globe action selects the local network. The orange cloud action closes the local process and reopens the current page through an available QUIC tunnel. Switching back to local requires a new navigation. The page has one row for history and address controls. The bottom-right error button opens an anchored panel showing each current diagnostic and the next action.
+The Browse tab opens the sites menu when selected. Its first action changes the browser network for this window. The blue globe action selects the local network. The orange cloud action closes the local process and reopens the current page through the authenticated Xray gateway. Switching back to local requires a new navigation. The page has one row for history and address controls. The bottom-right error button opens an anchored panel showing each current diagnostic and the next action.
 
 | State change | Motion | Reduced motion |
 | --- | --- | --- |

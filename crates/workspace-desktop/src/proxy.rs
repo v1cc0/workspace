@@ -1,7 +1,7 @@
 use std::sync::{Arc, Mutex};
 
+use crate::tunnel::Connection;
 use base64::{Engine, engine::general_purpose::STANDARD};
-use quinn::{Connection, RecvStream, SendStream};
 use sha2::{Digest, Sha256};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
@@ -34,12 +34,12 @@ impl TunnelState {
         if state
             .connection
             .as_ref()
-            .is_some_and(|c| conn.is_none() || c.close_reason().is_none())
+            .is_some_and(|c| conn.is_none() || !c.interrupted())
         {
             state.session += 1;
         }
         if let Some(previous) = std::mem::replace(&mut state.connection, conn) {
-            previous.close(0_u32.into(), b"session ended");
+            previous.close();
         }
     }
 
@@ -50,13 +50,14 @@ impl TunnelState {
 
     #[cfg(any(target_os = "linux", windows))]
     pub(crate) fn browser_snapshot(&self) -> (u64, Option<Connection>) {
-        let state = self.0.lock().unwrap();
+        let mut state = self.0.lock().unwrap();
+        if state.connection.as_ref().is_some_and(Connection::revoked) {
+            state.connection = None;
+            state.session += 1;
+        }
         (
             state.session,
-            state
-                .connection
-                .clone()
-                .filter(|c| c.close_reason().is_none()),
+            state.connection.clone().filter(Connection::available),
         )
     }
 }
@@ -135,24 +136,29 @@ pub(crate) async fn handle_proxy_conn(
         )
         .await;
     };
-    match timeout(wire::TIMEOUT, async {
-        let (mut send, mut recv) = conn.open_bi().await?;
+    let forward = async {
+        let Ok(mut stream) = conn.open().await else {
+            return write_http_error(
+                &mut client_socket,
+                "503 Service Unavailable",
+                "Tunnel unavailable",
+            )
+            .await;
+        };
         anyhow::ensure!(
             (1..=wire::TARGET_LIMIT).contains(&target.len()),
             "invalid target size"
         );
-        send.write_all(&(target.len() as u16).to_be_bytes()).await?;
-        send.write_all(target.as_bytes()).await?;
-        let mut ack = [0];
-        recv.read_exact(&mut ack).await?;
-        Ok::<_, anyhow::Error>((send, recv, ack[0]))
-    })
-    .await
-    {
-        Ok(Ok((send, recv, wire::OK))) => {
-            proxy_via_tunnel(client_socket, request, send, recv).await
-        }
-        Ok(Ok(_)) => {
+        // Never retry after sending the target.
+        let ack = timeout(wire::TIMEOUT, async {
+            stream.write_u16(target.len() as u16).await?;
+            stream.write_all(target.as_bytes()).await?;
+            stream.read_u8().await
+        })
+        .await??;
+        if ack == wire::OK {
+            proxy_via_tunnel(client_socket, request, stream).await
+        } else {
             write_http_error(
                 &mut client_socket,
                 "502 Bad Gateway",
@@ -160,14 +166,11 @@ pub(crate) async fn handle_proxy_conn(
             )
             .await
         }
-        _ => {
-            write_http_error(
-                &mut client_socket,
-                "503 Service Unavailable",
-                "Tunnel unavailable",
-            )
-            .await
-        }
+    };
+    tokio::select! {
+        biased;
+        _ = conn.closed() => Ok(()),
+        result = forward => result,
     }
 }
 
@@ -313,8 +316,7 @@ fn target_from_request(request: &ParsedRequest) -> anyhow::Result<String> {
 async fn proxy_via_tunnel(
     client_socket: impl AsyncRead + AsyncWrite + Unpin,
     request: ParsedRequest,
-    mut send: SendStream,
-    mut recv: RecvStream,
+    mut upstream: impl AsyncRead + AsyncWrite + Unpin,
 ) -> anyhow::Result<()> {
     let mut client_socket = client_socket;
     let is_connect = request.method.eq_ignore_ascii_case("CONNECT");
@@ -330,23 +332,8 @@ async fn proxy_via_tunnel(
         request.bytes
     };
 
-    let (mut client_read, mut client_write) = tokio::io::split(client_socket);
-
-    let client_to_upstream = async {
-        if !initial_payload.is_empty() {
-            send.write_all(&initial_payload).await?;
-        }
-        let _ = tokio::io::copy(&mut client_read, &mut send).await?;
-        let _ = send.finish();
-        Ok::<(), std::io::Error>(())
-    };
-
-    let upstream_to_client = async {
-        tokio::io::copy(&mut recv, &mut client_write).await?;
-        client_write.shutdown().await
-    };
-
-    let _ = tokio::try_join!(client_to_upstream, upstream_to_client)?;
+    upstream.write_all(&initial_payload).await?;
+    tokio::io::copy_bidirectional(&mut client_socket, &mut upstream).await?;
     Ok(())
 }
 

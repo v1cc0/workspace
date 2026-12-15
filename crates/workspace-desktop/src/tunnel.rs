@@ -1,20 +1,29 @@
-//! The authenticated QUIC connection and its loopback proxy for desktop clients.
-
-use std::{
-    net::SocketAddr,
-    sync::{Arc, LazyLock},
-    time::Duration,
-};
+//! Authenticated Workspace streams over Xray. There is no direct network fallback.
+#[cfg(test)]
+pub(crate) mod fixture;
+mod xray;
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use quinn::{Connection, Endpoint};
 use reqwest::Proxy;
 use rustls::{
     RootCertStore,
-    pki_types::{CertificateDer, pem::PemObject},
+    pki_types::{CertificateDer, ServerName, pem::PemObject},
 };
-use tokio::{net::TcpListener, time::timeout};
-use url::Host;
+use rustls_platform_verifier::BuilderVerifierExt;
+use std::{
+    net::SocketAddr,
+    sync::{
+        Arc, LazyLock,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    sync::watch,
+    time::timeout,
+};
+use tokio_rustls::{TlsConnector, client::TlsStream};
 use workspace_protocol::{self as wire, TunnelConfig};
 
 use crate::{
@@ -49,7 +58,7 @@ struct LocalTunnel {
 impl LocalTunnel {
     fn http_proxy(&self) -> Option<(u64, Proxy)> {
         let (generation, connection) = self.state.snapshot();
-        if connection?.close_reason().is_some() {
+        if !connection?.available() {
             return None;
         }
         let password = crate::proxy::session_password(&self.secret, generation);
@@ -68,8 +77,15 @@ pub(crate) fn browser_state() -> std::io::Result<TunnelState> {
     Ok(local()?.state.clone())
 }
 
-pub(crate) fn connected() -> bool {
-    generation().is_some()
+pub(crate) fn connected(token: &str, config: Option<&TunnelConfig>) -> bool {
+    let Some((_, Some(conn))) = LOCAL.as_ref().ok().map(|local| local.state.snapshot()) else {
+        return false;
+    };
+    if conn.0.token != token || Some(&conn.0.config) != config {
+        install(None);
+        return false;
+    }
+    conn.available()
 }
 
 pub(crate) fn http_client() -> Option<(u64, reqwest::ClientBuilder)> {
@@ -79,9 +95,7 @@ pub(crate) fn http_client() -> Option<(u64, reqwest::ClientBuilder)> {
 
 pub(crate) fn generation() -> Option<u64> {
     let (generation, connection) = local().ok()?.state.snapshot();
-    connection
-        .filter(|conn| conn.close_reason().is_none())
-        .map(|_| generation)
+    connection.filter(Connection::available).map(|_| generation)
 }
 
 pub(crate) fn install(connection: Option<Connection>) {
@@ -96,14 +110,8 @@ pub(crate) async fn connect(
     transport: TunnelConfig,
 ) -> Result<Connection, Error> {
     local().map_err(|_| Error::Unavailable)?;
-    if transport.version != wire::VERSION
-        || transport.endpoint.len() > wire::TARGET_LIMIT
-        || wire::authority(&transport.endpoint).is_none()
-        || rustls::pki_types::ServerName::try_from(transport.server_name.as_str()).is_err()
-    {
-        return Err(Error::InvalidResponse);
-    }
-    let tls = client_tls(transport.trust_pem.as_deref())?;
+    let carriers = xray::carriers(&transport.endpoint)?;
+    let connection = Connection::new(token, transport.clone(), carriers)?;
     local_db::open()
         .await?
         .save(
@@ -113,113 +121,134 @@ pub(crate) async fn connect(
         )
         .await
         .map_err(|_| Error::TunnelStorage)?;
-    dial(transport, &token, tls).await
+    // A local CONNECT response alone is not proof of an authenticated route.
+    connection.open().await?;
+    Ok(connection)
 }
 
-fn client_tls(certificate: Option<&str>) -> Result<quinn::ClientConfig, Error> {
-    if let Some(pem) = certificate {
-        if pem.len() > wire::TUNNEL_CERT_LIMIT {
+#[derive(Clone, Copy, PartialEq)]
+enum Status {
+    Online,
+    Interrupted,
+    Revoked,
+}
+
+#[derive(Clone)]
+pub(crate) struct Connection(Arc<Gateway>);
+
+struct Gateway {
+    token: String,
+    config: TunnelConfig,
+    name: ServerName<'static>,
+    tls: TlsConnector,
+    carriers: [xray::Carrier; 2],
+    preferred: AtomicUsize,
+    status: watch::Sender<Status>,
+}
+
+impl Connection {
+    fn new(
+        token: String,
+        config: TunnelConfig,
+        carriers: [xray::Carrier; 2],
+    ) -> Result<Self, Error> {
+        if token.len() != wire::TOKEN_LEN
+            || config.version != wire::VERSION
+            || config.gateway_port == 0
+            || rustls::pki_types::DnsName::try_from(config.endpoint.as_str()).is_err()
+        {
             return Err(Error::InvalidResponse);
         }
-        let cert =
-            CertificateDer::from_pem_slice(pem.as_bytes()).map_err(|_| Error::InvalidResponse)?;
-        let mut roots = RootCertStore::empty();
-        roots.add(cert).map_err(|_| Error::InvalidResponse)?;
-        quinn::ClientConfig::with_root_certificates(Arc::new(roots))
-            .map_err(|_| Error::InvalidResponse)
-    } else {
-        quinn::ClientConfig::try_with_platform_verifier().map_err(|_| Error::Unavailable)
-    }
-}
-
-async fn dial(
-    config: TunnelConfig,
-    token: &str,
-    mut tls: quinn::ClientConfig,
-) -> Result<Connection, Error> {
-    let (host, port) = wire::authority(&config.endpoint).ok_or(Error::InvalidResponse)?;
-    let addresses: Vec<SocketAddr> = match host {
-        Host::Ipv4(ip) => vec![SocketAddr::new(ip.into(), port)],
-        Host::Ipv6(ip) => vec![SocketAddr::new(ip.into(), port)],
-        Host::Domain(host) => timeout(wire::TIMEOUT, tokio::net::lookup_host((host, port)))
-            .await
-            .map_err(|_| Error::Unavailable)?
-            .map_err(|_| Error::Unavailable)?
-            .take(4)
-            .collect(),
-    };
-    let mut transport = quinn::TransportConfig::default();
-    transport.keep_alive_interval(Some(Duration::from_secs(15)));
-    tls.transport_config(Arc::new(transport));
-    let mut connection = None;
-    for address in addresses {
-        let bind = if address.is_ipv4() {
-            "0.0.0.0:0"
+        let name =
+            ServerName::try_from(config.server_name.clone()).map_err(|_| Error::InvalidResponse)?;
+        let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|_| Error::Unavailable)?;
+        let tls = if let Some(pem) = &config.trust_pem {
+            if pem.len() > wire::TUNNEL_CERT_LIMIT {
+                return Err(Error::InvalidResponse);
+            }
+            let cert = CertificateDer::from_pem_slice(pem.as_bytes())
+                .map_err(|_| Error::InvalidResponse)?;
+            let mut roots = RootCertStore::empty();
+            roots.add(cert).map_err(|_| Error::InvalidResponse)?;
+            tls.with_root_certificates(roots)
         } else {
-            "[::]:0"
+            tls.with_platform_verifier()
+                .map_err(|_| Error::Unavailable)?
         };
-        let Ok(mut endpoint) = Endpoint::client(bind.parse().unwrap()) else {
-            continue;
-        };
-        endpoint.set_default_client_config(tls.clone());
-        let Ok(connecting) = endpoint.connect(address, &config.server_name) else {
-            break;
-        };
-        if let Ok(Ok(connected)) = timeout(wire::TIMEOUT, connecting).await {
-            connection = Some(connected);
-            break;
-        }
+        Ok(Self(Arc::new(Gateway {
+            token,
+            config,
+            name,
+            tls: TlsConnector::from(Arc::new(tls.with_no_client_auth())),
+            carriers,
+            preferred: AtomicUsize::new(0),
+            status: watch::Sender::new(Status::Online),
+        })))
     }
-    let connection = connection.ok_or(Error::Unavailable)?;
-    let status = timeout(wire::TIMEOUT, async {
-        let (mut send, mut recv) = connection.open_bi().await?;
-        let mut frame = [wire::VERSION; 1 + wire::TOKEN_LEN];
-        frame[1..].copy_from_slice(token.as_bytes());
-        send.write_all(&frame).await?;
-        send.finish()?;
-        let mut status = [0];
-        recv.read_exact(&mut status).await?;
-        Ok::<_, anyhow::Error>(status[0])
-    })
-    .await
-    .map_err(|_| Error::Unavailable)?
-    .map_err(|_| Error::Unavailable)?;
-    match status {
-        wire::OK => Ok(connection),
-        wire::REJECTED => Err(Error::Unauthorized),
-        _ => Err(Error::Unavailable),
-    }
-}
 
-#[cfg(test)]
-#[tokio::test]
-async fn quic_trusts_configured_certificate_and_checks_server_name() -> anyhow::Result<()> {
-    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()])?;
-    let key = rustls::pki_types::PrivateKeyDer::Pkcs8(cert.signing_key.serialize_der().into());
-    let server = Endpoint::server(
-        quinn::ServerConfig::with_single_cert(vec![cert.cert.der().clone()], key)?,
-        "127.0.0.1:0".parse()?,
-    )?;
-    let address = server.local_addr()?;
-    tokio::spawn(async move {
-        while let Some(incoming) = server.accept().await {
-            if let Ok(connection) = incoming.await {
-                connection.closed().await;
+    pub(crate) fn available(&self) -> bool {
+        *self.0.status.borrow() == Status::Online
+    }
+    pub(crate) fn interrupted(&self) -> bool {
+        *self.0.status.borrow() == Status::Interrupted
+    }
+    pub(crate) fn revoked(&self) -> bool {
+        *self.0.status.borrow() == Status::Revoked
+    }
+    pub(crate) fn close(&self) {
+        self.0.status.send_replace(Status::Revoked);
+    }
+    pub(crate) async fn closed(&self) {
+        let _ = self
+            .0
+            .status
+            .subscribe()
+            .wait_for(|state| *state == Status::Revoked)
+            .await;
+    }
+
+    pub(crate) async fn open(&self) -> Result<TlsStream<TcpStream>, Error> {
+        let gateway = &self.0;
+        let first = gateway.preferred.load(Ordering::Relaxed);
+        for index in [first, 1 - first] {
+            if !self.available() {
+                return Err(Error::Unavailable);
+            }
+            let attempt = async {
+                let socket = gateway.carriers[index]
+                    .connect(gateway.config.gateway_port)
+                    .await?;
+                let mut stream = gateway.tls.connect(gateway.name.clone(), socket).await?;
+                let mut frame = [wire::VERSION; 1 + wire::TOKEN_LEN];
+                frame[1..].copy_from_slice(gateway.token.as_bytes());
+                stream.write_all(&frame).await?;
+                let status = stream.read_u8().await?;
+                Ok::<_, std::io::Error>((stream, status))
+            };
+            match timeout(wire::TIMEOUT, attempt).await {
+                Ok(Ok((stream, wire::OK))) if self.available() => {
+                    gateway.preferred.store(index, Ordering::Relaxed);
+                    return Ok(stream);
+                }
+                Ok(Ok((_, wire::REJECTED))) => {
+                    self.close();
+                    return Err(Error::Unauthorized);
+                }
+                Ok(Ok(_)) => return Err(Error::Unavailable),
+                _ => continue,
             }
         }
-    });
-    let mut client = Endpoint::client("127.0.0.1:0".parse()?)?;
-    client.set_default_client_config(client_tls(Some(&cert.cert.pem())).unwrap());
-    assert!(
-        timeout(wire::TIMEOUT, client.connect(address, "wrong.invalid")?)
-            .await?
-            .is_err()
-    );
-    let connection = timeout(wire::TIMEOUT, client.connect(address, "localhost")?).await??;
-    assert_eq!(connection.remote_address(), address);
-    assert_eq!(
-        client_tls(Some("not a PEM")).err(),
-        Some(Error::InvalidResponse)
-    );
-    Ok(())
+        gateway.status.send_if_modified(|state| {
+            if *state != Status::Online {
+                return false;
+            }
+            *state = Status::Interrupted;
+            true
+        });
+        Err(Error::Unavailable)
+    }
 }

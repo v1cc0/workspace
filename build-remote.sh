@@ -28,6 +28,7 @@ mkdir -p "$build_root/source"
 rsync -rlpc --delete -- "$incoming/" "$build_root/source/"
 cd "$build_root/source"
 cargo build --release --locked --workspace --target-dir "$build_root/target"
+cargo build --release --locked --manifest-path crates/workspace-xray/Cargo.toml --target-dir "$build_root/target"
 cargo build --release --locked --manifest-path crates/workspace-servo/Cargo.toml --target-dir "$build_root/target"
 printf "%s\n" "Release binaries: $build_root/target/release"
 SH
