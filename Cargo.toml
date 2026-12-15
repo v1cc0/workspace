@@ -3,6 +3,9 @@ resolver = "3"
 members = ["crates/workspace-desktop", "crates/workspace-protocol", "crates/workspace-server"]
 exclude = ["vendor/gpui-fast-windows", "vendor/nsh-platform-gpui", "vendor/xml5ever", "vendor/servo-net"]
 
+[workspace.package]
+version = "0.0.1"
+
 [workspace.dependencies]
 workspace-protocol = { path = "crates/workspace-protocol" }
 turso = { version = "0.9.0-pre.8", default-features = false, features = ["pure-rust-crypto"] }
@@ -19,4 +22,3 @@ author = "v1cc0 <vc@v1cc0.eu.org>"
 description = "A workspace for everyday workflows"
 license = "MIT"
 edition = "2024"
-version = "0.0.1"
