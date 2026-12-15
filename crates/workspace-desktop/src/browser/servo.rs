@@ -399,7 +399,7 @@ impl NativeComponent for Browser {
                 Arc::new(gpui::RenderImage::new([image::Frame::new(pixels)])),
             ));
         }
-        let (_, image) = self.painted.as_ref()?;
+        let (size, image) = self.painted.as_ref()?;
         let focus = self.focus.get_or_insert_with(|| app.focus_handle()).clone();
         let focused = focus.is_focused(window) && window.is_window_active();
         if focused != self.focused {
@@ -410,10 +410,16 @@ impl NativeComponent for Browser {
         Some(
             gpui::div()
                 .size_full()
+                .overflow_hidden()
                 .track_focus(&focus)
                 .child(
+                    // Keep the last frame at its own size until Servo reflows.
                     gpui::img(image.clone())
-                        .size_full()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .w(gpui::px(size.width as f32 / self.scale))
+                        .h(gpui::px(size.height as f32 / self.scale))
                         .object_fit(gpui::ObjectFit::Fill),
                 )
                 .on_mouse_move({

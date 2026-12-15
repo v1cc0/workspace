@@ -284,6 +284,14 @@ fn tick(surface: &Rc<Surface>, view: &NshView, now: f64) -> Next {
         }
         return Next::Done;
     }
+    if step.resized
+        && matches!(
+            view.kind(),
+            ViewKind::WebView | ViewKind::Video | ViewKind::Native
+        )
+    {
+        crate::native::resized(view);
+    }
     view.moved();
     match deadline {
         _ if step.finished => Next::Done,
@@ -295,9 +303,46 @@ fn tick(surface: &Rc<Surface>, view: &NshView, now: f64) -> Next {
 
 #[cfg(test)]
 mod tests {
-    use nsh_core::geometry::{Percentage, deg};
+    use nsh_core::{
+        LayoutCurve, LayoutTransition,
+        geometry::{Percentage, deg},
+    };
 
     use super::*;
+
+    #[test]
+    fn hosted_item_follows_the_animated_frame_size() {
+        let surface = Surface::new(Default::default());
+        let view = NshView::new(1, ViewKind::Native);
+        view.insert_before(&surface.root, None);
+        let from = Bounds::new(
+            Default::default(),
+            nsh_core::Size::new(Points(300.0), Points(200.0)),
+        );
+        let to = Bounds::new(
+            Default::default(),
+            nsh_core::Size::new(Points(600.0), Points(200.0)),
+        );
+        view.state_mut().frame = from;
+        crate::native::create(&surface, &view);
+        view.state_mut().frame = to;
+        frame_changed(
+            &surface,
+            &view,
+            from,
+            Some(&LayoutAnimation {
+                update: Some(LayoutTransition::new(LayoutCurve::Linear, 100.0)),
+                ..Default::default()
+            }),
+        );
+        tick(&surface, &view, 0.0);
+        for (time, width) in [(50.0, 450.0), (100.0, 600.0)] {
+            tick(&surface, &view, time);
+            let state = view.state();
+            assert_eq!(state.frame.size.width, Points(width));
+            assert_eq!(state.natives[0].rect.size, state.frame.size);
+        }
+    }
 
     fn close(a: f32, b: f32) -> bool {
         (a - b).abs() < 1e-3
