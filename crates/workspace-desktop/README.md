@@ -4,7 +4,16 @@ Linux 和 Windows 默认使用 NSH Rust + GPUI。编辑器、Markdown 预览和�
 
 ## 构建与启动
 
-Linux 需要可用的 Vulkan 驱动。Windows 需要 x64 MSVC 工具链、Windows SDK 和 ANGLE。主程序和 Servo 分开构建，因为它们依赖不同版本的 ICU。云端浏览和笔记外链图片还需要单独构建的 `workspace-cloud`。请把三个可执行文件放在同一目录。下面是从仓库根目录构建 Linux 发行版的命令。
+Linux 需要可用的 Vulkan 驱动。Windows 需要 x64 MSVC 工具链、Windows SDK 和 ANGLE。主程序和 Servo 分开构建，因为它们依赖不同版本的 ICU。云端浏览和笔记外链图片还需要单独构建的 `workspace-cloud`。请把三个可执行文件放在同一目录。Linux 在仓库根目录执行以下命令，构建并配齐三个程序：
+
+```sh
+./build-desktop.sh
+./target/debug/workspace
+```
+
+发行版用 `./build-desktop.sh --release`，再启动 `./target/release/workspace`。如果终端报告 Servo 不认识 `cloud` 命令，请重新运行脚本并重启桌面。单独构建主程序不会更新同目录的 Servo。
+
+手动构建命令如下：
 
 ```sh
 cargo build --release --locked -p nsh-app-workspace --bin workspace
@@ -17,7 +26,7 @@ cargo build --release --locked --manifest-path crates/workspace-xray/Cargo.toml 
 
 ### 测试
 
-从仓库根目录运行 `cargo test --locked` 和 `nsh check crates/workspace-desktop`。NSH CLI 0.9.0 的无头测试使用 `nsh test crates/workspace-desktop`。无头和窗口测试都可能恢复已登录账户。测试前请使用隔离的配置、数据、运行目录、凭据和独立的 D-Bus 会话，设置 `WORKSPACE_PUBLIC_ORIGIN=http://127.0.0.1:1`。原生验收直接运行构建出的 `workspace`，检查窗口、浏览和退出。
+从仓库根目录运行 `cargo test --locked` 和 `nsh check crates/workspace-desktop`。Linux 云端浏览回归测试使用主程序旁的 `target/debug/workspace-servo`。先执行 `./build-desktop.sh`，再在隔离环境中运行 `cargo test --locked -p nsh-app-workspace --lib browser:: -- --ignored`。NSH CLI 0.9.0 的无头测试使用 `nsh test crates/workspace-desktop`。无头和窗口测试都可能恢复已登录账户。测试前请使用隔离的配置、数据、运行目录、凭据和独立的 D-Bus 会话，设置 `WORKSPACE_PUBLIC_ORIGIN=http://127.0.0.1:1`。原生验收直接运行构建出的 `workspace`，检查窗口、浏览和退出。
 
 ### 账户和设置
 

@@ -21,9 +21,10 @@ async fn cloud_page_survives_transport_loss() -> anyhow::Result<()> {
     };
     let mut upstream = connect().await?;
     let session = state.browser_snapshot().0;
+    // Exercise the copy shipped next to the desktop, not Servo’s independent build output.
     #[cfg(target_os = "linux")]
     let executable = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../workspace-servo/target/debug/workspace-servo")
+        .join("../../target/debug/workspace-servo")
         .canonicalize()?;
     #[cfg(windows)]
     let executable = std::env::current_exe()?.with_file_name("workspace-servo.exe");
