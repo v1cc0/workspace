@@ -810,12 +810,17 @@ fn chat(
                                 },
                             )
                             .render_image(|_: &_| text("[图片未加载]"))
-                            .w_full()
                             .text_size(zoom.size(14.0))
                             .text_color(move || theme().foreground),
                         move || response_selection.get_untracked().to_string(),
                         notes,
                     )
+                    .self_start()
+                    .max_w(relative(2.0 / 3.0))
+                    .bg(move || theme().muted)
+                    .rounded(move || px(theme().radius.0 * zoom.factor()))
+                    .px(zoom.size(12.0))
+                    .py(zoom.size(8.0))
                 },
             ))
             .child(when(

@@ -54,7 +54,7 @@ GPUI hosts the Servo browser in the content region below the toolbar. Frames rep
 
 ## AI assistant
 
-Notes and Browser share the conversation on the right. A native divider separates it from the active workspace. A keyboard-focusable arrow moves from the divider to the window edge when the panel closes. Closing the panel gives its width to the active page. Reopening restores the width, conversation and unsent message. The transcript has no model-name header. It starts at the top and stacks chronological turns at their content height, above the bottom-aligned multiline composer. Keep at least three lines clear between the last turn and the composer in normal use. The panel retains its muted user bubbles and unframed model replies. See the [AI Elements Chat](https://ui.shadcn.com/docs/ai-elements/base/chat) and [Prompt Input](https://ui.shadcn.com/docs/ai-elements/base/prompt-input) patterns.
+Notes and Browser share the conversation on the right. A native divider separates it from the active workspace. A keyboard-focusable arrow moves from the divider to the window edge when the panel closes. Closing the panel gives its width to the active page. Reopening restores the width, conversation and unsent message. The transcript has no model-name header. It starts at the top and stacks chronological turns at their content height, above the bottom-aligned multiline composer. Keep at least three lines clear between the last turn and the composer in normal use. User messages align right and assistant text replies align left in muted bubbles. Replies size to their content and wrap at two thirds of the available conversation width. Generated images and their actions stay outside the text bubble. See the [AI Elements Chat](https://ui.shadcn.com/docs/ai-elements/base/chat) and [Prompt Input](https://ui.shadcn.com/docs/ai-elements/base/prompt-input) patterns.
 
 The send action captures the active tab. Note edits target the same draft revision that was active when the user sent the message. A replacement shows its Markdown before applying. Sharing page text and controlling a webpage from the assistant are pending Servo integration.
 
@@ -67,7 +67,7 @@ The send action captures the active tab. Note edits target the same draft revisi
 | Send and Stop | Send and Stop keep their 120 ms press feedback and accessible names | Instant feedback with no scaling |
 | Waiting for a reply | Generating and editing images share the existing ratio menu and request state. A small Lucide loader spins beside the current status until the first text, result, stop or error. It stays still while the panel is closing | Static icon and status |
 | Open or restore a conversation | Start at the oldest turn without a scroll animation. Sending brings the new turn into view; incoming replies follow the end only while the reader is near it | Same |
-| Streamed reply, stop and error | Update in place. Keep the composer and scroll position stable while reading earlier text. Announce completion or failure once | Same |
+| Streamed reply, stop and error | Grow and reflow the text bubble in place without animating line breaks. Keep the composer and scroll position stable while reading earlier text. Announce completion or failure once | Same |
 
 ### Account control motion inventory
 
