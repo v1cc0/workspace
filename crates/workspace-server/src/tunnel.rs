@@ -93,8 +93,9 @@ impl SourcePool {
             .chain_update(self.salt)
             .chain_update(session_hash)
             .finalize();
-        let host = u128::from_be_bytes(hash[..16].try_into().unwrap());
-        Ipv6Addr::from(self.prefix | (host & !self.mask))
+        let mut host = [0; 16];
+        host.copy_from_slice(&hash[..16]);
+        Ipv6Addr::from(self.prefix | (u128::from_be_bytes(host) & !self.mask))
     }
 
     fn contains(&self, ip: IpAddr) -> bool {
@@ -221,7 +222,7 @@ impl Active {
         for stream in self
             .streams
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .values()
             .filter(|stream| stream.hash == hash)
         {
@@ -230,7 +231,7 @@ impl Active {
     }
 
     fn add(&self, user: i64, hash: String, peer: SocketAddr) -> Option<Registration<'_>> {
-        let mut active = self.streams.lock().unwrap();
+        let mut active = self.streams.lock().ok()?;
         if active.contains_key(&peer)
             || active.values().filter(|stream| stream.user == user).count() >= 128
         {
@@ -261,8 +262,43 @@ struct Registration<'a> {
 
 impl Drop for Registration<'_> {
     fn drop(&mut self) {
-        self.active.streams.lock().unwrap().remove(&self.peer);
+        // Cleanup must still work after a panic; keep admission closed.
+        self.active
+            .streams
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.peer);
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn poisoned_registry_denies_new_streams_and_still_revokes_existing_ones() {
+    let active = Active::default();
+    let existing = SocketAddr::from((Ipv4Addr::LOCALHOST, 1));
+    let other = SocketAddr::from((Ipv4Addr::LOCALHOST, 2));
+    let registration = active.add(42, "test-session".into(), existing).unwrap();
+    assert!(
+        std::panic::catch_unwind(|| {
+            let _guard = active.streams.lock().unwrap();
+            panic!("interrupt a registry update");
+        })
+        .is_err()
+    );
+    assert!(active.add(42, "test-session".into(), other).is_none());
+    active.revoke("test-session");
+    assert!(
+        time::timeout(Duration::from_secs(1), registration.cancel.notified())
+            .await
+            .is_ok()
+    );
+    drop(registration);
+    assert!(
+        active
+            .streams
+            .lock()
+            .is_err_and(|error| error.into_inner().is_empty())
+    );
 }
 
 pub(crate) async fn serve_xray(

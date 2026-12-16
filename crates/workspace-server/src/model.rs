@@ -30,6 +30,7 @@ use crate::{
 };
 
 const DISABLED: ApiError = ApiError(StatusCode::SERVICE_UNAVAILABLE, "model_disabled");
+const UNAVAILABLE: ApiError = ApiError(StatusCode::INTERNAL_SERVER_ERROR, "model_unavailable");
 const PNG: &[u8] = b"\x89PNG\r\n\x1a\n";
 const TEXT_STREAM_BYTES: usize = 4 * 1024 * 1024;
 
@@ -128,7 +129,7 @@ impl Provider {
     }
 
     fn admit(&self) -> ApiResult<()> {
-        let mut requests = self.recent_requests.lock().unwrap();
+        let mut requests = self.recent_requests.lock().map_err(|_| UNAVAILABLE)?;
         let now = Instant::now();
         requests.retain(|started| now.duration_since(*started) < Duration::from_secs(60));
         if requests.len() >= self.requests_per_minute {
@@ -138,9 +139,9 @@ impl Provider {
         Ok(())
     }
 
-    fn post(&self, http: &Client, route: &str) -> RequestBuilder {
-        http.post(self.base.join(route).expect("fixed provider route"))
-            .bearer_auth(&self.key)
+    fn post(&self, http: &Client, route: &str) -> ApiResult<RequestBuilder> {
+        let url = self.base.join(route).map_err(|_| UNAVAILABLE)?;
+        Ok(http.post(url).bearer_auth(&self.key))
     }
 }
 
@@ -190,20 +191,19 @@ impl Providers {
 }
 
 // Own the slot until the response stream finishes or the desktop disconnects.
-struct Permit(Arc<App>, i64);
+struct Permit {
+    providers: Arc<Providers>,
+    user: i64,
+}
 
 impl Drop for Permit {
     fn drop(&mut self) {
-        self.providers().active.lock().unwrap().remove(&self.1);
-    }
-}
-
-impl Permit {
-    fn providers(&self) -> &Providers {
-        self.0
-            .models
-            .as_ref()
-            .expect("model permit requires providers")
+        // Cleanup only: leave the lock poisoned so admission still fails closed.
+        self.providers
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.user);
     }
 }
 
@@ -217,11 +217,14 @@ impl FromRequestParts<Arc<App>> for Permit {
             session_identity(&db, &hash).await?.ok_or(UNAUTHORIZED)?.0
         };
         let providers = app.models.as_ref().ok_or(DISABLED)?;
-        let mut active = providers.active.lock().unwrap();
+        let mut active = providers.active.lock().map_err(|_| UNAVAILABLE)?;
         if active.len() >= 4 || !active.insert(user) {
             return Err(ApiError(StatusCode::TOO_MANY_REQUESTS, "model_busy"));
         }
-        Ok(Self(app.clone(), user))
+        Ok(Self {
+            providers: providers.clone(),
+            user,
+        })
     }
 }
 
@@ -258,11 +261,11 @@ async fn send(request: RequestBuilder) -> Result<reqwest::Response, &'static str
 }
 
 async fn respond(permit: Permit, Json(input): Json<Chat>) -> ApiResult<impl IntoResponse> {
-    let providers = permit.providers();
+    let providers = &permit.providers;
     let (provider, effort) = providers.assistant.as_ref().ok_or(DISABLED)?;
     let payload = chat_payload(input, &provider.model, effort.as_deref())?;
     let request = provider
-        .post(&providers.http, "responses")
+        .post(&providers.http, "responses")?
         .header("accept", "text/event-stream")
         .json(&payload);
     provider.admit()?;
@@ -307,7 +310,7 @@ async fn respond(permit: Permit, Json(input): Json<Chat>) -> ApiResult<impl Into
 }
 
 async fn image(permit: Permit, Json(input): Json<Image>) -> ApiResult<impl IntoResponse> {
-    let providers = permit.providers();
+    let providers = &permit.providers;
     let provider = providers.image.as_ref().ok_or(DISABLED)?;
     if !valid_prompt(&input.prompt) {
         return Err(INVALID);
@@ -319,7 +322,7 @@ async fn image(permit: Permit, Json(input): Json<Image>) -> ApiResult<impl IntoR
             .file_name("source.png")
             .mime_str("image/png")
             .map_err(|_| INVALID)?;
-        provider.post(&providers.http, "images/edits").multipart(
+        provider.post(&providers.http, "images/edits")?.multipart(
             Form::new()
                 .text("model", provider.model.clone())
                 .text("prompt", input.prompt)
@@ -329,7 +332,7 @@ async fn image(permit: Permit, Json(input): Json<Image>) -> ApiResult<impl IntoR
                 .part("image", part),
         )
     } else {
-        provider.post(&providers.http, "images/generations").json(&json!({"model":provider.model,"prompt":input.prompt,"n":1,"size":size,"output_format":"png"}))
+        provider.post(&providers.http, "images/generations")?.json(&json!({"model":provider.model,"prompt":input.prompt,"n":1,"size":size,"output_format":"png"}))
     };
     provider.admit()?;
     Ok(sse(async_stream::try_stream! {
@@ -618,7 +621,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let origin = Url::parse(&format!("http://{}/", listener.local_addr()?))?;
         let mut app = App::new(db, origin.clone(), origin.clone())?;
-        app.models = Some(models);
+        app.models = Some(Arc::new(models));
         let app = Arc::new(app);
         let router = app.clone().routes();
         let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
@@ -734,6 +737,32 @@ mod tests {
                 .status(),
             StatusCode::UNAUTHORIZED
         );
+        let providers = app.models.as_ref().unwrap();
+        let mut parts = axum::http::Request::builder()
+            .header(axum::http::header::AUTHORIZATION, format!("Bearer {OTHER}"))
+            .body(())?
+            .into_parts()
+            .0;
+        let permit = Permit::from_request_parts(&mut parts, &app).await.unwrap();
+        let active = &providers.active;
+        let interrupted = std::panic::catch_unwind(|| {
+            let _active = active.lock().unwrap();
+            panic!("interrupt admission while it holds the lock");
+        });
+        assert!(interrupted.is_err());
+        drop(permit);
+        assert!(providers.active.lock().unwrap_err().into_inner().is_empty());
+        let response = post(wire::RESPOND_PATH)
+            .bearer_auth(OTHER)
+            .json(&chat("write a note"))
+            .send()
+            .await?;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            response.json::<Value>().await?["error"],
+            "model_unavailable"
+        );
+
         server.abort();
         upstream_task.abort();
         Ok(())

@@ -66,7 +66,7 @@ struct App {
     tunnel_config: Option<workspace_protocol::TunnelConfig>,
     tunnel_accounts: std::collections::HashMap<i64, workspace_protocol::CloudProfile>,
     active: tunnel::Active,
-    models: Option<model::Providers>,
+    models: Option<Arc<model::Providers>>,
 }
 
 impl App {
@@ -161,7 +161,11 @@ async fn main() -> StartupResult<()> {
         return Err("unsupported database schema; run workspace-server migrate".into());
     }
     let mut app = App::new(db, origin, Url::parse(GATEWAY)?)?;
-    app.models = settings.model.map(model::Providers::new).transpose()?;
+    app.models = settings
+        .model
+        .map(model::Providers::new)
+        .transpose()?
+        .map(Arc::new);
     let xray = if let Some(mut settings) = settings.tunnel {
         app.tunnel_accounts = settings.take_accounts()?;
         let pool = settings
@@ -358,11 +362,9 @@ async fn start(
     let state = random_token()?;
     let browser = random_token()?;
     let verifier = random_token()?;
-    let redirect_uri = app.origin.join(CALLBACK).expect("absolute callback path");
-    let mut location = app
-        .gateway
-        .join("/api/login")
-        .expect("absolute gateway path");
+    let redirect_uri = app.origin.join(CALLBACK).map_err(|_| GATEWAY_ERROR)?;
+    let mut location = app.gateway.join("/api/login").map_err(|_| GATEWAY_ERROR)?;
+    let cookie = browser_cookie(&app, &state, &browser, FLOW_TTL)?;
     location.query_pairs_mut().extend_pairs([
         ("provider", "github"),
         ("scope", "read:user"),
@@ -389,14 +391,11 @@ async fn start(
         return Err(GONE);
     }
     let mut response = Redirect::to(location.as_str()).into_response();
-    response.headers_mut().insert(
-        header::SET_COOKIE,
-        browser_cookie(&app, &state, &browser, FLOW_TTL),
-    );
+    response.headers_mut().insert(header::SET_COOKIE, cookie);
     Ok(response)
 }
 
-fn browser_cookie(app: &App, state: &str, value: &str, max_age: i64) -> HeaderValue {
+fn browser_cookie(app: &App, state: &str, value: &str, max_age: i64) -> ApiResult<HeaderValue> {
     let secure = if app.origin.scheme() == "https" {
         "; Secure"
     } else {
@@ -404,7 +403,7 @@ fn browser_cookie(app: &App, state: &str, value: &str, max_age: i64) -> HeaderVa
     };
     HeaderValue::from_str(&format!(
         "ws_oauth_{state}={value}; Path={CALLBACK}; Max-Age={max_age}; HttpOnly; SameSite=Lax{secure}"
-    )).expect("validated token and static cookie attributes")
+    )).map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "invalid_login_cookie"))
 }
 
 #[derive(Deserialize)]
@@ -427,15 +426,15 @@ struct GitHubUser {
 }
 
 async fn github_user(app: &App, code: &str, verifier: &str) -> ApiResult<GitHubUser> {
+    let url = app
+        .gateway
+        .join("/api/exchange")
+        .map_err(|_| GATEWAY_ERROR)?;
+    let redirect_uri = app.origin.join(CALLBACK).map_err(|_| GATEWAY_ERROR)?;
     let mut response = app
         .http
-        .post(
-            app.gateway
-                .join("/api/exchange")
-                .expect("absolute gateway path"),
-        )
-        .json(&json!({"code": code, "code_verifier": verifier,
-            "redirect_uri": app.origin.join(CALLBACK).expect("absolute callback path").as_str()}))
+        .post(url)
+        .json(&json!({"code": code, "code_verifier": verifier, "redirect_uri": redirect_uri.as_str()}))
         .send()
         .await
         .map_err(|_| GATEWAY_ERROR)?;
@@ -473,6 +472,7 @@ async fn callback(
     {
         return Err(INVALID);
     }
+    let cookie = browser_cookie(&app, &query.state, "", 0)?;
     let name = format!("ws_oauth_{}=", query.state);
     let browser = headers
         .get_all(header::COOKIE)
@@ -543,10 +543,7 @@ async fn callback(
             error.into_response()
         }
     };
-    response.headers_mut().insert(
-        header::SET_COOKIE,
-        browser_cookie(&app, &query.state, "", 0),
-    );
+    response.headers_mut().insert(header::SET_COOKIE, cookie);
     Ok(response)
 }
 
