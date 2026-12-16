@@ -1,5 +1,6 @@
 use nsh_base::{dialog, theme};
 use nsh_core::prelude::*;
+use nsh_shadcn::ButtonVariant;
 use workspace_protocol::NotePage;
 
 use super::{Zoom, action_button, field, note_files::NoteFiles, status_text};
@@ -80,7 +81,14 @@ pub(super) fn picker(
                                 .on_submit(move |_: &str| apply_search())
                                 .max_length(workspace_protocol::NOTE_SEARCH_LIMIT)
                                 .min_h(zoom.size(32.0)).px(zoom.size(8.0)).text_size(zoom.size(14.0)).flex_1().min_w_0(),
-                        ).child(action_button(zoom, "note-search-submit", || "搜索", false, || false, apply_search)))
+                        ).child(action_button(
+                            zoom,
+                            "note-search-submit",
+                            || "搜索",
+                            ButtonVariant::Secondary,
+                            || false,
+                            apply_search,
+                        )))
                         .child(when(
                             move || result.with(|result| !matches!(result, Some(Ok(page)) if !page.notes.is_empty() && page.total.is_none())),
                             move || status_text(zoom, "note-picker-status", move || result.with(|result| match result {
@@ -109,7 +117,7 @@ pub(super) fn picker(
                                         } else {
                                             note.title.clone()
                                         }),
-                                        false,
+                                        ButtonVariant::Secondary,
                                         move || files.busy.get(),
                                         move || {
                                             let id = note.with(|note| note.id.clone());
@@ -125,13 +133,30 @@ pub(super) fn picker(
                         )
                         .child(
                             view().flex_row().flex_wrap().gap(zoom.size(8.0))
-                                .child(action_button(zoom, "cloud-notes-prev", || "上一页", false,
+                                .child(action_button(
+                                    zoom,
+                                    "cloud-notes-prev",
+                                    || "上一页",
+                                    ButtonVariant::Secondary,
                                     move || page.get() == 0 || result.with(Option::is_none),
-                                    move || page.update(|page| *page = page.saturating_sub(1))))
-                                .child(action_button(zoom, "cloud-notes-next", || "下一页", false,
+                                    move || page.update(|page| *page = page.saturating_sub(1)),
+                                ))
+                                .child(action_button(
+                                    zoom,
+                                    "cloud-notes-next",
+                                    || "下一页",
+                                    ButtonVariant::Secondary,
                                     move || !result.with(|result| matches!(result, Some(Ok(page)) if page.more)),
-                                    move || page.update(|page| *page = page.saturating_add(1))))
-                                .child(action_button(zoom, "cloud-notes-close", || "关闭", false, || false, move || open.set(None))),
+                                    move || page.update(|page| *page = page.saturating_add(1)),
+                                ))
+                                .child(action_button(
+                                    zoom,
+                                    "cloud-notes-close",
+                                    || "关闭",
+                                    ButtonVariant::Secondary,
+                                    || false,
+                                    move || open.set(None),
+                                )),
                         ),
                 ),
         )

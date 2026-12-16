@@ -13,7 +13,7 @@ use nsh_core::{
     prelude::*,
 };
 
-use nsh_shadcn::{IconName, icon};
+use nsh_shadcn::{ButtonVariant, IconName, icon};
 
 use super::{
     FAST_MS, Zoom, action_button, active_underline, duration, fast_duration, input_selection_menu,
@@ -1086,7 +1086,7 @@ fn chat(
                             zoom,
                             "assistant-apply",
                             move || label,
-                            false,
+                            ButtonVariant::Secondary,
                             move || busy.get() || active_tab() != Tab::Notes,
                             move || apply(at.index()),
                         )))
@@ -1168,7 +1168,7 @@ fn chat(
                                     zoom,
                                     "assistant-remove-image",
                                     || "移除图片",
-                                    false,
+                                    ButtonVariant::Secondary,
                                     move || busy.get(),
                                     move || { pending_image.set(None); input.focus(); },
                                 ))
@@ -1186,7 +1186,7 @@ fn chat(
                                 zoom,
                                 "assistant-remove-pdf",
                                 || "移除 PDF",
-                                false,
+                                ButtonVariant::Secondary,
                                 move || busy.get() || picking.get(),
                                 move || {
                                     pdf.set(None);
@@ -1275,7 +1275,7 @@ fn chat(
                                 zoom,
                                 "assistant-attach-pdf",
                                 || "添加 PDF",
-                                false,
+                                ButtonVariant::Secondary,
                                 move || busy.get() || picking.get() || pending_image.with(Option::is_some),
                                 move || {
                                     if picking.get_untracked() { return; }
@@ -1313,10 +1313,17 @@ fn chat(
                             styled_menu(zoom, Align::End)
                                 .placement(Placement::Top)
                                 .trigger(
-                                    action_button(zoom, "assistant-generate-image", || "生成图片", false, disabled, || {})
-                                        .icon(Some(IconName::Image))
-                                        .px(zoom.size(6.0))
-                                        .h(toolbar_button_height),
+                                    action_button(
+                                        zoom,
+                                        "assistant-generate-image",
+                                        || "生成图片",
+                                        ButtonVariant::Secondary,
+                                        disabled,
+                                        || {},
+                                    )
+                                    .icon(Some(IconName::Image))
+                                    .px(zoom.size(6.0))
+                                    .h(toolbar_button_height),
                                 )
                                 .children(ImageRatio::ALL.into_iter().map(|ratio| {
                                     menu_action(zoom, image_ratio_id(ratio), move || ratio.label(), disabled, move || {
@@ -1329,7 +1336,7 @@ fn chat(
                             zoom,
                             "assistant-send",
                             move || if busy.get() { "停止" } else { "发送" },
-                            true,
+                            ButtonVariant::Default,
                             move || !busy.get() && (loading.get() || picking.get() || if pdf.with(Option::is_some) {
                                 active_tab() != Tab::Notes || pending_image.with(Option::is_some)
                             } else {
@@ -1400,7 +1407,7 @@ fn generated_image(
             zoom,
             "assistant-open-image",
             || "打开图片",
-            false,
+            ButtonVariant::Secondary,
             || false,
             move || open_system_image(open_image.clone(), owner, saved),
         ))
@@ -1408,7 +1415,7 @@ fn generated_image(
             zoom,
             "assistant-image-to-note",
             || "追加到笔记",
-            false,
+            ButtonVariant::Secondary,
             || false,
             move || {
                 let image = note_image.clone();
@@ -1437,7 +1444,7 @@ fn generated_image(
             zoom,
             "assistant-image-to-chat",
             || "插入到聊天",
-            false,
+            ButtonVariant::Secondary,
             move || attachment_disabled() || pending_image.with(Option::is_some),
             move || {
                 pending_image.set(Some(chat_image.clone()));
@@ -1451,7 +1458,7 @@ fn generated_image(
             zoom,
             "assistant-save-image",
             || "保存 PNG",
-            false,
+            ButtonVariant::Secondary,
             move || saving.get(),
             move || {
                 let bytes = result.bytes.clone();

@@ -1,6 +1,6 @@
 use nsh_base::{PopoverEvent, button, popover, theme};
 use nsh_core::{element::AdaptiveColor, prelude::*};
-use nsh_shadcn::{IconName, icon};
+use nsh_shadcn::{ButtonVariant, IconName, icon};
 use workspace_protocol::{NOTE_PAGE_SIZE, NOTE_SEARCH_LIMIT, NotePage};
 
 use super::{
@@ -203,7 +203,7 @@ fn search_panel(
                     zoom,
                     "workspace-search-submit",
                     || "搜索",
-                    true,
+                    ButtonVariant::Default,
                     move || query.with(|q| q.trim().is_empty()),
                     submit,
                 )),
@@ -241,7 +241,7 @@ fn search_panel(
                                         zoom,
                                         "workspace-search-current-note",
                                         || "当前笔记",
-                                        false,
+                                        ButtonVariant::Secondary,
                                         || false,
                                         move || {
                                             open.set(false);
@@ -268,7 +268,7 @@ fn search_panel(
                                                 }
                                             })
                                         },
-                                        false,
+                                        ButtonVariant::Secondary,
                                         move || files.busy.get(),
                                         move || {
                                             let (note, is_local) = hit.get_untracked();
@@ -319,7 +319,7 @@ fn search_panel(
                                         zoom,
                                         "workspace-search-chat-result",
                                         move || hit.with(|(_, snippet)| snippet.clone()),
-                                        false,
+                                        ButtonVariant::Secondary,
                                         || false,
                                         move || {
                                             if account.local_user() == owner {
@@ -348,7 +348,7 @@ fn search_panel(
                         zoom,
                         "workspace-search-prev",
                         || "上一页",
-                        false,
+                        ButtonVariant::Secondary,
                         move || page.get() == 0,
                         move || page.update(|page| *page = page.saturating_sub(1)),
                     ))
@@ -356,7 +356,7 @@ fn search_panel(
                         zoom,
                         "workspace-search-next",
                         || "下一页",
-                        false,
+                        ButtonVariant::Secondary,
                         move || !more(),
                         move || page.update(|page| *page = page.saturating_add(1)),
                     ))

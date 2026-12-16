@@ -1,6 +1,7 @@
 use std::time::{Duration, Instant};
 
 use nsh_core::prelude::*;
+use nsh_shadcn::ButtonVariant;
 use workspace_protocol::TunnelConfig;
 
 use crate::{
@@ -201,7 +202,7 @@ pub(crate) fn account_control(
                 zoom,
                 "account-action",
                 move || status.get().action(),
-                false,
+                ButtonVariant::Secondary,
                 move || {
                     matches!(status.get(), Status::Busy(_)) || account.api.with(|api| api.is_err())
                 },

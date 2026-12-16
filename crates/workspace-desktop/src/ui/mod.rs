@@ -354,18 +354,14 @@ pub(crate) fn action_button<L: Into<SharedString>>(
     zoom: Zoom,
     id: &'static str,
     label: impl Fn() -> L + Copy + 'static,
-    primary: bool,
+    variant: ButtonVariant,
     disabled: impl Fn() -> bool + 'static,
     press: impl Fn() + 'static,
 ) -> ButtonElement {
     nsh_shadcn::button("")
         .label(None::<SharedString>)
         .accessibility_label(move || Some(label().into()))
-        .variant(if primary {
-            ButtonVariant::Default
-        } else {
-            ButtonVariant::Secondary
-        })
+        .variant(variant)
         .sm()
         .test_id(id)
         .disabled(disabled)
@@ -625,7 +621,7 @@ fn error_details(
                             zoom,
                             "error-close",
                             || "关闭",
-                            false,
+                            ButtonVariant::Secondary,
                             || false,
                             move || open.set(false),
                         )

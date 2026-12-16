@@ -1,5 +1,5 @@
 use nsh_core::{JsonValue, prelude::*};
-use nsh_shadcn::IconName;
+use nsh_shadcn::{ButtonVariant, IconName};
 use workspace_protocol::servo::normalize_url;
 
 use super::{
@@ -226,7 +226,7 @@ pub(crate) fn browser_view(
                         zoom,
                         "browser-back",
                         || "后退",
-                        false,
+                        ButtonVariant::Secondary,
                         move || !available() || !history.get().0,
                         move || back.update(|value| *value += 1),
                     )
@@ -237,7 +237,7 @@ pub(crate) fn browser_view(
                         zoom,
                         "browser-forward",
                         || "前进",
-                        false,
+                        ButtonVariant::Secondary,
                         move || !available() || !history.get().1,
                         move || forward.update(|value| *value += 1),
                     )
@@ -248,7 +248,7 @@ pub(crate) fn browser_view(
                         zoom,
                         "browser-reload",
                         || "刷新",
-                        false,
+                        ButtonVariant::Secondary,
                         move || !available() || navigation.get().0.is_empty(),
                         move || reload.update(|value| *value += 1),
                     )
@@ -273,7 +273,7 @@ pub(crate) fn browser_view(
                             zoom,
                             "browser-open",
                             || "打开",
-                            true,
+                            ButtonVariant::Default,
                             move || !available(),
                             move || navigate(&address.get_untracked()),
                         )),
