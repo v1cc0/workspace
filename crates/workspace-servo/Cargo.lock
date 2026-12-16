@@ -8877,6 +8877,7 @@ name = "workspace-servo"
 version = "0.1.0"
 dependencies = [
  "dpi",
+ "ipc-channel",
  "serde_json",
  "servo",
  "tokio",
