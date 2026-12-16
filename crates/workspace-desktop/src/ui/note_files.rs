@@ -36,6 +36,16 @@ impl CloudNote {
     }
 }
 
+pub(super) enum RecoveryMode {
+    Startup,
+    Manual,
+}
+
+pub(super) enum SaveMode {
+    Current,
+    Copy,
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct NoteFiles {
     pub draft: Signal<String>,
@@ -106,7 +116,7 @@ impl NoteFiles {
                     .is_none_or(|owner| Some(owner) == user)
             {
                 files.checked_outbox.set(user);
-                files.run(files.recover(true));
+                files.run(files.recover(RecoveryMode::Startup));
             }
         });
         effect(move || {
@@ -236,11 +246,12 @@ impl NoteFiles {
         Ok(outbox)
     }
 
-    pub async fn recover(self, startup: bool) {
+    pub async fn recover(self, mode: RecoveryMode) {
         let Some(user) = self.account.local_user() else {
             return;
         };
-        if !startup && !self.confirm_discard().await {
+        let manual = matches!(mode, RecoveryMode::Manual);
+        if manual && !self.confirm_discard().await {
             return;
         }
         let previous = self.current();
@@ -254,16 +265,16 @@ impl NoteFiles {
             Ok(Some(draft))
                 if self.account.local_user() == Some(user)
                     && self.current() == previous
-                    && (!startup || !untracked(|| self.dirty())) =>
+                    && (manual || !untracked(|| self.dirty())) =>
             {
                 self.restore_draft(user, draft);
             }
-            Ok(None) if !startup => self.report(
+            Ok(None) if manual => self.report(
                 "没有其他待同步的笔记",
                 "本地草稿库没有其他待传到服务器的笔记。",
                 "如要查看服务器上的笔记，请选择「打开云端笔记」。",
             ),
-            Err(error) if !startup => self.cloud_error.set(Some(error)),
+            Err(error) if manual => self.cloud_error.set(Some(error)),
             _ => {}
         }
     }
@@ -965,24 +976,23 @@ impl NoteFiles {
         }
     }
 
-    pub async fn save(self, copy: bool) {
+    pub async fn save(self, mode: SaveMode) {
+        use note_file::SaveError;
+
         self.error.set(None);
         self.notice.set(None);
-        if !copy && self.account.local_user().is_some() {
+        let save_current = matches!(mode, SaveMode::Current);
+        if save_current && self.account.local_user().is_some() {
             self.sync().await;
             if !self.has_path() {
                 return;
             }
         }
-        let current = self.path.get_untracked().filter(|_| !copy);
-        let replacing = current.is_some();
-        let path = if let Some(path) = current {
-            path
+        let current = self.path.get_untracked().filter(|_| save_current);
+        let (path, directory) = if let Some(path) = current {
+            (path, None)
         } else {
-            let Ok(directory) = note_file::directory().and_then(|dir| {
-                std::fs::create_dir_all(&dir)?;
-                Ok(dir)
-            }) else {
+            let Ok(Ok(directory)) = blocking(note_file::create_directory).await else {
                 return self.report(
                     "无法创建 notes/ 目录",
                     "创建笔记目录失败。草稿仍保留。",
@@ -1012,29 +1022,31 @@ impl NoteFiles {
                     );
                 }
             };
-            if note_file::validate_path(&path, &directory).is_err() {
-                return self.report(
-                    "保存路径无效",
-                    "目标路径不在 notes/ 下，或文件名不是 .md。",
-                    "在 notes/ 中填写以 .md 结尾的文件名。",
-                );
-            }
-            path
+            (path, Some(directory))
         };
+        let replacing = directory.is_none();
+        let previous = replacing.then(|| self.saved.get_untracked());
         let text = self.draft.get_untracked();
-        let result = self.saved.with_untracked(|saved| {
-            atomic_file::save(&path, &text, replacing.then_some(saved.as_str()))
-        });
+        let result = blocking(move || {
+            note_file::save_markdown(&path, directory.as_deref(), &text, previous.as_deref())?;
+            Ok((path, text))
+        })
+        .await
+        .unwrap_or_else(|error| Err(SaveError::Write(io::Error::other(error))));
         match result {
-            Ok(()) => {
-                self.saved.set(text);
-                self.path.set(Some(path));
-                // Markdown exports contain the body only. A renamed title still needs cloud storage.
-                self.baseline
-                    .update(|baseline| baseline.markdown = self.draft.get_untracked());
+            Ok((path, text)) => {
+                batch(|| {
+                    record_markdown_save(self.saved, self.baseline, text);
+                    self.path.set(Some(path));
+                });
                 announce_for_accessibility("Markdown 已保存到本地");
             }
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            Err(SaveError::InvalidPath) => self.report(
+                "保存路径无效",
+                "目标路径不在 notes/ 下，或文件名不是 .md。",
+                "在 notes/ 中填写以 .md 结尾的文件名。",
+            ),
+            Err(SaveError::Write(error)) if error.kind() == io::ErrorKind::AlreadyExists => {
                 if replacing {
                     self.report(
                         "磁盘上的笔记已修改",
@@ -1049,7 +1061,7 @@ impl NoteFiles {
                     )
                 }
             }
-            Err(error) => self.report(
+            Err(SaveError::Write(error)) => self.report(
                 "无法保存笔记",
                 format!("写入文件失败（{:?}）。草稿仍保留。", error.kind()),
                 "检查 notes/ 目录的权限和磁盘空间，再保存。",
@@ -1069,8 +1081,52 @@ impl NoteFiles {
     }
 }
 
+fn record_markdown_save(saved: Signal<String>, baseline: Signal<NoteText>, text: String) {
+    // Markdown exports contain the body only. A renamed title still needs cloud storage.
+    baseline.update(|baseline| baseline.markdown.clone_from(&text));
+    saved.set(text);
+}
+
 fn markdown() -> FileFilter {
     FileFilter::new("Markdown", ["md", "markdown"])
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn markdown_save_keeps_edits_made_before_write_completion() {
+    use nsh_core::element::reactive::{Runtime, create_root};
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("saved.md");
+    let output = path.clone();
+    let runtime = Runtime::default();
+    let _entered = runtime.enter();
+    let (owner, (draft, saved, baseline)) = create_root(|| {
+        (
+            signal("First draft".to_owned()),
+            signal(String::new()),
+            signal(NoteText {
+                title: "Saved title".to_owned(),
+                markdown: String::new(),
+            }),
+        )
+    });
+    let snapshot = draft.get_untracked();
+    let write = blocking(move || {
+        note_file::save_markdown(&output, output.parent(), &snapshot, None)?;
+        Ok::<_, note_file::SaveError>(snapshot)
+    });
+    draft.set("Edited while saving".to_owned());
+    record_markdown_save(saved, baseline, write.await.unwrap().unwrap());
+
+    assert_eq!(atomic_file::read(&path).unwrap(), "First draft");
+    baseline.with_untracked(|note| {
+        assert_eq!(note.title, "Saved title");
+        assert_eq!(note.markdown, "First draft");
+    });
+    assert_eq!(saved.get_untracked(), "First draft");
+    assert_eq!(draft.get_untracked(), "Edited while saving");
+    owner.dispose();
 }
 
 #[cfg(test)]

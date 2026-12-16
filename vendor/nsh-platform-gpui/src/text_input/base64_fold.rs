@@ -292,8 +292,8 @@ impl FoldedText<'_> {
             })
             .peekable();
         move |shown| {
-            while offsets.peek().is_some_and(|&(end, _)| end <= shown) {
-                hidden = offsets.next().unwrap().1;
+            while let Some((_, hidden_units)) = offsets.next_if(|&(end, _)| end <= shown) {
+                hidden = hidden_units;
             }
             shown + hidden
         }

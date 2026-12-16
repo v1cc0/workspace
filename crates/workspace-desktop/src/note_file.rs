@@ -71,11 +71,31 @@ pub(crate) fn title(path: &Path) -> String {
         .collect()
 }
 
-pub(crate) fn directory() -> io::Result<PathBuf> {
-    Ok(std::env::current_dir()?.join("notes"))
+pub(crate) fn create_directory() -> io::Result<PathBuf> {
+    let directory = std::env::current_dir()?.join("notes");
+    fs::create_dir_all(&directory)?;
+    Ok(directory)
 }
 
-pub(crate) fn validate_path(path: &Path, directory: &Path) -> io::Result<()> {
+#[derive(Debug)]
+pub(crate) enum SaveError {
+    InvalidPath,
+    Write(io::Error),
+}
+
+pub(crate) fn save_markdown(
+    path: &Path,
+    directory: Option<&Path>,
+    text: &str,
+    previous: Option<&str>,
+) -> Result<(), SaveError> {
+    if let Some(directory) = directory {
+        validate_path(path, directory).map_err(|_| SaveError::InvalidPath)?;
+    }
+    crate::atomic_file::save(path, text, previous).map_err(SaveError::Write)
+}
+
+fn validate_path(path: &Path, directory: &Path) -> io::Result<()> {
     let is_markdown = path
         .extension()
         .and_then(|ext| ext.to_str())
@@ -114,7 +134,10 @@ mod tests {
         assert_eq!(fs::read_dir(dir.path())?.count(), 1);
         fs::write(&note, [0xff])?;
         assert_eq!(read(&note).unwrap_err().kind(), io::ErrorKind::InvalidData);
-        assert!(validate_path(&note, dir.path().parent().unwrap()).is_err());
+        assert!(matches!(
+            save_markdown(&note, dir.path().parent(), "outside", None),
+            Err(SaveError::InvalidPath)
+        ));
         Ok(())
     }
 

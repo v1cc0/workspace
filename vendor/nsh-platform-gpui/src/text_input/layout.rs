@@ -154,8 +154,14 @@ impl Layout {
             for (offset, _) in &mut line.stops {
                 *offset = source_at(*offset);
             }
-            line.start = line.stops[0].0;
-            line.end = line.stops.last().unwrap().0;
+            line.start = line
+                .stops
+                .first()
+                .map_or_else(|| source_at(line.start), |&(start, _)| start);
+            line.end = line
+                .stops
+                .last()
+                .map_or_else(|| source_at(line.end), |&(end, _)| end);
         }
     }
 
@@ -536,13 +542,22 @@ mod tests {
 
     #[test]
     fn a_fold_at_a_soft_wrap_keeps_both_caret_stops() {
-        let mut layout = mono(&[("…", 0), (")", 1)]);
+        let mut layout = mono(&[("…", 0), (")", 1), ("", 3)]);
         layout.remap_offsets(|offset| if offset == 0 { 0 } else { offset + 2047 });
         assert_eq!(layout.hit(3.0, 10.0), 0);
         assert_eq!(layout.hit(7.0, 10.0), 2048);
         assert_eq!(layout.hit_fold(7.0, 10.0), Some((0, 2048)));
         assert_eq!(layout.line_edges(0), (0, 2048));
         assert_eq!(layout.lines[1].start, 2048);
+        assert_eq!(layout.line_edges(2050), (2050, 2050));
+    }
+
+    #[test]
+    fn remaps_line_edges_without_caret_stops() {
+        let mut layout = mono(&[("…", 0)]);
+        layout.lines[0].stops.clear();
+        layout.remap_offsets(|offset| offset * 2048);
+        assert_eq!(layout.line_edges(0), (0, 2048));
     }
 
     #[test]

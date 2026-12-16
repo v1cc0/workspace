@@ -19,7 +19,8 @@ use nsh_core::{
 use nsh_shadcn::IconName;
 
 use super::{
-    Feedback, Zoom, input_selection_menu, menu_action_icon, note_field, note_files::NoteFiles,
+    Feedback, Zoom, input_selection_menu, menu_action_icon, note_field,
+    note_files::{NoteFiles, RecoveryMode, SaveMode},
     note_picker, selection_menu, status_text, title_field, vim,
 };
 use crate::{account::Account, assistant::Action, note_image, tunnel};
@@ -160,7 +161,7 @@ pub(crate) fn notes(
             });
         }
     });
-    let save = move || files.run(files.save(false));
+    let save = move || files.run(files.save(SaveMode::Current));
     effect(move || {
         if !browser.get() {
             on_key_with(
@@ -239,7 +240,7 @@ pub(crate) fn notes(
             || "恢复待同步笔记",
             IconName::RotateCcw,
             move || files.busy.get() || account.local_user().is_none(),
-            move || files.run(files.recover(false)),
+            move || files.run(files.recover(RecoveryMode::Manual)),
         ),
         menu_action_icon(
             zoom,
@@ -275,7 +276,7 @@ pub(crate) fn notes(
             || "另存为 Markdown",
             IconName::FileCode,
             move || files.busy.get() || !files.can_export(),
-            move || files.run(files.save(true)),
+            move || files.run(files.save(SaveMode::Copy)),
         ),
         menu_action_icon(
             zoom,
