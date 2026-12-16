@@ -34,7 +34,7 @@ pub(crate) fn bind(
                 mode.set(Mode::Normal);
                 let text = draft.get_untracked();
                 let at = utf16_to_byte(&text, selection.get().start);
-                select(&text, at, true, selection, editor);
+                select(&text, at, SelectionShape::Block, selection, editor);
             }),
             Mode::Normal => {
                 for key in ["h", "j", "k", "l", "0", "shift+4", "i", "a"] {
@@ -72,22 +72,33 @@ fn normal_key(
             } else {
                 at
             },
-            false,
+            SelectionShape::Caret,
             selection,
             editor,
         );
     } else {
         let movement = if key == "shift+4" { "$" } else { key };
-        select(&text, cursor(&text, at, movement), true, selection, editor);
+        let at = cursor(&text, at, movement);
+        select(&text, at, SelectionShape::Block, selection, editor);
     }
 }
 
-fn select(text: &str, at: usize, block: bool, selection: Stored<Selection>, editor: ElementRef) {
+enum SelectionShape {
+    Caret,
+    Block,
+}
+
+fn select(
+    text: &str,
+    at: usize,
+    shape: SelectionShape,
+    selection: Stored<Selection>,
+    editor: ElementRef,
+) {
     let start = byte_to_utf16(text, at);
-    let end = if block {
-        byte_to_utf16(text, cursor(text, at, "l"))
-    } else {
-        start
+    let end = match shape {
+        SelectionShape::Caret => start,
+        SelectionShape::Block => byte_to_utf16(text, cursor(text, at, "l")),
     };
     selection.replace(Selection { start, end });
     editor.set_selection(start, end);
