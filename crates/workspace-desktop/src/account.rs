@@ -120,6 +120,7 @@ pub(crate) struct Account {
     credential: Stored<Option<Credential>>,
     login_task: Stored<Option<Spawned<()>>>,
     tunnel_task: Stored<Option<Spawned<()>>>,
+    owner: Owner,
 }
 
 pub(crate) fn account_control(
@@ -138,6 +139,7 @@ pub(crate) fn account_control(
         credential: stored(None),
         login_task: stored(None),
         tunnel_task: stored(None),
+        owner: Owner::current(),
     };
     if let Ok(api) = account.api.get() {
         let restore_api = api.clone();
@@ -321,7 +323,8 @@ impl Account {
                 if let Some(credential) = self.credential.replace(None) {
                     self.close_tunnel();
                     self.status.set(Status::Busy("正在退出登录…"));
-                    spawn(self.logout(api, credential));
+                    // The account menu closes and disposes its owner when logout starts.
+                    self.owner.run(move || spawn(self.logout(api, credential)));
                 }
             }
             Status::Busy(_) => {}
