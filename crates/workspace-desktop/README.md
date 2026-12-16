@@ -26,7 +26,9 @@ cargo build --release --locked --manifest-path crates/workspace-servo/Cargo.toml
 
 ### 测试
 
-从仓库根目录运行 `cargo test --locked` 和 `nsh check crates/workspace-desktop`。NSH CLI 0.9.0 的无头测试使用 `nsh test crates/workspace-desktop`。界面测试可能恢复已登录账户。请在隔离的测试环境中运行，使用独立的配置、数据、运行目录和凭据，并阻止测试访问线上服务。Linux 上也请使用独立的 D-Bus 会话。原生验收直接运行构建出的 `workspace`，检查窗口、本机浏览和退出。
+从仓库根目录运行 `cargo test --workspace --locked`。NSH CLI 0.10.0 要求本地 NSH 补丁来自完整的 NSH 源码签出；目前仓库使用单独的 `vendor/nsh-platform-gpui` 补丁，CLI 的 `nsh check` 和 `nsh test` 路径受此限制。
+
+界面测试可能恢复已登录账户。请在隔离的测试环境中运行，使用独立的配置、数据、运行目录和凭据，并阻止测试访问线上服务。Linux 上也请使用独立的 D-Bus 会话。原生验收直接运行构建出的 `workspace`，检查窗口、本机浏览和退出。
 
 ### 账户和设置
 

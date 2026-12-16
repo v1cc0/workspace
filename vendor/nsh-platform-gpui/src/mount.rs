@@ -8,7 +8,7 @@
 use std::{cell::RefCell, rc::Rc};
 
 use nsh_core::{Command, LayoutAnimation, MountItem, NodeId, ROOT_ID, ViewKind};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{surface::Surface, view::NshView};
 
@@ -25,6 +25,14 @@ impl Views {
     /// The view of node `id`.
     pub(crate) fn get(&self, id: NodeId) -> Option<NshView> {
         self.0.borrow().get(&id).cloned()
+    }
+
+    /// The view of node `id`, `None` outer while the tree is borrowed.
+    pub(crate) fn try_get(&self, id: NodeId) -> Option<Option<NshView>> {
+        self.0
+            .try_borrow()
+            .ok()
+            .map(|views| views.get(&id).cloned())
     }
 
     fn insert(&self, id: NodeId, view: NshView) {
@@ -55,6 +63,14 @@ pub(crate) struct Mounter {
     /// selection JS set with it in the batch is stale too (its offsets are
     /// for the text JS had, not for what the user typed since).
     stale_values: Vec<NodeId>,
+    /// Scroll views whose children or sticky list changed in this batch and
+    /// need [`crate::scroll::front_sticky`] once the batch is applied.
+    dirty_sticky: FxHashSet<NodeId>,
+    /// Children queued for bulk removal from the same parent during consecutive
+    /// `Remove` / `Delete` items, flushed in one $O(N)$ pass per parent.
+    pending_unparents: FxHashMap<usize, (NshView, Vec<NshView>)>,
+    /// Insertion order of keys in [`Self::pending_unparents`].
+    pending_unparent_order: Vec<usize>,
 }
 
 impl Mounter {
@@ -67,31 +83,61 @@ impl Mounter {
             layout_animation: None,
             rtl: false,
             stale_values: Vec::new(),
+            dirty_sticky: FxHashSet::default(),
+            pending_unparents: FxHashMap::default(),
+            pending_unparent_order: Vec::new(),
         }
+    }
+
+    fn flush_unparents_for(&mut self, parent_key: usize) {
+        if let Some((parent, children)) = self.pending_unparents.remove(&parent_key) {
+            parent.unparent_children(&children);
+        }
+    }
+
+    fn flush_unparents(&mut self) {
+        if self.pending_unparent_order.is_empty() {
+            return;
+        }
+        let order = std::mem::take(&mut self.pending_unparent_order);
+        for key in order {
+            self.flush_unparents_for(key);
+        }
+        self.pending_unparents.clear();
     }
 
     /// Removes every view but the root.
     pub(crate) fn clear(&mut self) {
-        for child in self.root.child_views() {
-            child.unparent();
-        }
+        self.flush_unparents();
+        let root_children = self.root.child_views();
+        self.root.unparent_children(&root_children);
         let root = self.root.clone();
         for (_, view) in self.views.take() {
             if view != root {
-                view.unparent();
+                view.clear_detached_links();
             }
         }
         self.views.insert(ROOT_ID, root);
         self.layout_animation = None;
+        self.dirty_sticky.clear();
     }
 
     /// The batch is applied.
     pub(crate) fn end_batch(&mut self, surface: &Rc<Surface>) {
+        self.flush_unparents();
+        if !self.dirty_sticky.is_empty() {
+            for id in self.dirty_sticky.drain() {
+                if let Some(view) = self.views.get(id) {
+                    crate::scroll::front_sticky(&view);
+                }
+            }
+        }
         self.layout_animation = None;
         self.stale_values.clear();
         for view in crate::navigation::take_deferred(surface) {
-            self.detach(surface, &view);
+            self.detach_batched(surface, &view);
         }
+        self.flush_unparents();
         crate::navigation::end_batch(surface);
         crate::system::end_batch(surface);
     }
@@ -105,6 +151,9 @@ impl Mounter {
     }
 
     pub(crate) fn apply(&mut self, surface: &Rc<Surface>, item: &MountItem) {
+        if !matches!(item, MountItem::Remove { .. } | MountItem::Delete { .. }) {
+            self.flush_unparents();
+        }
         match item {
             MountItem::Create { id, kind } => {
                 let view = NshView::new(*id, *kind);
@@ -130,7 +179,8 @@ impl Mounter {
                 child,
                 before,
             } => {
-                let (Some(parent), Some(child)) = (&self.get(*parent), &self.get(*child)) else {
+                let parent_id = *parent;
+                let (Some(parent), Some(child)) = (&self.get(parent_id), &self.get(*child)) else {
                     return;
                 };
                 match child.kind() {
@@ -151,20 +201,21 @@ impl Mounter {
                 if parent.kind() == ViewKind::Stack {
                     crate::navigation::stack_changed(surface, parent, Some(child));
                 }
-                if parent.kind() == ViewKind::Scroll {
-                    crate::scroll::child_inserted(parent);
+                if parent.kind() == ViewKind::Scroll && crate::scroll::has_sticky(parent) {
+                    self.dirty_sticky.insert(parent_id);
                 }
             }
             MountItem::Remove { id } => {
-                if let Some(view) = &self.get(*id) {
-                    crate::input::removed(surface, view);
-                    crate::key_focus::detached(surface, view);
-                    crate::text_input::removing(surface, view);
+                if let Some(view) = self.get(*id) {
+                    crate::input::removed(surface, &view);
+                    crate::key_focus::detached(surface, &view);
+                    crate::text_input::removing(surface, &view);
                     crate::file_drop::invalidate(surface, *id);
-                    crate::navigation::removing(surface, view);
+                    crate::navigation::removing(surface, &view);
                     // A removal animation detaches the view when it ends.
-                    if !crate::transition::removing(surface, view, self.layout_animation.as_ref()) {
-                        self.detach(surface, view);
+                    if !crate::transition::removing(surface, &view, self.layout_animation.as_ref())
+                    {
+                        self.detach_batched(surface, &view);
                     }
                 }
             }
@@ -180,7 +231,7 @@ impl Mounter {
                     if !crate::transition::removing(surface, &view, self.layout_animation.as_ref())
                     {
                         crate::transition::deleted(&view);
-                        self.detach(surface, &view);
+                        self.detach_batched(surface, &view);
                     }
                 }
             }
@@ -312,8 +363,10 @@ impl Mounter {
                 }
             }
             MountItem::StickyCells { id, cells } => {
-                if let Some(view) = &self.get(*id) {
-                    crate::scroll::sticky(surface, view, cells.clone());
+                if let Some(view) = &self.get(*id)
+                    && crate::scroll::sticky(surface, view, cells.clone())
+                {
+                    self.dirty_sticky.insert(*id);
                 }
             }
             MountItem::ScrollBehavior { id, behavior } => {
@@ -411,6 +464,40 @@ impl Mounter {
             | MountItem::ComponentPropSlots { .. }
             | MountItem::TreeOrder(_)
             | MountItem::ProjectStates { .. } => {}
+        }
+    }
+
+    /// Queues `view` for batched unparenting from its parent during consecutive
+    /// `Remove` / `Delete` items, flushing immediately for modals, headers, and
+    /// navigation stacks whose handlers inspect sibling order right away.
+    fn detach_batched(&mut self, surface: &Rc<Surface>, view: &NshView) {
+        if crate::navigation::defer_detach(surface, view) {
+            return;
+        }
+        let view_key = view.ptr_id();
+        if self.pending_unparents.contains_key(&view_key) {
+            self.flush_unparents_for(view_key);
+        }
+        if matches!(view.kind(), ViewKind::Modal | ViewKind::HeaderItem) {
+            self.flush_unparents();
+            self.detach(surface, view);
+            return;
+        }
+        let Some(parent) = view.parent_view() else {
+            return;
+        };
+        if parent.kind() == ViewKind::Stack {
+            self.flush_unparents();
+            self.detach(surface, view);
+            return;
+        }
+        let parent_key = parent.ptr_id();
+        if let Some((_, list)) = self.pending_unparents.get_mut(&parent_key) {
+            list.push(view.clone());
+        } else {
+            self.pending_unparent_order.push(parent_key);
+            self.pending_unparents
+                .insert(parent_key, (parent, vec![view.clone()]));
         }
     }
 

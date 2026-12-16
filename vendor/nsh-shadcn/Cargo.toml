@@ -1,0 +1,59 @@
+# Upstream release: https://crates.io/crates/nsh-shadcn/0.1.2
+# Upstream source: https://github.com/caoxing9/nsh-shadcn/tree/52442d68f9b460e1b6367d750f2912f886ff9f77
+# Modified by Workspace contributors for compatibility with NSH 0.10.
+
+[package]
+edition = "2024"
+name = "nsh-shadcn"
+version = "0.1.2"
+build = false
+include = [
+    "/src/**/*.rs",
+    "/Cargo.toml",
+    "/README.md",
+    "/LICENSE",
+    "/DESIGN.md",
+]
+autolib = false
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+description = "shadcn/ui for NSH (Native Shell): the same components and the same look, in Rust, for Rust and TSX apps"
+homepage = "https://caoxing9.github.io/nsh-shadcn/"
+readme = "README.md"
+keywords = [
+    "nsh",
+    "shadcn",
+    "ui",
+    "components",
+    "nshm",
+]
+categories = ["gui"]
+license = "MIT"
+repository = "https://github.com/caoxing9/nsh-shadcn"
+
+[lib]
+name = "nsh_shadcn"
+path = "src/lib.rs"
+
+[dependencies.chrono]
+version = "0.4.45"
+features = ["std"]
+default-features = false
+
+[dependencies.nsh-base]
+version = "0.10.0"
+features = ["plot"]
+default-features = false
+
+[dependencies.nsh-core]
+version = "0.10.0"
+
+[dev-dependencies.nsh-engine]
+version = "0.10.0"
+default-features = false
+
+[dev-dependencies.nsh-testing]
+version = "0.10.0"
+default-features = false

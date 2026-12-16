@@ -290,8 +290,13 @@ pub(crate) fn install<V: gpui::EntityInputHandler>(
             return;
         }
         let hovered = h.is_hovered_at(e.position, window);
-        if s.input_pressed.get() & 1 != 0 && e.pressed_button.is_none() {
-            cancel_press(&s, &e.modifiers);
+        if e.pressed_button.is_none() {
+            if s.input_pressed.get() & 1 != 0 {
+                cancel_press(&s, &e.modifiers);
+            }
+            if s.input_pressed.get() & ((1 << 1) | (1 << 2)) != 0 {
+                crate::input::cancel_aux_standard_buttons(&s);
+            }
         }
         let pressed = s.input_pressed.get() != 0;
         let (x, y) = root_point(&s, e.position);
@@ -369,6 +374,7 @@ pub(crate) fn install<V: gpui::EntityInputHandler>(
         let (dx, dy, precise) = match e.delta {
             ScrollDelta::Pixels(p) => (-f32::from(p.x), -f32::from(p.y), true),
             ScrollDelta::Lines(l) => (-l.x * LINE, -l.y * LINE, false),
+            // Use this window's hitbox; the surface size is for the main window.
             ScrollDelta::Pages(p) => (
                 -p.x * f32::from(h.bounds.size.width),
                 -p.y * f32::from(h.bounds.size.height),
@@ -385,12 +391,12 @@ pub(crate) fn install<V: gpui::EntityInputHandler>(
             time: s.clock(),
         };
         let phase = gesture_phase(e.touch_phase);
-        // NSH has no page unit. Report page steps in points across this surface.
+        // `onWheel` keeps GPUI's unit, pages in points; positive toward the
+        // end, as `dx`.
         let delta = match e.delta {
-            ScrollDelta::Pixels(_) | ScrollDelta::Pages(_) => nsh_core::WheelDelta::Points(nsh_core::geometry::point(
-                nsh_core::Points(dx),
-                nsh_core::Points(dy),
-            )),
+            ScrollDelta::Pixels(_) | ScrollDelta::Pages(_) => nsh_core::WheelDelta::Points(
+                nsh_core::geometry::point(nsh_core::Points(dx), nsh_core::Points(dy)),
+            ),
             ScrollDelta::Lines(l) => {
                 nsh_core::WheelDelta::Lines(nsh_core::geometry::point(-l.x, -l.y))
             }

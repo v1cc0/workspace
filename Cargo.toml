@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/workspace-desktop", "crates/workspace-protocol", "crates/workspace-server"]
-exclude = ["vendor/gpui-fast-windows", "vendor/nsh-platform-gpui", "vendor/xml5ever", "vendor/servo-net"]
+exclude = ["vendor/gpui-fast-windows", "vendor/nsh-platform-gpui", "vendor/nsh-shadcn", "vendor/xml5ever", "vendor/servo-net"]
 
 [workspace.package]
 version = "0.0.2"
@@ -11,9 +11,11 @@ workspace-protocol = { path = "crates/workspace-protocol" }
 turso = { version = "0.9.0-pre.8", default-features = false, features = ["pure-rust-crypto"] }
 
 [patch.crates-io]
-# NSH 0.9.0 predates GPUI Fast 0.1.23's font feature and wheel event APIs.
+# Preserve Workspace's GPUI browser hit testing, layout, and editor behavior.
 nsh-platform-gpui = { path = "vendor/nsh-platform-gpui" }
-# shortcut: ship the Windows frame-wake fix locally until GPUI Fast releases it.
+# shortcut: use the local compatibility patch until nsh-shadcn ships NSH 0.10 support.
+nsh-shadcn = { path = "vendor/nsh-shadcn" }
+# shortcut: ship the Windows startup fixes locally until GPUI Fast releases them.
 gpui-fast-windows = { path = "vendor/gpui-fast-windows" }
 
 [workspace.metadata.project]
