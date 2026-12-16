@@ -1,13 +1,12 @@
-use std::{io::Write, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 
-use nsh_base::{h_resizable, resizable_panel, text_view, text_view::MarkdownOptions, theme};
+use nsh_base::{h_resizable, resizable_panel, theme};
 use nsh_core::{
     LayoutCurve, LayoutTransition,
     element::{
-        AdaptiveColor, ImageSrc, ScrollEvent, Spawned, SubmitBehavior, after_render,
-        announce_for_accessibility, blocking,
+        AdaptiveColor, ImageSrc, SubmitBehavior, after_render, announce_for_accessibility, blocking,
     },
-    file_dialog::{FileFilter, OpenDialog, SaveDialog},
+    file_dialog::{FileFilter, OpenDialog},
     geometry::{Bounds, Points, Size},
     keymap::When,
     prelude::*,
@@ -17,13 +16,19 @@ use nsh_shadcn::{ButtonVariant, IconName, icon};
 
 use super::{
     FAST_MS, Zoom, action_button, active_underline, duration, fast_duration, input_selection_menu,
-    menu_action, notes::NoteAssistant, selection_menu, styled_menu, text_input,
+    menu_action, notes::NoteAssistant, styled_menu, text_input,
 };
 use crate::{
     account::Account,
-    assistant::{self, Action, GeneratedImage, ImageRatio, Message, Pdf, Tab},
-    local_db::{self, Conversation},
-    session::{Error, network},
+    assistant::{self, GeneratedImage, ImageRatio, Pdf, Tab},
+};
+
+mod request;
+mod transcript;
+
+use self::{
+    request::{Requests, SendMode, Turn},
+    transcript::transcript,
 };
 
 const MIN_EDITOR: f32 = 216.0;
@@ -33,8 +38,6 @@ const COMPOSER_LINE: f32 = 20.0;
 const COMPOSER_PAD: f32 = 6.0;
 const COMPOSER_MIN_LINES: f32 = 2.0;
 const COMPOSER_MAX_LINES: f32 = 6.0;
-// shortcut: send the latest 12 completed turns, revisit if longer conversations need a summary.
-const CONTEXT_TURNS: usize = workspace_protocol::model::HISTORY_TURNS;
 
 pub(crate) fn split(
     zoom: Zoom,
@@ -249,121 +252,6 @@ pub(crate) fn split(
         )
 }
 
-#[derive(Clone, PartialEq)]
-struct Turn {
-    prompt: SharedString,
-    reply: SharedString,
-    status: Option<&'static str>,
-    tab: Tab,
-    shared_page: bool,
-    pdf_name: Option<SharedString>,
-    prompt_image: Option<GeneratedImage>,
-    image: Option<GeneratedImage>,
-    proposal: Option<(Action, (u64, u64))>,
-    applied: Option<String>,
-}
-
-#[derive(serde::Serialize, serde::Deserialize)]
-struct TurnText {
-    prompt: String,
-    reply: String,
-    tab: Tab,
-    // Preserve the marker so archived page-sharing turns stay out of model context.
-    shared_page: bool,
-    pdf_name: Option<String>,
-}
-
-impl Turn {
-    fn archive(self) -> Result<Conversation, Error> {
-        let text = TurnText {
-            prompt: self.prompt.to_string(),
-            reply: self.reply.to_string(),
-            tab: self.tab,
-            shared_page: self.shared_page,
-            pdf_name: self.pdf_name.map(|name| name.to_string()),
-        };
-        Ok(Conversation {
-            text: serde_json::to_string(&text).map_err(|_| Error::LocalNotes)?,
-            prompt_png: self.prompt_image.map(|image| image.bytes.to_vec()),
-            reply_png: self.image.map(|image| image.bytes.to_vec()),
-        })
-    }
-
-    fn from_archive(turn: Conversation) -> Result<Self, Error> {
-        let text: TurnText = serde_json::from_str(&turn.text).map_err(|_| Error::LocalNotes)?;
-        let decode = |bytes: Option<Vec<u8>>| {
-            bytes
-                .map(GeneratedImage::from_png)
-                .transpose()
-                .map_err(|_| Error::LocalNotes)
-        };
-        Ok(Self {
-            prompt: text.prompt.into(),
-            reply: text.reply.into(),
-            status: None,
-            tab: text.tab,
-            shared_page: text.shared_page,
-            pdf_name: text.pdf_name.map(Into::into),
-            prompt_image: decode(turn.prompt_png)?,
-            image: decode(turn.reply_png)?,
-            // Old proposals are not valid for the current note.
-            proposal: None,
-            applied: None,
-        })
-    }
-}
-
-fn finish_turn(turns: &mut [Turn], status: Option<&'static str>) -> Option<&'static str> {
-    if let Some(turn) = turns.last_mut() {
-        turn.status = status;
-        Some(status.unwrap_or("回复已完成"))
-    } else {
-        status
-    }
-}
-
-#[test]
-fn missing_turn_does_not_report_completion() {
-    assert_eq!(finish_turn(&mut [], None), None);
-    assert_eq!(
-        finish_turn(&mut [], Some("已停止生成。")),
-        Some("已停止生成。")
-    );
-}
-
-#[test]
-fn restored_turn_keeps_content_without_replaying_actions() {
-    let mut png = std::io::Cursor::new(Vec::new());
-    image::RgbaImage::new(1, 1)
-        .write_to(&mut png, image::ImageFormat::Png)
-        .unwrap();
-    let image = GeneratedImage::from_png(png.into_inner()).unwrap();
-    let turn = Turn {
-        prompt: "请总结".into(),
-        reply: "这是摘要。".into(),
-        status: None,
-        tab: Tab::Notes,
-        shared_page: false,
-        pdf_name: Some("notes.pdf".into()),
-        prompt_image: None,
-        image: Some(image.clone()),
-        proposal: Some((Action::RenderNote {}, (0, 0))),
-        applied: None,
-    };
-    let restored = Turn::from_archive(turn.archive().unwrap()).unwrap();
-    assert_eq!(restored.prompt.as_ref(), "请总结");
-    assert_eq!(restored.reply.as_ref(), "这是摘要。");
-    assert_eq!(restored.pdf_name.as_deref(), Some("notes.pdf"));
-    assert!(restored.image.as_ref() == Some(&image));
-    assert!(restored.proposal.is_none());
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum SendMode {
-    Chat,
-    Image(ImageRatio),
-}
-
 #[derive(Clone, Copy, PartialEq)]
 struct History {
     turns: Signal<Vec<Turn>>,
@@ -372,12 +260,12 @@ struct History {
     error: Signal<Option<&'static str>>,
 }
 
-#[cfg(any(target_os = "linux", target_os = "windows"))]
 #[derive(Clone, Copy, PartialEq)]
 struct Composer {
     draft: Signal<String>,
     pdf: Signal<Option<Pdf>>,
     image: Signal<Option<GeneratedImage>>,
+    picking: Signal<bool>,
     error: Signal<Option<&'static str>>,
 }
 
@@ -546,11 +434,6 @@ fn chat(
     scope: Option<Arc<str>>,
     panel: AssistantPanel,
 ) -> impl IntoElement {
-    let active_tab = move || match browser.get() {
-        #[cfg(any(target_os = "linux", target_os = "windows"))]
-        true => Tab::Browser,
-        _ => Tab::Notes,
-    };
     let chat_owner = Owner::current();
     let toolbar_button_height = move || px((32.0 * zoom.factor()).min(40.0));
     let draft = signal(String::new());
@@ -558,14 +441,15 @@ fn chat(
     let pending_image = signal(None::<GeneratedImage>);
     let picking = signal(false);
     let composer_error = signal(None::<&'static str>);
+    let composer = Composer {
+        draft,
+        pdf,
+        image: pending_image,
+        picking,
+        error: composer_error,
+    };
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     {
-        let composer = Composer {
-            draft,
-            pdf,
-            image: pending_image,
-            error: composer_error,
-        };
         panel.composer.set(Some(composer));
         cleanup(move || {
             if panel.composer.try_get().flatten() == Some(composer) {
@@ -575,23 +459,7 @@ fn chat(
     }
     let turns = signal(Vec::<Turn>::new());
     let loading = signal(scope.is_some());
-    let scope = stored(scope);
     let history_error = signal(None::<&'static str>);
-    let busy = signal(false);
-    let request = stored(None::<Spawned<()>>);
-    let restore_attachment = move || {
-        let Some(turn) = turns.with_untracked(|turns| turns.last().cloned()) else {
-            return;
-        };
-        if let Some(image) = turn.prompt_image {
-            pending_image.set(Some(image));
-        } else if turn.pdf_name.is_none() {
-            return;
-        }
-        if draft.with_untracked(String::is_empty) {
-            draft.set(turn.prompt.to_string());
-        }
-    };
     let thread = element_ref();
     let history = History {
         turns,
@@ -636,478 +504,12 @@ fn chat(
             composer_expanded.set(false);
         }
     });
-    let at_end = signal(true);
-    let follow = move || {
-        if at_end.get_untracked() {
-            after_render(move || thread.scroll_to_end(false));
-        }
-    };
-    if let Some(scope) = scope.get() {
-        effect(move || {
-            let scope = scope.clone();
-            spawn(async move {
-                let result = network(async move {
-                    local_db::open()
-                        .await?
-                        .turns(&scope)
-                        .await
-                        .map_err(|_| Error::LocalNotes)?
-                        .into_iter()
-                        .map(Turn::from_archive)
-                        .collect::<Result<Vec<_>, _>>()
-                })
-                .await;
-                match result {
-                    Ok(history) => turns.set(history),
-                    Err(_) => {
-                        let message = "无法读取本机对话记录。请重开 Workspace 后重试。";
-                        history_error.set(Some(message));
-                        announce_for_accessibility(message);
-                    }
-                }
-                loading.set(false);
-            });
-        });
-    }
-    let finish = move |status: Option<&'static str>| {
-        let mut message = None;
-        turns.update(|turns| message = finish_turn(turns, status));
-        busy.set(false);
-        follow();
-        if let Some(message) = message {
-            announce_for_accessibility(message);
-        } else {
-            log::warn!("Assistant reply finished without a turn");
-        }
-    };
-    let apply = move |index: usize| {
-        let Some((action, target)) = turns.with_untracked(|turns| turns[index].proposal.clone())
-        else {
-            return;
-        };
-        let record = move |message: String| {
-            announce_for_accessibility(message.clone());
-            turns.update(|turns| turns[index].applied = Some(message));
-            follow();
-        };
-        turns.update(|turns| turns[index].proposal = None);
-        record(notes.apply(target, action).into());
-    };
-    let send = move |mode: SendMode| {
-        if busy.get_untracked() || loading.get_untracked() || picking.get_untracked() {
-            return;
-        }
-        let tab = active_tab();
-        let attachment = pdf.get_untracked();
-        let prompt_image = pending_image.get_untracked();
-        if attachment.is_some()
-            && (mode != SendMode::Chat || tab != Tab::Notes || prompt_image.is_some())
-        {
-            return;
-        }
-        let mut prompt = draft.with_untracked(|value| value.trim().to_owned());
-        if prompt.is_empty() {
-            if matches!(mode, SendMode::Image(_))
-                || (attachment.is_none() && prompt_image.is_none())
-            {
-                return;
-            }
-            prompt = if prompt_image.is_some() {
-                "请查看这张图片。".into()
-            } else {
-                "请用 Markdown 总结这份 PDF。".into()
-            };
-        }
-        let session = account.assistant_session();
-        let target = notes.target();
-        let history = turns.with_untracked(|turns| {
-            let mut history: Vec<_> = turns
-                .iter()
-                .rev()
-                .filter(|turn| {
-                    turn.tab == tab
-                        && turn.status.is_none()
-                        && !turn.shared_page
-                        && turn.pdf_name.is_none()
-                        && turn.prompt_image.is_none()
-                        && !turn.reply.is_empty()
-                })
-                .take(CONTEXT_TURNS)
-                .cloned()
-                .collect();
-            history.reverse();
-            history
-        });
-        turns.update(|turns| {
-            turns.push(Turn {
-                prompt: prompt.clone().into(),
-                reply: SharedString::default(),
-                status: Some(match mode {
-                    SendMode::Image(_) if prompt_image.is_some() => "正在修改图片…",
-                    SendMode::Image(_) => "正在生成图片…",
-                    _ if attachment.is_some() => "正在总结 PDF…",
-                    _ => "正在等待回复…",
-                }),
-                tab,
-                shared_page: false,
-                pdf_name: attachment.as_ref().map(|pdf| pdf.name.clone().into()),
-                image: None,
-                prompt_image: prompt_image.clone(),
-                proposal: None,
-                applied: None,
-            })
-        });
-        draft.set(String::new());
-        if prompt_image.is_some() {
-            pending_image.set(None);
-        }
-        composer_error.set(None);
-        busy.set(true);
-        at_end.set(true);
-        follow();
-        let scope = scope.get();
-        let task = async move {
-            let complete = async || {
-                if let Some(scope) = scope.clone()
-                    && let Some(turn) = turns.with_untracked(|turns| turns.last().cloned())
-                {
-                    let result = network(async move {
-                        local_db::open()
-                            .await?
-                            .append_turn(&scope, turn.archive()?)
-                            .await
-                            .map_err(|_| Error::LocalNotes)
-                    })
-                    .await;
-                    if result.is_err() {
-                        let message =
-                            "这条对话未能保存到本机。关闭 Workspace 前请复制需要保留的内容。";
-                        history_error.set(Some(message));
-                        announce_for_accessibility(message);
-                    }
-                }
-                finish(None);
-            };
-            let Some((api, token)) = session else {
-                restore_attachment();
-                if matches!(mode, SendMode::Image(_)) && draft.with_untracked(String::is_empty) {
-                    draft.set(prompt);
-                }
-                finish(Some(assistant::Error::SignIn.message()));
-                return;
-            };
-            if let SendMode::Image(ratio) = mode {
-                let request_prompt = prompt.clone();
-                let result = crate::session::network(async move {
-                    Ok(assistant::generate(
-                        (&api, &token),
-                        &request_prompt,
-                        ratio,
-                        prompt_image.as_ref(),
-                    )
-                    .await)
-                })
-                .await
-                .unwrap_or(Err(assistant::Error::Network));
-                match result {
-                    Ok(image) => {
-                        turns.update(|turns| {
-                            if let Some(turn) = turns.last_mut() {
-                                turn.image = Some(image);
-                            }
-                        });
-                        complete().await;
-                    }
-                    Err(error) => {
-                        restore_attachment();
-                        if draft.with_untracked(String::is_empty) {
-                            draft.set(prompt);
-                        }
-                        finish(Some(error.message()));
-                    }
-                }
-                return;
-            }
-            let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(32);
-            let is_pdf = attachment.is_some();
-            let request_prompt = prompt.clone();
-            let network = crate::session::network(async move {
-                let mut messages = Vec::with_capacity(history.len() * 2 + 1);
-                for turn in &history {
-                    messages.push(Message {
-                        role: assistant::Role::User,
-                        content: &turn.prompt,
-                        image: None,
-                    });
-                    messages.push(Message {
-                        role: assistant::Role::Assistant,
-                        content: turn.reply.as_ref(),
-                        image: None,
-                    });
-                }
-                messages.push(Message {
-                    role: assistant::Role::User,
-                    content: &request_prompt,
-                    image: prompt_image.as_ref(),
-                });
-                Ok(
-                    assistant::stream((&api, &token), tab, &messages, attachment.as_ref(), tx)
-                        .await,
-                )
-            });
-            let receive = async {
-                let mut reply = String::new();
-                while let Some(delta) = rx.recv().await {
-                    reply.push_str(&delta);
-                    while let Ok(delta) = rx.try_recv() {
-                        reply.push_str(&delta);
-                    }
-                    turns.update(|turns| {
-                        if let Some(turn) = turns.last_mut() {
-                            turn.reply = SharedString::from(reply.clone());
-                            turn.status = None;
-                        }
-                    });
-                    follow();
-                }
-            };
-            let (result, ()) = tokio::join!(network, receive);
-            match result.unwrap_or(Err(assistant::Error::Network)) {
-                Ok(action) => {
-                    let Some(index) = turns.with_untracked(|turns| turns.len().checked_sub(1))
-                    else {
-                        finish(None);
-                        return;
-                    };
-                    if is_pdf {
-                        pdf.set(None);
-                        turns.update(|turns| {
-                            let turn = &mut turns[index];
-                            turn.proposal = Some((
-                                Action::WriteNote {
-                                    markdown: turn.reply.to_string(),
-                                    replace: false,
-                                    preview: false,
-                                },
-                                target,
-                            ));
-                        });
-                    } else if let Some(action) = action.filter(|_| tab == Tab::Notes) {
-                        let needs_confirmation = match action {
-                            Action::WriteNote { replace, .. } => replace,
-                            _ => false,
-                        };
-                        turns.update(|turns| turns[index].proposal = Some((action, target)));
-                        if !needs_confirmation && active_tab() == tab {
-                            apply(index);
-                        }
-                    }
-                    complete().await;
-                }
-                Err(error) => {
-                    restore_attachment();
-                    finish(Some(error.message()));
-                }
-            }
-        };
-        request.replace(Some(chat_owner.run(move || spawn(task))));
-    };
-    let row = move |at: Position| {
-        let turn = computed(move || turns.with(|turns| turns.get(at.index()).cloned()));
-        let question_selection = signal(String::new());
-        let response_selection = signal(SharedString::default());
-        view()
-            .gap(zoom.size(6.0))
-            .px(zoom.size(8.0))
-            .py(zoom.size(6.0))
-            .child(
-                view().items_end().child(
-                    selection_menu(
-                        zoom,
-                        text(move || {
-                            turn.with(|turn| {
-                                turn.as_ref().map(|t| t.prompt.clone()).unwrap_or_default()
-                            })
-                        })
-                        .test_id("assistant-question")
-                        .label("你的消息")
-                        .selectable(true)
-                        .on_text_selection_change(
-                            move |event: &nsh_core::element::TextSelectionEvent| {
-                                question_selection.set(event.text.clone())
-                            },
-                        )
-                        .text_size(zoom.size(14.0))
-                        .bg(move || theme().muted)
-                        .rounded(move || px(theme().radius.0 * zoom.factor()))
-                        .px(zoom.size(12.0))
-                        .py(zoom.size(8.0)),
-                        move || question_selection.get_untracked(),
-                        notes,
-                    )
-                    .max_w(relative(0.9)),
-                ),
-            )
-            .child(when(
-                move || turn.with(|turn| turn.as_ref().is_some_and(|t| !t.reply.is_empty())),
-                move || {
-                    selection_menu(
-                        zoom,
-                        text_view()
-                            .test_id("assistant-response")
-                            .markdown(move || {
-                                turn.with(|turn| turn.as_ref().map(|t| t.reply.clone()))
-                            })
-                            .options(MarkdownOptions {
-                                streaming: true,
-                                ..Default::default()
-                            })
-                            .selectable(true)
-                            .on_selection_change(
-                                move |event: &nsh_base::text_view::TextViewSelectionEvent| {
-                                    response_selection.set(event.text.clone())
-                                },
-                            )
-                            .render_image(|_: &_| text("[图片未加载]"))
-                            .text_size(zoom.size(14.0))
-                            .text_color(move || theme().foreground),
-                        move || response_selection.get_untracked().to_string(),
-                        notes,
-                    )
-                    .self_start()
-                    .max_w(relative(2.0 / 3.0))
-                    .bg(move || theme().muted)
-                    .rounded(move || px(theme().radius.0 * zoom.factor()))
-                    .px(zoom.size(12.0))
-                    .py(zoom.size(8.0))
-                },
-            ))
-            .child(when(
-                move || turn.with(|turn| turn.as_ref().is_some_and(|t| t.status.is_some())),
-                move || {
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap(zoom.size(4.0))
-                        .text_color(move || theme().muted_foreground)
-                        .child(when(
-                            move || busy.get() && turns.with(|turns| at.index() + 1 == turns.len()),
-                            move || {
-                                icon(IconName::LoaderCircle)
-                                    .size(zoom.size(14.0))
-                                    .style_when(
-                                        move || expanded.get() && !reduce_motion(),
-                                        |s| s.animate_spin(),
-                                    )
-                            },
-                        ))
-                        .child(
-                            text(move || {
-                                turn.with(|turn| {
-                                    turn.as_ref().and_then(|t| t.status).unwrap_or_default()
-                                })
-                            })
-                            .test_id("assistant-status")
-                            .text_size(zoom.size(13.0)),
-                        )
-                },
-            ))
-            .child(when(
-                move || turn.with(|turn| turn.as_ref().is_some_and(|t| t.pdf_name.is_some())),
-                move || {
-                    text(move || {
-                        turn.with(|turn| {
-                            turn.as_ref()
-                                .and_then(|t| t.pdf_name.clone())
-                                .unwrap_or_default()
-                        })
-                    })
-                    .text_size(zoom.size(12.0))
-                    .text_color(move || theme().muted_foreground)
-                },
-            ))
-            .child(when(
-                move || turn.with(|turn| turn.as_ref().is_some_and(|t| t.image.is_some())),
-                move || {
-                    turn.get_untracked().and_then(|t| t.image).map(|result| {
-                        generated_image(
-                            result,
-                            zoom,
-                            chat_owner,
-                            notes,
-                            pending_image,
-                            input,
-                            move || busy.get() || picking.get() || pdf.with(Option::is_some),
-                        )
-                    })
-                },
-            ))
-            .child(when(
-                move || turn.with(|turn| turn.as_ref().is_some_and(|t| t.shared_page)),
-                move || {
-                    text("本条附带网页文字")
-                        .text_size(zoom.size(12.0))
-                        .text_color(move || theme().muted_foreground)
-                },
-            ))
-            .child(when(
-                move || turn.with(|turn| turn.as_ref().is_some_and(|t| t.proposal.is_some())),
-                move || {
-                    let proposal = turn.get_untracked().and_then(|t| t.proposal);
-                    let Some((action, _)) = proposal else {
-                        return view().into_element();
-                    };
-                    let (label, detail) = match action {
-                        Action::WriteNote {
-                            markdown, replace, ..
-                        } => (
-                            if replace {
-                                "替换笔记正文"
-                            } else {
-                                "追加到笔记"
-                            },
-                            markdown,
-                        ),
-                        Action::RenderNote {} => ("打开笔记预览", String::new()),
-                    };
-                    let show_detail =
-                        turn.with_untracked(|t| t.as_ref().is_some_and(|t| t.pdf_name.is_none()));
-                    view()
-                        .gap(zoom.size(8.0))
-                        .p(zoom.size(8.0))
-                        .border_1()
-                        .border_color(move || theme().border)
-                        .rounded(move || px(theme().radius.0 * zoom.factor()))
-                        .child(
-                            (show_detail && !detail.is_empty())
-                                .then(|| text(detail).selectable(true).text_size(zoom.size(13.0))),
-                        )
-                        .child(view().items_start().child(action_button(
-                            zoom,
-                            "assistant-apply",
-                            move || label,
-                            ButtonVariant::Secondary,
-                            move || busy.get() || active_tab() != Tab::Notes,
-                            move || apply(at.index()),
-                        )))
-                        .into_element()
-                },
-            ))
-            .child(when(
-                move || turn.with(|turn| turn.as_ref().is_some_and(|t| t.applied.is_some())),
-                move || {
-                    text(move || {
-                        turn.with(|turn| {
-                            turn.as_ref()
-                                .and_then(|t| t.applied.clone())
-                                .unwrap_or_default()
-                        })
-                    })
-                    .text_size(zoom.size(13.0))
-                    .text_color(move || theme().muted_foreground)
-                },
-            ))
-    };
+    let requests = Requests::new(
+        account, scope, browser, notes, chat_owner, history, composer,
+    );
+    requests.load_history();
+    let busy = requests.busy;
+    let active_tab = move || requests.active_tab();
     view()
         .test_id("assistant-panel")
         .flex_1()
@@ -1115,25 +517,7 @@ fn chat(
         .min_w_0()
         .pl(zoom.size(12.0))
         .group()
-        .child(
-            list(move || turns.with(Vec::len), row)
-                .estimated_item_size(px(124.0))
-                .follow_end(px(32.0))
-                .test_id("assistant-thread")
-                .label("助手对话")
-                .focusable(true)
-                .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
-                .element_ref(&thread)
-                .on_scroll(move |event: &ScrollEvent| {
-                    at_end.set(
-                        event.content_size.height.0
-                            <= event.offset.y.0 + event.size.height.0 + 32.0,
-                    );
-                })
-                .min_h_0()
-                .flex_1()
-                .style_when(composer_open, |s| s.invisible().flex_grow(0.0)),
-        )
+        .child(transcript(zoom, expanded, requests, input, composer_open))
         // Release space only when the transcript has no visible rows left.
         .child(
             view()
@@ -1243,7 +627,7 @@ fn chat(
                         .on_change(move |value: &str| draft.set(value.to_owned()))
                         .multiline(true)
                         .submit_behavior(SubmitBehavior::Submit)
-                        .on_submit(move |_: &str| send(SendMode::Chat))
+                        .on_submit(move |_: &str| requests.send(SendMode::Chat))
                         .max_length(assistant::PROMPT_LIMIT)
                         .bg(move || theme().background)
                         .p(zoom.size(COMPOSER_PAD))
@@ -1327,7 +711,7 @@ fn chat(
                                 )
                                 .children(ImageRatio::ALL.into_iter().map(|ratio| {
                                     menu_action(zoom, image_ratio_id(ratio), move || ratio.label(), disabled, move || {
-                                        send(SendMode::Image(ratio));
+                                        requests.send(SendMode::Image(ratio));
                                         input.focus();
                                     })
                                 }))
@@ -1344,13 +728,9 @@ fn chat(
                             }),
                             move || {
                                 if busy.get_untracked() {
-                                    if let Some(task) = request.replace(None) {
-                                        task.cancel();
-                                    }
-                                    restore_attachment();
-                                    finish(Some("已停止生成。"));
+                                    requests.stop();
                                 } else {
-                                    send(SendMode::Chat);
+                                    requests.send(SendMode::Chat);
                                 }
                                 input.focus();
                             },
@@ -1372,168 +752,4 @@ fn image_ratio_id(ratio: ImageRatio) -> &'static str {
         ImageRatio::PortraitNineSixteen => "assistant-image-ratio-9-16",
         ImageRatio::PortraitTenSixteen => "assistant-image-ratio-10-16",
     }
-}
-
-fn generated_image(
-    result: GeneratedImage,
-    zoom: Zoom,
-    owner: Owner,
-    notes: NoteAssistant,
-    pending_image: Signal<Option<GeneratedImage>>,
-    input: ElementRef,
-    attachment_disabled: impl Fn() -> bool + Copy + 'static,
-) -> impl IntoElement {
-    let size = Size::new(px(result.width as f32), px(result.height as f32));
-    let src = ImageSrc::from(result.data_uri()).size(size);
-    let saved = signal(None::<&'static str>);
-    let saving = signal(false);
-    let note_image = result.clone();
-    let chat_image = result.clone();
-    let image_for_open = result.clone();
-    let open_image = result.clone();
-    let actions = view().flex_row().flex_wrap().gap(zoom.size(4.0));
-    let preview = image(src)
-        .test_id("assistant-generated-image")
-        .label("助手生成的图片")
-        .w_full()
-        .aspect_ratio(size.width.0 / size.height.0)
-        .on_press(move |event: &PressEvent| {
-            if event.clicks >= 2 {
-                open_system_image(image_for_open.clone(), owner, saved);
-            }
-        });
-    let actions = actions
-        .child(action_button(
-            zoom,
-            "assistant-open-image",
-            || "打开图片",
-            ButtonVariant::Secondary,
-            || false,
-            move || open_system_image(open_image.clone(), owner, saved),
-        ))
-        .child(action_button(
-            zoom,
-            "assistant-image-to-note",
-            || "追加到笔记",
-            ButtonVariant::Secondary,
-            || false,
-            move || {
-                let image = note_image.clone();
-                let target = notes.target();
-                let budget = notes.append_budget();
-                owner.run(move || {
-                    spawn(async move {
-                        let message = match blocking(move || image.note_markdown(budget)).await {
-                            Ok(Some(markdown)) => notes.apply(
-                                target,
-                                Action::WriteNote {
-                                    markdown,
-                                    replace: false,
-                                    preview: true,
-                                },
-                            ),
-                            _ => "图片无法嵌入笔记。请检查剩余空间，或保存 PNG。",
-                        };
-                        saved.try_set(Some(message));
-                        announce_for_accessibility(message);
-                    });
-                });
-            },
-        ))
-        .child(action_button(
-            zoom,
-            "assistant-image-to-chat",
-            || "插入到聊天",
-            ButtonVariant::Secondary,
-            move || attachment_disabled() || pending_image.with(Option::is_some),
-            move || {
-                pending_image.set(Some(chat_image.clone()));
-                input.focus();
-                saved.set(Some(
-                    "图片已加到草稿；可发送给助手，也可用「生成图片」修改它。",
-                ));
-            },
-        ))
-        .child(action_button(
-            zoom,
-            "assistant-save-image",
-            || "保存 PNG",
-            ButtonVariant::Secondary,
-            move || saving.get(),
-            move || {
-                let bytes = result.bytes.clone();
-                saving.set(true);
-                owner.run(move || {
-                    spawn(async move {
-                        let dialog = SaveDialog::new()
-                            .file_name("生成图片.png")
-                            .filter(FileFilter::new("PNG", ["png"]));
-                        let message = match pick_save_path(dialog).await {
-                            Ok(Some(path)) => {
-                                let result = blocking(move || -> std::io::Result<()> {
-                                    let dir =
-                                        path.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
-                                    let mut file = tempfile::NamedTempFile::new_in(dir)?;
-                                    file.write_all(&bytes)?;
-                                    file.as_file().sync_all()?;
-                                    file.persist_noclobber(path).map_err(|error| error.error)?;
-                                    Ok(())
-                                })
-                                .await;
-                                match result {
-                                    Ok(Ok(())) => Some("已保存 PNG。"),
-                                    Ok(Err(error))
-                                        if error.kind() == std::io::ErrorKind::AlreadyExists =>
-                                    {
-                                        Some("文件已存在。请另选文件名。")
-                                    }
-                                    _ => Some("无法保存 PNG。"),
-                                }
-                            }
-                            Ok(None) => None,
-                            Err(_) => Some("无法打开保存对话框。"),
-                        };
-                        saved.try_set(message);
-                        saving.try_set(false);
-                        if let Some(message) = message {
-                            announce_for_accessibility(message);
-                        }
-                    });
-                });
-            },
-        ));
-    view()
-        .items_start()
-        .gap(zoom.size(6.0))
-        // Cap the parent width so the list measures the image at its displayed aspect ratio.
-        .child(
-            view()
-                .w(zoom.size(480.0))
-                .max_w(relative(1.0))
-                .child(preview),
-        )
-        .child(actions)
-        .child(when(
-            move || saved.get().is_some(),
-            move || text(move || saved.get().unwrap_or_default()).text_size(zoom.size(12.0)),
-        ))
-}
-
-fn open_system_image(image: GeneratedImage, owner: Owner, status: Signal<Option<&'static str>>) {
-    owner.run(move || {
-        spawn(async move {
-            let retained = image.clone();
-            let path = blocking(move || image.materialize()).await;
-            let message = match path {
-                Ok(Ok(path)) => match open_path(path).await {
-                    Ok(()) => "已在系统图片查看器中打开。",
-                    Err(_) => "无法打开图片查看器。",
-                },
-                _ => "无法准备图片文件。",
-            };
-            drop(retained);
-            status.try_set(Some(message));
-            announce_for_accessibility(message);
-        });
-    });
 }
