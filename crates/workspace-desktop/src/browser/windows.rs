@@ -219,8 +219,13 @@ pub(super) struct Listener {
     security: Vec<u16>,
 }
 
+enum PipeInstance {
+    First,
+    Subsequent,
+}
+
 impl Listener {
-    fn create(&self, first: bool) -> io::Result<NamedPipeServer> {
+    fn create(&self, instance: PipeInstance) -> io::Result<NamedPipeServer> {
         let mut attrs = SECURITY_ATTRIBUTES {
             nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
             ..Default::default()
@@ -234,7 +239,7 @@ impl Listener {
                 null_mut(),
             ))?;
             let pipe = ServerOptions::new()
-                .first_pipe_instance(first)
+                .first_pipe_instance(matches!(instance, PipeInstance::First))
                 .reject_remote_clients(true)
                 .create_with_security_attributes_raw(&self.path, (&raw mut attrs).cast());
             LocalFree(attrs.lpSecurityDescriptor);
@@ -243,7 +248,7 @@ impl Listener {
     }
 
     pub(super) fn bind(self) -> io::Result<Bound> {
-        Ok(Bound(self.create(true)?, self))
+        Ok(Bound(self.create(PipeInstance::First)?, self))
     }
 }
 
@@ -251,7 +256,7 @@ pub(super) struct Bound(NamedPipeServer, Listener);
 impl Bound {
     pub(super) async fn accept(&mut self) -> io::Result<(NamedPipeServer, ())> {
         self.0.connect().await?;
-        let next = self.1.create(false)?;
+        let next = self.1.create(PipeInstance::Subsequent)?;
         Ok((std::mem::replace(&mut self.0, next), ()))
     }
 }
