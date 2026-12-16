@@ -10,7 +10,7 @@ use crate::{
     tunnel, ui,
 };
 
-#[derive(Clone, PartialEq)]
+#[derive(PartialEq)]
 enum Status {
     Busy(&'static str),
     Waiting,
@@ -103,7 +103,6 @@ impl Status {
     }
 }
 
-#[derive(Clone)]
 struct Credential {
     token: String,
     saved: bool,
@@ -142,27 +141,26 @@ pub(crate) fn account_control(
         spawn(async move {
             match restore_api.restore().await {
                 Ok(Some(token)) => {
-                    let credential = Credential {
+                    account.credential.replace(Some(Credential {
                         token: token.clone(),
                         saved: true,
-                    };
-                    account.credential.replace(Some(credential.clone()));
-                    account.verify(restore_api.clone(), credential).await;
-                    if matches!(status.get_untracked(), Status::Unverified(None)) {
-                        let lookup = token.clone();
-                        let profile = network(async move { restore_api.remembered(&lookup).await })
-                            .await
-                            .ok()
-                            .flatten();
-                        if matches!(status.get_untracked(), Status::Unverified(None))
-                            && account.credential.with(|credential| {
-                                credential
-                                    .as_ref()
-                                    .is_some_and(|entry| entry.token == token)
-                            })
-                        {
-                            status.set(Status::Unverified(profile));
-                        }
+                    }));
+                    account.verify(restore_api.clone(), &token).await;
+                    if status.with_untracked(|status| matches!(status, Status::Unverified(None)))
+                        && let Ok(Some((token, profile))) = network(async move {
+                            let profile = restore_api.remembered(&token).await?;
+                            Ok(profile.map(|profile| (token, profile)))
+                        })
+                        .await
+                        && status
+                            .with_untracked(|status| matches!(status, Status::Unverified(None)))
+                        && account.credential.with(|credential| {
+                            credential
+                                .as_ref()
+                                .is_some_and(|entry| entry.token == token)
+                        })
+                    {
+                        status.set(Status::Unverified(Some(profile)));
                     }
                 }
                 result => {
@@ -174,18 +172,17 @@ pub(crate) fn account_control(
         let verifying = stored(false);
         set_interval(Duration::from_secs(60), move || {
             if verifying.get()
-                || !matches!(
-                    status.get_untracked(),
-                    Status::SignedIn(..) | Status::Unverified(_)
-                )
+                || !status.with_untracked(|status| {
+                    matches!(status, Status::SignedIn(..) | Status::Unverified(_))
+                })
             {
                 return;
             }
-            if let Some(credential) = account.credential.get() {
+            if let Some(token) = account.session_token() {
                 verifying.replace(true);
                 let api = api.clone();
                 spawn(async move {
-                    account.verify(api, credential).await;
+                    account.verify(api, &token).await;
                     verifying.replace(false);
                 });
             }
@@ -193,7 +190,7 @@ pub(crate) fn account_control(
     }
 
     cleanup(|| tunnel::install(None));
-    effect(move || announce_for_accessibility(status.get().text()));
+    effect(move || announce_for_accessibility(status.with(Status::text)));
 
     let control = view()
         .flex_shrink_0()
@@ -201,10 +198,11 @@ pub(crate) fn account_control(
             ui::action_button(
                 zoom,
                 "account-action",
-                move || status.get().action(),
+                move || status.with(Status::action),
                 ButtonVariant::Secondary,
                 move || {
-                    matches!(status.get(), Status::Busy(_)) || account.api.with(|api| api.is_err())
+                    status.with(|status| matches!(status, Status::Busy(_)))
+                        || account.api.with(|api| api.is_err())
                 },
                 move || account.press(),
             )
@@ -218,15 +216,17 @@ pub(crate) fn account_control(
             move || {
                 ui::account_menu(
                     zoom,
-                    move || match status.get() {
-                        Status::SignedIn(profile, _) | Status::Unverified(Some(profile)) => {
-                            format!("GitHub · @{}", profile.login)
-                        }
-                        _ => "GitHub 账户".into(),
+                    move || {
+                        status.with(|status| match status {
+                            Status::SignedIn(profile, _) | Status::Unverified(Some(profile)) => {
+                                format!("GitHub · @{}", profile.login)
+                            }
+                            _ => "GitHub 账户".into(),
+                        })
                     },
-                    move || status.get().action(),
+                    move || status.with(Status::action),
                     move || account.press(),
-                    move || matches!(status.get(), Status::SignedIn(_, false)),
+                    move || status.with(|status| matches!(status, Status::SignedIn(_, false))),
                     move || account.saving.get(),
                     move || account.retry_save(),
                 )
@@ -264,7 +264,8 @@ impl Account {
     }
 
     pub fn conversation_scope(self) -> Option<String> {
-        Some(self.api.get().ok()?.notes_scope(self.local_user()?))
+        self.api
+            .with(|api| Some(api.as_ref().ok()?.notes_scope(self.local_user()?)))
     }
 
     pub fn local_api(self, user: i64) -> Option<Api> {
@@ -275,15 +276,20 @@ impl Account {
 
     pub fn assistant_session(self) -> Option<(Api, String)> {
         self.local_user()?;
-        Some((self.api.get().ok()?, self.credential.get()?.token))
+        Some((self.api.get().ok()?, self.session_token()?))
     }
 
     pub fn notes_session(self) -> Option<(i64, Api, String)> {
         Some((
             self.notes_user()?,
             self.api.get().ok()?,
-            self.credential.get()?.token,
+            self.session_token()?,
         ))
+    }
+
+    fn session_token(self) -> Option<String> {
+        self.credential
+            .with(|credential| credential.as_ref().map(|entry| entry.token.clone()))
     }
 
     fn press(self) {
@@ -291,7 +297,7 @@ impl Account {
             return;
         }
         let Ok(api) = self.api.get() else { return };
-        match self.status.get_untracked() {
+        self.status.with_untracked(|status| match status {
             Status::Waiting => {
                 if let Some(task) = self.login_task.replace(None) {
                     task.cancel();
@@ -316,32 +322,36 @@ impl Account {
                 }
             }
             Status::Busy(_) => {}
-        }
+        });
     }
 
     async fn login(self, api: Api) -> Result<(), Error> {
-        let worker = api.clone();
-        let (flow, verifier) = network(async move { worker.start().await }).await?;
+        let (api, (flow, verifier)) = network(async move {
+            let flow = api.start().await?;
+            Ok((api, flow))
+        })
+        .await?;
         let deadline = Instant::now() + Duration::from_secs(flow.expires_in);
         if !open_url(flow.login_url.as_str()).await {
             return Err(Error::Browser);
         }
-        let worker = api.clone();
-        let session =
-            network(async move { worker.wait_for_session(&flow, &verifier, deadline).await })
-                .await?;
-        let token = session.token;
+        let (api, token) = network(async move {
+            let session = api.wait_for_session(&flow, &verifier, deadline).await?;
+            Ok((api, session.token))
+        })
+        .await?;
         self.status.set(Status::Busy("正在确认 GitHub 账号…"));
-        let worker = api.clone();
-        let candidate = token.clone();
-        let (profile, transport) =
-            network(async move { worker.verify_user(&candidate).await }).await?;
+        let (api, token, (profile, transport)) = network(async move {
+            let verified = api.verify_user(&token).await?;
+            Ok((api, token, verified))
+        })
+        .await?;
         self.status
             .set(Status::Busy("正在保存登录。如系统要求，请解锁钥匙串。"));
         let save_result = api.save(token.clone()).await;
         let saved = save_result.is_ok();
         self.vault_error.set(save_result.err());
-        self.open_tunnel(api.clone(), profile.clone(), token.clone(), transport);
+        self.open_tunnel(api, &profile, &token, transport);
         self.credential.replace(Some(Credential { token, saved }));
         self.status.set(Status::SignedIn(profile, saved));
         Ok(())
@@ -351,44 +361,54 @@ impl Account {
         if self.saving.get_untracked() {
             return;
         }
-        let (Ok(api), Some(mut credential), Status::SignedIn(login, false)) = (
-            self.api.get(),
-            self.credential.get(),
-            self.status.get_untracked(),
-        ) else {
+        let Some(login) = self.status.with_untracked(|status| match status {
+            Status::SignedIn(login, false) => Some(login.clone()),
+            _ => None,
+        }) else {
+            return;
+        };
+        let (Ok(api), Some(token)) = (self.api.get(), self.session_token()) else {
             return;
         };
         self.saving.set(true);
         spawn(async move {
-            let result = api.save(credential.token.clone()).await;
-            credential.saved = result.is_ok();
-            let saved = credential.saved;
-            self.credential.replace(Some(credential));
+            let result = api.save(token).await;
+            let saved = result.is_ok();
+            // The saving flag blocks logout and verification from changing the credential.
+            self.credential.with(|credential| {
+                if let Some(credential) = credential {
+                    credential.saved = saved;
+                }
+            });
             self.vault_error.set(result.err());
             self.status.set(Status::SignedIn(login, saved));
             self.saving.set(false);
         });
     }
 
-    async fn verify(self, api: Api, credential: Credential) {
+    async fn verify(self, api: Api, token: &str) {
         let worker = api.clone();
-        let token = credential.token.clone();
-        let result = network(async move { worker.verify_user(&token).await }).await;
-        let Some(credential) = self
-            .credential
-            .get()
-            .filter(|current| current.token == credential.token)
-        else {
+        let candidate = token.to_owned();
+        let result = network(async move { worker.verify_user(&candidate).await }).await;
+        let Some(saved) = self.credential.with(|credential| {
+            credential
+                .as_ref()
+                .filter(|entry| entry.token == token)
+                .map(|entry| entry.saved)
+        }) else {
             return;
         };
-        if self.saving.get_untracked() || matches!(self.status.get_untracked(), Status::RetryLogout)
+        if self.saving.get_untracked()
+            || self
+                .status
+                .with_untracked(|status| matches!(status, Status::RetryLogout))
         {
             return;
         }
         match result {
             Ok((profile, transport)) => {
-                self.open_tunnel(api, profile.clone(), credential.token, transport);
-                self.status.set(Status::SignedIn(profile, credential.saved));
+                self.open_tunnel(api, &profile, token, transport);
+                self.status.set(Status::SignedIn(profile, saved));
             }
             Err(Error::Unauthorized) => {
                 self.credential.replace(None);
@@ -400,11 +420,7 @@ impl Account {
                     Ok(())
                 })
                 .await;
-                let result = if credential.saved {
-                    api.forget().await
-                } else {
-                    Ok(())
-                };
+                let result = if saved { api.forget().await } else { Ok(()) };
                 self.vault_error.set(result.err());
                 self.status.set(Status::Failed(if result.is_ok() {
                     Error::Expired.message()
@@ -417,12 +433,13 @@ impl Account {
                 if error != Error::Unavailable {
                     self.close_tunnel();
                 }
-                let profile = match self.status.get_untracked() {
-                    Status::SignedIn(profile, _) => Some(profile),
-                    Status::Unverified(profile) => profile,
-                    _ => None,
-                };
-                self.status.set(Status::Unverified(profile));
+                self.status.with_untracked(|status| match status {
+                    Status::SignedIn(profile, _) => {
+                        self.status.set(Status::Unverified(Some(profile.clone())));
+                    }
+                    Status::Unverified(_) => {}
+                    _ => self.status.set(Status::Unverified(None)),
+                });
             }
         }
     }
@@ -430,16 +447,18 @@ impl Account {
     fn open_tunnel(
         self,
         api: Api,
-        profile: Profile,
-        token: String,
+        profile: &Profile,
+        token: &str,
         transport: Option<TunnelConfig>,
     ) {
-        if !tunnel::matches_session(&token, transport.as_ref()) {
+        if !tunnel::matches_session(token, transport.as_ref()) {
             self.close_tunnel();
         }
         if self.tunnel_task.with(|task| task.is_some()) {
             return;
         }
+        let profile = profile.clone();
+        let token = token.to_owned();
         let task = spawn(async move {
             match network(async move {
                 api.remember(&token, &profile).await?;
