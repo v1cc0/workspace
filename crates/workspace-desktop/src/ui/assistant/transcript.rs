@@ -1,4 +1,4 @@
-use std::io::Write;
+use std::{io::Write, sync::Arc};
 
 use nsh_base::{text_view, text_view::MarkdownOptions, theme};
 use nsh_core::{
@@ -179,26 +179,30 @@ pub(super) fn transcript(
             .child(when(
                 move || turn.with(|turn| turn.as_ref().is_some_and(|t| t.proposal.is_some())),
                 move || {
-                    let proposal =
-                        turn.with_untracked(|turn| turn.as_ref().and_then(|t| t.proposal.clone()));
-                    let Some((action, _)) = proposal else {
+                    let proposal = turn.with_untracked(|turn| {
+                        let turn = turn.as_ref()?;
+                        let (action, _) = turn.proposal.as_ref()?;
+                        Some(match action {
+                            Action::WriteNote {
+                                markdown, replace, ..
+                            } => {
+                                let label = if *replace {
+                                    "替换笔记正文"
+                                } else {
+                                    "追加到笔记"
+                                };
+                                let detail = (turn.pdf_name.is_none() && !markdown.is_empty())
+                                    .then(|| {
+                                        SharedString::from(Arc::<str>::from(markdown.as_str()))
+                                    });
+                                (label, detail)
+                            }
+                            Action::RenderNote {} => ("打开笔记预览", None),
+                        })
+                    });
+                    let Some((label, detail)) = proposal else {
                         return view().into_element();
                     };
-                    let (label, detail) = match action {
-                        Action::WriteNote {
-                            markdown, replace, ..
-                        } => (
-                            if replace {
-                                "替换笔记正文"
-                            } else {
-                                "追加到笔记"
-                            },
-                            markdown,
-                        ),
-                        Action::RenderNote {} => ("打开笔记预览", String::new()),
-                    };
-                    let show_detail =
-                        turn.with_untracked(|t| t.as_ref().is_some_and(|t| t.pdf_name.is_none()));
                     view()
                         .gap(zoom.size(8.0))
                         .p(zoom.size(8.0))
@@ -206,8 +210,9 @@ pub(super) fn transcript(
                         .border_color(move || theme().border)
                         .rounded(move || px(theme().radius.0 * zoom.factor()))
                         .child(
-                            (show_detail && !detail.is_empty())
-                                .then(|| text(detail).selectable(true).text_size(zoom.size(13.0))),
+                            detail.map(|detail| {
+                                text(detail).selectable(true).text_size(zoom.size(13.0))
+                            }),
                         )
                         .child(view().items_start().child(action_button(
                             zoom,
