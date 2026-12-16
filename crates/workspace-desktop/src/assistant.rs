@@ -333,14 +333,12 @@ pub(crate) async fn stream(
         }
         match serde_json::from_str(&event.data).map_err(|_| Error::InvalidResponse)? {
             Event::Refusal { delta } if pdf.is_some() => {
-                let _ = output.send(delta).await;
+                output.send(delta).await.map_err(|_| Error::Incomplete)?;
                 return Err(Error::Rejected);
             }
             Event::Text { delta } | Event::Refusal { delta } if !delta.is_empty() => {
                 has_text = true;
-                if output.send(delta).await.is_err() {
-                    return Err(Error::Incomplete);
-                }
+                output.send(delta).await.map_err(|_| Error::Incomplete)?;
             }
             Event::Completed { response } => {
                 let mut action = None;
@@ -565,11 +563,19 @@ mod tests {
         const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+flfoAAAAASUVORK5CYII=";
         let fixture = Router::new()
             .route(wire::RESPOND_PATH, post(|Json(body): Json<Value>| async move {
-                assert_eq!(body["messages"], json!([{"role":"user","text":"总结 PDF"}]));
+                let messages = body["messages"].as_array().unwrap();
+                assert_eq!(messages.len(), 1);
+                assert_eq!(messages[0]["role"], "user");
                 assert_eq!(body["pdf"], json!({"name":"fixture.PDF","base64":STANDARD.encode(PDF)}));
-                ([("content-type", "text/event-stream")], concat!(
-                    "data: {\"type\":\"response.output_text.delta\",\"delta\":\"## 摘要\"}\n\n",
-                    "data: {\"type\":\"response.completed\"}\n\n"))
+                let events = match messages[0]["text"].as_str() {
+                    Some("总结 PDF") => concat!(
+                        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"## 摘要\"}\n\n",
+                        "data: {\"type\":\"response.completed\"}\n\n"
+                    ),
+                    Some("拒绝 PDF") => "data: {\"type\":\"response.refusal.delta\",\"delta\":\"不能总结\"}\n\n",
+                    _ => panic!("unexpected prompt"),
+                };
+                ([("content-type", "text/event-stream")], events)
             }))
             .route(wire::IMAGE_PATH, post(|headers: HeaderMap, Json(body): Json<Value>| async move {
                 assert_eq!(headers["authorization"], "Bearer session-fixture");
@@ -609,6 +615,25 @@ mod tests {
             Ok(None)
         );
         assert_eq!(rx.recv().await.as_deref(), Some("## 摘要"));
+        let refusal = [Message {
+            role: Role::User,
+            content: "拒绝 PDF",
+            image: None,
+        }];
+        for (closed, expected, delta) in [
+            (false, Error::Rejected, Some("不能总结")),
+            (true, Error::Incomplete, None),
+        ] {
+            let (tx, mut rx) = mpsc::channel(1);
+            if closed {
+                rx.close();
+            }
+            assert_eq!(
+                stream(session, Tab::Notes, &refusal, Some(&pdf), tx).await,
+                Err(expected)
+            );
+            assert_eq!(rx.recv().await.as_deref(), delta);
+        }
         let image = generate(session, "一只猫", ImageRatio::LandscapeSixteenNine, None)
             .await
             .unwrap();
