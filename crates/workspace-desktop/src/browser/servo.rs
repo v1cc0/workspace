@@ -251,6 +251,11 @@ fn context_requests_ignore_superseded_and_cancelled_replies() {
     assert_eq!(requests.take(cancelled), None);
 }
 
+enum KeyPhase {
+    Down { repeat: bool },
+    Up,
+}
+
 #[derive(Default)]
 struct Input {
     commands: RefCell<Option<SyncSender<Command>>>,
@@ -289,7 +294,7 @@ impl Input {
         ))
     }
 
-    fn key(&self, stroke: &gpui::Keystroke, down: bool, repeat: bool) -> bool {
+    fn key(&self, stroke: &gpui::Keystroke, phase: KeyPhase) -> bool {
         if self.menu_open.get() {
             return false;
         }
@@ -313,6 +318,10 @@ impl Input {
             "space" => " ",
             _ => stroke.key_char.as_deref().unwrap_or(&stroke.key),
         };
+        let (down, repeat) = match phase {
+            KeyPhase::Down { repeat } => (true, repeat),
+            KeyPhase::Up => (false, false),
+        };
         self.send(Command::Key {
             key: key.to_owned(),
             down,
@@ -322,6 +331,30 @@ impl Input {
             alt: modifiers.alt,
             meta: modifiers.platform,
         })
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn key_phase_preserves_servo_wire_flags() {
+    let (sender, commands) = mpsc::sync_channel(1);
+    let input = Input::default();
+    input.commands.replace(Some(sender));
+    let stroke = gpui::Keystroke::parse("up").expect("valid arrow key");
+    for (phase, expected) in [
+        (KeyPhase::Down { repeat: false }, (true, false)),
+        (KeyPhase::Down { repeat: true }, (true, true)),
+        (KeyPhase::Up, (false, false)),
+    ] {
+        assert!(input.key(&stroke, phase));
+        let Command::Key {
+            key, down, repeat, ..
+        } = commands.try_recv().expect("queued key command")
+        else {
+            panic!("expected a key command");
+        };
+        assert_eq!(key, "ArrowUp");
+        assert_eq!((down, repeat), expected);
     }
 }
 
@@ -705,7 +738,12 @@ impl NativeComponent for Browser {
                     let input = input.clone();
                     move |event, _, app| {
                         input.context_requests.cancel();
-                        if input.key(&event.keystroke, true, event.is_held) {
+                        if input.key(
+                            &event.keystroke,
+                            KeyPhase::Down {
+                                repeat: event.is_held,
+                            },
+                        ) {
                             app.stop_propagation();
                         }
                     }
@@ -713,7 +751,7 @@ impl NativeComponent for Browser {
                 .on_key_up({
                     let input = input.clone();
                     move |event, _, app| {
-                        if input.key(&event.keystroke, false, false) {
+                        if input.key(&event.keystroke, KeyPhase::Up) {
                             app.stop_propagation();
                         }
                     }

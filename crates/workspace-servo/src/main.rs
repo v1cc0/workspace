@@ -104,9 +104,21 @@ impl Delegate {
         if self.context_probe.get().is_none()
             && let Some(request) = self.queued_context.take()
         {
-            let id = mouse_button(webview, request.x, request.y, MouseButton::Secondary, true);
+            let id = mouse_button(
+                webview,
+                request.x,
+                request.y,
+                MouseButton::Secondary,
+                MouseButtonAction::Down,
+            );
             self.context_probe.set(Some((id, request)));
-            mouse_button(webview, request.x, request.y, MouseButton::Secondary, false);
+            mouse_button(
+                webview,
+                request.x,
+                request.y,
+                MouseButton::Secondary,
+                MouseButtonAction::Up,
+            );
         }
     }
 }
@@ -556,13 +568,8 @@ fn mouse_button(
     x: f32,
     y: f32,
     button: MouseButton,
-    down: bool,
+    action: MouseButtonAction,
 ) -> InputEventId {
-    let action = if down {
-        MouseButtonAction::Down
-    } else {
-        MouseButtonAction::Up
-    };
     webview.notify_input_event(InputEvent::MouseButton(MouseButtonEvent::new(
         action,
         button,
@@ -602,7 +609,12 @@ fn apply(webview: &WebView, delegate: &Delegate, current: &mut Viewport, command
             )));
         }
         Command::MouseButton { x, y, down } => {
-            mouse_button(webview, x, y, MouseButton::Primary, down);
+            let action = if down {
+                MouseButtonAction::Down
+            } else {
+                MouseButtonAction::Up
+            };
+            mouse_button(webview, x, y, MouseButton::Primary, action);
         }
         Command::ContextMenu { request, x, y } => {
             if x >= 0. && y >= 0. && x < current.width as f32 && y < current.height as f32 {
