@@ -1,7 +1,6 @@
-use std::{future::Future, io, path::PathBuf, time::Duration};
+use std::{future::Future, io, path::PathBuf, sync::Arc, time::Duration};
 
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use workspace_protocol::{Note, NotePage, NoteText};
+use workspace_protocol::NoteText;
 
 use nsh_base::alert_dialog;
 use nsh_core::{
@@ -9,32 +8,13 @@ use nsh_core::{
     prelude::*,
 };
 
+mod cloud;
+
 use super::{Diagnostic, Feedback};
 use crate::{
-    account::Account,
-    atomic_file, note_file,
-    note_outbox::{Draft, Outbox, State},
-    note_pdf,
-    session::{Error, network},
+    account::Account, atomic_file, note_file, note_outbox::Outbox, note_pdf, session::Error,
 };
-
-#[derive(Clone, PartialEq)]
-struct CloudNote {
-    id: String,
-    revision: i64,
-    saved: Option<NoteText>,
-    pending: Option<NoteText>,
-    queued_import: bool,
-}
-
-impl CloudNote {
-    fn pending_write(&mut self, current: &NoteText) -> Note {
-        Note {
-            revision: self.revision,
-            text: self.pending.get_or_insert_with(|| current.clone()).clone(),
-        }
-    }
-}
+use cloud::CloudNote;
 
 pub(super) enum RecoveryMode {
     Startup,
@@ -55,8 +35,8 @@ pub(super) struct NoteFiles {
     pub busy: Signal<bool>,
     pub deleting: Signal<bool>,
     path: Signal<Option<PathBuf>>,
-    saved: Signal<String>,
-    baseline: Signal<NoteText>,
+    saved: Signal<Arc<NoteText>>,
+    baseline: Signal<Arc<NoteText>>,
     error: Signal<Option<Diagnostic>>,
     cloud_error: Signal<Option<Error>>,
     cloud: Signal<Option<CloudNote>>,
@@ -66,7 +46,7 @@ pub(super) struct NoteFiles {
     imports_pending: Signal<bool>,
     import_error: Signal<Option<Error>>,
     notice: Signal<Option<String>>,
-    local_text: Signal<Option<NoteText>>,
+    local_text: Signal<Option<Arc<NoteText>>>,
     account: Account,
     window_owner: Owner,
 }
@@ -81,11 +61,11 @@ impl NoteFiles {
             busy: signal(false),
             deleting: signal(false),
             path: signal(None),
-            saved: signal(draft.get_untracked()),
-            baseline: signal(NoteText {
+            saved: signal(Arc::default()),
+            baseline: signal(Arc::new(NoteText {
                 title: String::new(),
                 markdown: draft.get_untracked(),
-            }),
+            })),
             error: signal(None),
             cloud_error: signal(None),
             cloud: signal(None),
@@ -206,283 +186,6 @@ impl NoteFiles {
         self.baseline.with(|saved| self.differs(saved))
     }
 
-    fn needs_sync(self) -> bool {
-        let owner = self.note_owner.get();
-        let user = self.account.notes_user();
-        if user.is_none() || (owner.is_some() && owner != user) {
-            return false;
-        }
-        self.cloud.with(|state| match state {
-            Some(note) => {
-                note.pending.is_some() || note.saved.as_ref().is_none_or(|text| self.differs(text))
-            }
-            None => self.has_path() || self.dirty(),
-        })
-    }
-
-    fn needs_checkpoint(self) -> bool {
-        self.note_owner.get().is_some()
-            && (self.dirty() || self.local_text.with(Option::is_some))
-            && !self.checkpointed()
-    }
-
-    fn checkpointed(self) -> bool {
-        self.local_text
-            .with(|text| text.as_ref().is_some_and(|text| !self.differs(text)))
-    }
-
-    async fn outbox(self, user: i64) -> Result<Outbox, Error> {
-        let api = self.account.local_api(user).ok_or(Error::Unavailable)?;
-        if let Some((owner, store)) = self.outbox.get()
-            && owner == user
-        {
-            return Ok(store);
-        }
-        let outbox = network(async move { Outbox::open(&api, user).await }).await?;
-        if self.account.local_user() != Some(user) {
-            return Err(Error::Unavailable);
-        }
-        self.outbox.replace(Some((user, outbox.clone())));
-        Ok(outbox)
-    }
-
-    pub async fn recover(self, mode: RecoveryMode) {
-        let Some(user) = self.account.local_user() else {
-            return;
-        };
-        let manual = matches!(mode, RecoveryMode::Manual);
-        if manual && !self.confirm_discard().await {
-            return;
-        }
-        let previous = self.current();
-        let result = async {
-            let store = self.outbox(user).await?;
-            let except = self.active_id(user).unwrap_or_default();
-            network(async move { store.latest(except).await }).await
-        }
-        .await;
-        match result {
-            Ok(Some(draft))
-                if self.account.local_user() == Some(user)
-                    && self.current() == previous
-                    && (manual || !untracked(|| self.dirty())) =>
-            {
-                self.restore_draft(user, draft);
-            }
-            Ok(None) if manual => self.report(
-                "没有其他待同步的笔记",
-                "本地草稿库没有其他待传到服务器的笔记。",
-                "如要查看服务器上的笔记，请选择「打开云端笔记」。",
-            ),
-            Err(error) if manual => self.cloud_error.set(Some(error)),
-            _ => {}
-        }
-    }
-
-    fn restore_draft(self, user: i64, draft: Draft) {
-        self.replace(
-            draft.latest.clone(),
-            None,
-            Some(user),
-            Some(CloudNote {
-                id: draft.id,
-                revision: draft.revision,
-                saved: (draft.state == State::Synced).then(|| draft.latest.clone()),
-                pending: draft.pending,
-                queued_import: draft.state == State::Import,
-            }),
-        );
-        if draft.state != State::Synced {
-            self.local_text.set(Some(draft.latest));
-        }
-    }
-
-    async fn checkpoint(
-        self,
-        outbox: &Outbox,
-        id: String,
-        revision: i64,
-        pending: Option<NoteText>,
-        latest: NoteText,
-    ) -> Result<(), Error> {
-        let store = outbox.clone();
-        let queued = latest.valid()
-            && self.cloud_error.get_untracked() != Some(Error::NoteConflict)
-            && self
-                .cloud
-                .with_untracked(|note| note.as_ref().is_some_and(|note| note.queued_import));
-        let draft = Draft {
-            id,
-            revision,
-            pending,
-            latest: latest.clone(),
-            state: if queued { State::Import } else { State::Draft },
-        };
-        network(async move { store.save(draft).await }).await?;
-        self.local_text.set(Some(latest));
-        Ok(())
-    }
-
-    async fn sync(self) {
-        let session = self.account.notes_session();
-        let Some(user) = self
-            .note_owner
-            .get_untracked()
-            .or_else(|| session.as_ref().map(|(user, _, _)| *user))
-        else {
-            return;
-        };
-        if !untracked(|| self.needs_sync() || self.needs_checkpoint()) {
-            return;
-        }
-        self.note_owner.set(Some(user));
-        let current = self.current();
-        let outbox = match self.outbox(user).await {
-            Ok(outbox) => outbox,
-            Err(error) => {
-                self.cloud_error.set(Some(error));
-                return;
-            }
-        };
-        if self.cloud.with(Option::is_none) {
-            let mut bytes = [0; 32];
-            if getrandom::fill(&mut bytes).is_err() {
-                self.cloud_error.set(Some(Error::Unavailable));
-                return;
-            }
-            self.cloud.set(Some(CloudNote {
-                id: URL_SAFE_NO_PAD.encode(bytes),
-                revision: 0,
-                saved: None,
-                pending: None,
-                queued_import: false,
-            }));
-        }
-        let valid = current.valid();
-        let session = session.filter(|(owner, _, _)| {
-            *owner == user
-                && self.account.notes_user() == Some(user)
-                && valid
-                && self.cloud_error.get_untracked() != Some(Error::NoteConflict)
-        });
-        let Some((_, api, token)) = session else {
-            let Some(state) = self.cloud.get_untracked() else {
-                return;
-            };
-            if let Err(error) = self
-                .checkpoint(&outbox, state.id, state.revision, state.pending, current)
-                .await
-            {
-                self.cloud_error.set(Some(error));
-            } else if !valid {
-                self.cloud_error.set(Some(Error::NoteTooLarge));
-            }
-            return;
-        };
-        self.cloud_error.set(None);
-        // Resolve any unacknowledged write before sending the latest text.
-        for _ in 0..2 {
-            let current = self.current();
-            if !current.valid() {
-                // The next checkpoint preserves the newer text locally and reports the limit.
-                return;
-            }
-            let mut write = None;
-            self.cloud.update(|state| {
-                write = state
-                    .as_mut()
-                    .map(|state| (state.id.clone(), state.pending_write(&current)));
-            });
-            let Some((id, note)) = write else {
-                return;
-            };
-            if let Err(error) = self
-                .checkpoint(
-                    &outbox,
-                    id.clone(),
-                    note.revision,
-                    Some(note.text.clone()),
-                    current.clone(),
-                )
-                .await
-            {
-                self.cloud_error.set(Some(error));
-                return;
-            }
-            if self.account.notes_user() != Some(user) {
-                return;
-            }
-            let (worker, credential) = (api.clone(), token.clone());
-            let target = id.clone();
-            let result = network(async move {
-                worker
-                    .save_note(&credential, &target, &note)
-                    .await
-                    .map(|revision| (revision, note.text))
-            })
-            .await;
-            if self.active_id(user).as_deref() != Some(id.as_str()) {
-                return;
-            }
-            match result {
-                Ok((revision, text)) => {
-                    let latest = self.current();
-                    let done = text == latest;
-                    let local = if done {
-                        let store = outbox.clone();
-                        let synced = Draft::synced(id.clone(), revision, text.clone());
-                        network(async move { store.save(synced).await }).await
-                    } else {
-                        self.checkpoint(&outbox, id.clone(), revision, None, latest)
-                            .await
-                    };
-                    if self.active_id(user).as_deref() != Some(id.as_str()) {
-                        return;
-                    }
-                    if let Err(error) = local {
-                        self.cloud_error.set(Some(error));
-                        return;
-                    }
-                    self.cloud.update(|state| {
-                        if let Some(state) = state {
-                            state.revision = revision;
-                            state.pending = None;
-                            state.queued_import &= !done;
-                            state.saved = Some(text.clone());
-                        }
-                    });
-                    self.baseline.set(text);
-                    if done {
-                        self.local_text.set(None);
-                    }
-                    if done || self.account.notes_user() != Some(user) {
-                        return;
-                    }
-                }
-                Err(error) => {
-                    let Some(state) = self.cloud.get_untracked() else {
-                        return;
-                    };
-                    let disk_result = if self.current() != current {
-                        self.checkpoint(
-                            &outbox,
-                            state.id,
-                            state.revision,
-                            state.pending,
-                            self.current(),
-                        )
-                        .await
-                    } else {
-                        Ok(())
-                    };
-                    self.cloud_error
-                        .set(Some(disk_result.err().unwrap_or(error)));
-                    return;
-                }
-            }
-        }
-    }
-
     pub fn feedback(self) -> Feedback {
         let owner = self.note_owner.get();
         let user = self.account.notes_user();
@@ -585,10 +288,10 @@ impl NoteFiles {
         if self.confirm_discard().await && self.account.local_user().is_none() {
             let title = note_file::title(&path);
             self.replace(
-                NoteText {
+                Arc::new(NoteText {
                     title,
                     markdown: text,
-                },
+                }),
                 Some(path),
                 None,
                 None,
@@ -610,148 +313,22 @@ impl NoteFiles {
         }
     }
 
-    pub async fn import_directory(self) {
-        let Some(user) = self.account.local_user() else {
-            return;
-        };
-        self.error.set(None);
-        let dialog = OpenDialog::folders()
-            .title("选择 Markdown 文件所在目录")
-            .button_label("导入并同步");
-        let Some(directory) = self.pick_file(dialog).await else {
-            return;
-        };
-        let result = async {
-            let store = self.outbox(user).await?;
-            self.notice.set(Some("正在导入 Markdown 文件…".into()));
-            network(async move { store.import(directory).await }).await
-        }
-        .await;
-        if self.account.local_user() != Some(user) {
-            self.notice.set(None);
-            return;
-        }
-        match result {
-            Ok(summary) => {
-                let message = if summary.added + summary.duplicates + summary.skipped == 0 {
-                    "所选目录没有 Markdown 文件".into()
-                } else {
-                    format!(
-                        "已导入 {} 篇 · 已存在 {} 篇 · 跳过 {} 个文件",
-                        summary.added, summary.duplicates, summary.skipped
-                    )
-                };
-                if summary.skipped > 0 {
-                    self.report(
-                        "部分文件无法导入",
-                        "文件无法读取、不是有效的 UTF-8 文本或超过 1 MiB。",
-                        "检查所选文件后，可重新导入该目录。",
-                    );
-                }
-                announce_for_accessibility(message.clone());
-                self.notice.set(Some(message));
-                self.imports_pending.set(true);
-            }
-            Err(error) => {
-                self.notice.set(None);
-                self.report(
-                    "无法导入 Markdown 文件",
-                    error.message(),
-                    "检查目录访问权限、钥匙串和可用磁盘空间后重试。",
-                );
-            }
-        }
-    }
-
-    async fn sync_imports(self) {
-        let Some((user, api, token)) = self.account.notes_session() else {
-            return;
-        };
-        let result = async {
-            let store = self.outbox(user).await?;
-            let active = self.active_id(user).unwrap_or_default();
-            // Yield the menu to the user between batches.
-            for _ in 0..8 {
-                let (store, api, token, active) =
-                    (store.clone(), api.clone(), token.clone(), active.clone());
-                if self.account.notes_user() != Some(user) {
-                    return Ok(true);
-                }
-                if !network(async move { store.sync_import(&api, &token, active).await }).await? {
-                    return Ok(false);
-                }
-            }
-            Ok(true)
-        }
-        .await;
-        if self.account.local_user() == Some(user) {
-            match result {
-                Ok(more) => {
-                    self.imports_pending.set(more);
-                    self.import_error.set(None);
-                }
-                Err(error) => self.import_error.set(Some(error)),
-            }
-        }
-    }
-
-    pub async fn local_notes(
-        self,
-        user: i64,
-        page: u32,
-        search: String,
-    ) -> Result<NotePage, Error> {
-        let store = self.outbox(user).await?;
-        network(async move { store.notes(page, &search).await }).await
-    }
-
-    fn active_id(self, user: i64) -> Option<String> {
-        if self.note_owner.get_untracked() == Some(user) {
-            self.cloud
-                .with_untracked(|note| note.as_ref().map(|note| note.id.clone()))
-        } else {
-            None
-        }
-    }
-
-    pub async fn open_local(self, user: i64, id: String) {
-        if self.active_id(user).as_ref() == Some(&id) {
-            return;
-        }
-        if !self.confirm_discard().await || self.account.local_user() != Some(user) {
-            return;
-        }
-        let previous = self.current();
-        let result = async {
-            let store = self.outbox(user).await?;
-            network(async move { store.find(id).await }).await
-        }
-        .await;
-        if self.account.local_user() != Some(user) || self.current() != previous {
-            return;
-        }
-        match result {
-            Ok(Some(draft)) => self.restore_draft(user, draft),
-            _ => self.report(
-                "无法打开本机笔记",
-                "本机笔记库未返回所选笔记。",
-                "检查钥匙串和磁盘访问权限后重试。",
-            ),
-        }
-    }
-
     fn replace(
         self,
-        text: NoteText,
+        text: Arc<NoteText>,
         path: Option<PathBuf>,
         owner: Option<i64>,
         cloud: Option<CloudNote>,
     ) {
-        self.saved.set(text.markdown.clone());
-        self.baseline.set(text.clone());
+        self.saved.set(if path.is_some() {
+            Arc::clone(&text)
+        } else {
+            Arc::default()
+        });
+        self.baseline.set(Arc::clone(&text));
         self.path.set(path);
-        self.title.set(text.title);
-        self.draft.set(text.markdown);
+        self.title.set(text.title.clone());
+        self.draft.set(text.markdown.clone());
         if self
             .cloud
             .with_untracked(|note| note.as_ref().is_some_and(|note| note.queued_import))
@@ -769,7 +346,7 @@ impl NoteFiles {
 
     pub async fn create(self) {
         if self.confirm_discard().await {
-            self.replace(NoteText::default(), None, None, None);
+            self.replace(Arc::default(), None, None, None);
         }
     }
 
@@ -837,11 +414,17 @@ impl NoteFiles {
                 }
             } else if let Some(path) = path {
                 let saved = self.saved.get_untracked();
-                let file = path.clone();
-                let unchanged =
-                    blocking(move || atomic_file::read(&file).is_ok_and(|text| text == saved))
-                        .await;
-                if !matches!(unchanged, Ok(true)) || move_to_trash(path).await.is_err() {
+                let unchanged = blocking(move || {
+                    atomic_file::read(&path)
+                        .is_ok_and(|text| text == saved.markdown)
+                        .then_some(path)
+                })
+                .await;
+                let trashed = match unchanged {
+                    Ok(Some(path)) => move_to_trash(path).await.is_ok(),
+                    _ => false,
+                };
+                if !trashed {
                     self.report(
                         "无法移到废纸篓",
                         "文件已更改或系统废纸篓不可用。",
@@ -851,81 +434,10 @@ impl NoteFiles {
                     return;
                 }
             }
-            self.replace(NoteText::default(), None, None, None);
+            self.replace(Arc::default(), None, None, None);
             self.report_notice("笔记已删除");
         }
         self.deleting.set(false);
-    }
-
-    async fn delete_workspace_note(self, note: CloudNote) -> Result<(), Error> {
-        let user = self.note_owner.get_untracked().ok_or(Error::Unauthorized)?;
-        let store = self.outbox(user).await?;
-        if note.revision > 0 {
-            let (_, api, token) = self
-                .account
-                .notes_session()
-                .filter(|(owner, _, _)| *owner == user)
-                .ok_or(Error::Unavailable)?;
-            let id = note.id.clone();
-            network(async move { api.delete_note(&token, &id, note.revision).await }).await?;
-        }
-        network(async move { store.delete(note.id).await }).await
-    }
-
-    pub async fn open_cloud(self, owner: i64, id: String) {
-        if !self.confirm_discard().await {
-            return;
-        }
-        let previous = self.current();
-        let Some((user, api, token)) = self
-            .account
-            .notes_session()
-            .filter(|(user, _, _)| *user == owner)
-        else {
-            return;
-        };
-        let store = match self.outbox(user).await {
-            Ok(store) => store,
-            Err(error) => {
-                self.cloud_error.set(Some(error));
-                return;
-            }
-        };
-        let (key, reader) = (id.clone(), store.clone());
-        match network(async move { reader.find(key).await }).await {
-            Ok(Some(draft)) if draft.state != State::Synced => {
-                if self.active_id(user).as_ref() == Some(&id) {
-                    return;
-                }
-                if self.account.notes_user() == Some(user) && self.current() == previous {
-                    self.restore_draft(user, draft);
-                }
-                return;
-            }
-            Ok(_) => {}
-            Err(error) => {
-                self.cloud_error.set(Some(error));
-                return;
-            }
-        }
-        let key = id.clone();
-        match network(async move { api.note(&token, &key).await }).await {
-            Ok(note) if self.account.notes_user() == Some(user) && self.current() == previous => {
-                let local = Draft::synced(id, note.revision, note.text);
-                let record = local.clone();
-                if let Err(error) = network(async move { store.save(record).await }).await {
-                    self.cloud_error.set(Some(error));
-                } else if self.account.notes_user() == Some(user) && self.current() == previous {
-                    self.restore_draft(user, local);
-                }
-            }
-            Ok(_) => {}
-            Err(_) => self.report(
-                "无法打开云端笔记",
-                "服务器未返回笔记。当前草稿仍保留。",
-                "检查登录和网络后重新打开。",
-            ),
-        }
     }
 
     pub async fn save_pdf(self) {
@@ -1028,7 +540,12 @@ impl NoteFiles {
         let previous = replacing.then(|| self.saved.get_untracked());
         let text = self.draft.get_untracked();
         let result = blocking(move || {
-            note_file::save_markdown(&path, directory.as_deref(), &text, previous.as_deref())?;
+            note_file::save_markdown(
+                &path,
+                directory.as_deref(),
+                &text,
+                previous.as_deref().map(|note| note.markdown.as_str()),
+            )?;
             Ok((path, text))
         })
         .await
@@ -1081,10 +598,18 @@ impl NoteFiles {
     }
 }
 
-fn record_markdown_save(saved: Signal<String>, baseline: Signal<NoteText>, text: String) {
+fn record_markdown_save(
+    saved: Signal<Arc<NoteText>>,
+    baseline: Signal<Arc<NoteText>>,
+    text: String,
+) {
     // Markdown exports contain the body only. A renamed title still needs cloud storage.
-    baseline.update(|baseline| baseline.markdown.clone_from(&text));
-    saved.set(text);
+    let note = Arc::new(NoteText {
+        title: baseline.with_untracked(|note| note.title.clone()),
+        markdown: text,
+    });
+    baseline.set(Arc::clone(&note));
+    saved.set(note);
 }
 
 fn markdown() -> FileFilter {
@@ -1098,64 +623,36 @@ async fn markdown_save_keeps_edits_made_before_write_completion() {
 
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("saved.md");
-    let output = path.clone();
     let runtime = Runtime::default();
     let _entered = runtime.enter();
     let (owner, (draft, saved, baseline)) = create_root(|| {
         (
             signal("First draft".to_owned()),
-            signal(String::new()),
-            signal(NoteText {
+            signal(Arc::default()),
+            signal(Arc::new(NoteText {
                 title: "Saved title".to_owned(),
                 markdown: String::new(),
-            }),
+            })),
         )
     });
     let snapshot = draft.get_untracked();
     let write = blocking(move || {
-        note_file::save_markdown(&output, output.parent(), &snapshot, None)?;
-        Ok::<_, note_file::SaveError>(snapshot)
+        note_file::save_markdown(&path, path.parent(), &snapshot, None)?;
+        Ok::<_, note_file::SaveError>((path, snapshot))
     });
     draft.set("Edited while saving".to_owned());
-    record_markdown_save(saved, baseline, write.await.unwrap().unwrap());
+    let (path, snapshot) = write.await.unwrap().unwrap();
+    record_markdown_save(saved, baseline, snapshot);
 
     assert_eq!(atomic_file::read(&path).unwrap(), "First draft");
     baseline.with_untracked(|note| {
         assert_eq!(note.title, "Saved title");
         assert_eq!(note.markdown, "First draft");
     });
-    assert_eq!(saved.get_untracked(), "First draft");
+    saved.with_untracked(|note| {
+        assert_eq!(note.markdown, "First draft");
+        baseline.with_untracked(|baseline| assert!(Arc::ptr_eq(note, baseline)));
+    });
     assert_eq!(draft.get_untracked(), "Edited while saving");
     owner.dispose();
-}
-
-#[cfg(test)]
-#[test]
-fn retry_keeps_the_unacknowledged_note_text_and_revision() {
-    let mut cloud = CloudNote {
-        id: "note-id".into(),
-        revision: 3,
-        saved: None,
-        pending: None,
-        queued_import: false,
-    };
-    let original = NoteText {
-        title: "Original title".into(),
-        markdown: "Original draft".into(),
-    };
-    let first = cloud.pending_write(&original);
-    assert!(
-        first.text == original,
-        "the first write must use the original draft"
-    );
-    let latest = NoteText {
-        title: "New title".into(),
-        markdown: "Edited while waiting".into(),
-    };
-    let retry = cloud.pending_write(&latest);
-    assert_eq!(retry.revision, 3);
-    assert!(
-        retry.text == original,
-        "the retry must use the unacknowledged draft"
-    );
 }

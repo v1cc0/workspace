@@ -9,7 +9,10 @@ use std::fs;
 
 use serde::{Deserialize, Serialize};
 use turso::{params, transaction::TransactionBehavior};
-use workspace_protocol::{NOTE_PAGE_SIZE, Note, NoteHead, NotePage, NoteText};
+use workspace_protocol::{NOTE_PAGE_SIZE, NoteHead, NotePage, NoteText};
+
+#[cfg(test)]
+use workspace_protocol::Note;
 
 use crate::{
     config,
@@ -26,18 +29,18 @@ pub(crate) enum State {
     Synced,
 }
 
-#[derive(Clone, Deserialize, Serialize)]
-pub(crate) struct Draft {
+#[derive(Deserialize, Serialize)]
+pub(crate) struct Draft<T = NoteText> {
     pub id: String,
     pub revision: i64,
-    pub pending: Option<NoteText>,
-    pub latest: NoteText,
+    pub pending: Option<T>,
+    pub latest: T,
     #[serde(default)]
     pub state: State,
 }
 
-impl Draft {
-    pub fn synced(id: String, revision: i64, latest: NoteText) -> Self {
+impl<T> Draft<T> {
+    pub fn synced(id: String, revision: i64, latest: T) -> Self {
         Self {
             id,
             revision,
@@ -49,14 +52,14 @@ impl Draft {
 }
 
 #[derive(Clone)]
-pub(crate) struct Outbox(Arc<Database>, String);
+pub(crate) struct Outbox(Arc<Database>, Arc<str>);
 
 impl Outbox {
     pub async fn open(api: &Api, user: i64) -> Result<Self, Error> {
         let scope = api.notes_scope(user);
         let name = format!("{scope}.db");
         let dir = config::config_dir().ok_or(Error::LocalNotes)?;
-        let store = Self(local_db::open().await?.clone(), scope.clone());
+        let store = Self(local_db::open().await?.clone(), scope.into());
         let old = dir.join("notes").join(&name);
         // Prefer the newer notes database to avoid restoring drafts deleted after its import.
         let source = if old.try_exists().map_err(|_| Error::LocalNotes)? {
@@ -68,7 +71,10 @@ impl Outbox {
             && path.try_exists().map_err(|_| Error::LocalNotes)?
         {
             store
-                .migrate(&path, Api::store_key(scope, DatabaseKeyMode::ExistingOnly))
+                .migrate(
+                    &path,
+                    Api::store_key(store.1.to_string(), DatabaseKeyMode::ExistingOnly),
+                )
                 .await
                 .map_err(|_| Error::LocalNotes)?;
         }
@@ -87,7 +93,7 @@ impl Outbox {
         if tx
             .execute(
                 "INSERT OR IGNORE INTO imported_notes VALUES (?1)",
-                [self.1.as_str()],
+                [self.1.as_ref()],
             )
             .await?
             == 0
@@ -109,7 +115,7 @@ impl Outbox {
             let draft = decode(&json).map_err(|_| anyhow::anyhow!("Invalid legacy draft"))?;
             tx.execute(
                 "INSERT OR IGNORE INTO notes VALUES (?1, ?2, ?3)",
-                params![self.1.clone(), draft.id, json],
+                params![self.1.as_ref(), draft.id, json],
             )
             .await?;
         }
@@ -130,8 +136,8 @@ impl Outbox {
         ))
     }
 
-    pub async fn save(&self, draft: Draft) -> Result<(), Error> {
-        let json = serde_json::to_string(&draft).map_err(|_| Error::LocalNotes)?;
+    pub async fn save(&self, draft: &Draft<impl Serialize + Sync>) -> Result<(), Error> {
+        let json = serde_json::to_string(draft).map_err(|_| Error::LocalNotes)?;
         let mut conn = self.0.connection.lock().await;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Concurrent)
@@ -139,28 +145,28 @@ impl Outbox {
             .map_err(|_| Error::LocalNotes)?;
         tx.execute(
             "INSERT OR REPLACE INTO notes VALUES (?1, ?2, ?3)",
-            params![self.1.clone(), draft.id, json],
+            params![self.1.as_ref(), draft.id.as_str(), json],
         )
         .await
         .map_err(|_| Error::LocalNotes)?;
         tx.commit().await.map_err(|_| Error::LocalNotes)
     }
 
-    pub async fn delete(&self, id: String) -> Result<(), Error> {
+    pub async fn delete(&self, id: &str) -> Result<(), Error> {
         self.0
             .connection
             .lock()
             .await
             .execute(
                 "DELETE FROM notes WHERE scope = ?1 AND id = ?2",
-                params![self.1.clone(), id],
+                params![self.1.as_ref(), id],
             )
             .await
             .map_err(|_| Error::LocalNotes)?;
         Ok(())
     }
 
-    pub async fn latest(&self, except: String) -> Result<Option<Draft>, Error> {
+    pub async fn latest(&self, except: &str) -> Result<Option<Draft>, Error> {
         self.read(
             "SELECT draft FROM notes WHERE scope = ?1 AND id != ?2 AND json_extract(draft, '$.state') IS NOT 'Synced' ORDER BY rowid DESC LIMIT 1",
             except,
@@ -168,15 +174,15 @@ impl Outbox {
         .await
     }
 
-    pub async fn find(&self, id: String) -> Result<Option<Draft>, Error> {
+    pub async fn find(&self, id: &str) -> Result<Option<Draft>, Error> {
         self.read("SELECT draft FROM notes WHERE scope = ?1 AND id = ?2", id)
             .await
     }
 
-    async fn read(&self, sql: &str, id: String) -> Result<Option<Draft>, Error> {
+    async fn read(&self, sql: &str, id: &str) -> Result<Option<Draft>, Error> {
         let conn = self.0.connection.lock().await;
         let mut rows = conn
-            .query(sql, params![self.1.clone(), id])
+            .query(sql, params![self.1.as_ref(), id])
             .await
             .map_err(|_| Error::LocalNotes)?;
         let Some(row) = rows.next().await.map_err(|_| Error::LocalNotes)? else {
@@ -185,30 +191,24 @@ impl Outbox {
         decode(&row.get::<String>(0).map_err(|_| Error::LocalNotes)?).map(Some)
     }
 
-    pub async fn sync_import(&self, api: &Api, token: &str, except: String) -> Result<bool, Error> {
+    pub async fn sync_import(&self, api: &Api, token: &str, except: &str) -> Result<bool, Error> {
         let Some(mut draft) = self.next_import(except).await? else {
             return Ok(false);
         };
-        let note = Note {
-            revision: draft.revision,
-            text: draft
-                .pending
-                .clone()
-                .unwrap_or_else(|| draft.latest.clone()),
-        };
-        match api.save_note(token, &draft.id, &note).await {
+        let text = draft.pending.as_ref().unwrap_or(&draft.latest);
+        match api.save_note(token, &draft.id, draft.revision, text).await {
             Ok(revision) => {
-                draft.revision = revision;
-                draft.pending = None;
-                if draft.latest == note.text {
+                if draft.latest == *text {
                     draft.state = State::Synced;
                 }
-                self.save(draft).await?;
+                draft.revision = revision;
+                draft.pending = None;
+                self.save(&draft).await?;
             }
             Err(Error::NoteConflict) => {
                 // Keep the local note available for manual conflict resolution.
                 draft.state = State::Draft;
-                self.save(draft).await?;
+                self.save(&draft).await?;
                 return Err(Error::NoteConflict);
             }
             Err(error) => return Err(error),
@@ -216,7 +216,7 @@ impl Outbox {
         Ok(true)
     }
 
-    async fn next_import(&self, except: String) -> Result<Option<Draft>, Error> {
+    async fn next_import(&self, except: &str) -> Result<Option<Draft>, Error> {
         self.read(
             "SELECT draft FROM notes WHERE scope = ?1 AND id != ?2 AND json_extract(draft, '$.state') = 'Import' ORDER BY rowid LIMIT 1",
             except,
@@ -232,7 +232,7 @@ impl Outbox {
                 OR instr(lower(json_extract(draft, '$.latest.markdown')), lower(?2)) > 0)
              ORDER BY rowid DESC LIMIT ?3 OFFSET ?4",
                 params![
-                    self.1.clone(),
+                    self.1.as_ref(),
                     search.trim(),
                     i64::from(NOTE_PAGE_SIZE + 1),
                     i64::from(page) * i64::from(NOTE_PAGE_SIZE)
@@ -281,15 +281,15 @@ impl Outbox {
             let draft = Draft {
                 id,
                 revision: 0,
-                pending: Some(text.clone()),
-                latest: text,
+                pending: Some(&text),
+                latest: &text,
                 state: State::Import,
             };
             let json = serde_json::to_string(&draft).map_err(|_| Error::LocalNotes)?;
             let changed = tx
                 .execute(
                     "INSERT OR IGNORE INTO notes VALUES (?1, ?2, ?3)",
-                    params![self.1.clone(), draft.id, json],
+                    params![self.1.as_ref(), draft.id, json],
                 )
                 .await
                 .map_err(|_| Error::LocalNotes)?;
@@ -352,7 +352,7 @@ async fn encrypted_outbox_recovers_latest_draft_and_exact_unacknowledged_request
         .await
         .unwrap();
     assert!(Outbox::lock(&path).is_err());
-    outbox.save(draft).await.unwrap();
+    outbox.save(&draft).await.unwrap();
     for entry in fs::read_dir(dir.path()).unwrap() {
         let bytes = fs::read(entry.unwrap().path()).unwrap();
         assert!(
@@ -370,25 +370,22 @@ async fn encrypted_outbox_recovers_latest_draft_and_exact_unacknowledged_request
     let outbox = Outbox::open_locked(&path, key, Outbox::lock(&path).unwrap())
         .await
         .unwrap();
-    let restored = outbox.latest(String::new()).await.unwrap().unwrap();
+    let restored = outbox.latest("").await.unwrap().unwrap();
     assert_eq!(restored.id, id);
     assert_eq!(restored.latest.title, title);
     assert_eq!(restored.pending.unwrap().title, "Initial request");
     outbox
-        .save(Draft::synced(id.clone(), 1, restored.latest))
+        .save(&Draft::synced(id.clone(), 1, restored.latest))
         .await
         .unwrap();
-    assert!(outbox.latest(String::new()).await.unwrap().is_none());
-    assert_eq!(
-        outbox.find(id.clone()).await.unwrap().unwrap().latest.title,
-        title
-    );
-    outbox.delete(id.clone()).await.unwrap();
+    assert!(outbox.latest("").await.unwrap().is_none());
+    assert_eq!(outbox.find(&id).await.unwrap().unwrap().latest.title, title);
+    outbox.delete(&id).await.unwrap();
     drop(outbox);
     let outbox = Outbox::open_locked(&path, key, Outbox::lock(&path).unwrap())
         .await
         .unwrap();
-    assert!(outbox.find(id).await.unwrap().is_none());
+    assert!(outbox.find(&id).await.unwrap().is_none());
     assert!(outbox.notes(0, "").await.unwrap().notes.is_empty());
 }
 
@@ -434,17 +431,18 @@ async fn imports_markdown_before_sending_and_retains_the_local_copy() {
     let matches = store.notes(0, "关键词").await.unwrap().notes;
     assert_eq!(matches.len(), 1);
     assert_eq!(matches[0].title, "工作");
-    let id = matches[0].id.clone();
-    let mut edited = store.find(id.clone()).await.unwrap().unwrap();
-    let original = edited.latest.clone();
+    let id = matches.into_iter().next().unwrap().id;
+    let mut edited = store.find(&id).await.unwrap().unwrap();
+    let original = edited.pending.as_ref().unwrap();
+    assert_eq!(original.title, "工作");
+    assert_eq!(original.markdown, "# 笔记\n正文关键词");
     edited.latest.markdown.push_str("\n断线时修改");
-    let latest = edited.latest.clone();
-    store.save(edited).await.unwrap();
+    store.save(&edited).await.unwrap();
     let other = Outbox(store.0.clone(), "other-account".into());
-    assert!(other.find(id.clone()).await.unwrap().is_none());
+    assert!(other.find(&id).await.unwrap().is_none());
     assert!(other.notes(0, "").await.unwrap().notes.is_empty());
-    other.delete(id.clone()).await.unwrap();
-    assert!(store.find(id.clone()).await.unwrap().is_some());
+    other.delete(&id).await.unwrap();
+    assert!(store.find(&id).await.unwrap().is_some());
     drop(other);
     drop(store);
 
@@ -482,53 +480,32 @@ async fn imports_markdown_before_sending_and_retains_the_local_copy() {
         .await
         .unwrap();
     assert_eq!(
-        store.sync_import(&api, &token, String::new()).await,
+        store.sync_import(&api, &token, "").await,
         Err(Error::Unavailable)
     );
-    assert_eq!(store.find(id.clone()).await.unwrap().unwrap().revision, 0);
+    let queued = store.find(&id).await.unwrap().unwrap();
+    assert_eq!(queued.revision, 0);
+    assert!(queued.pending == edited.pending);
+    assert!(queued.latest == edited.latest);
     offline.store(false, Ordering::Relaxed);
-    assert!(
-        store
-            .sync_import(&api, &token, String::new())
-            .await
-            .unwrap()
-    );
-    assert!(
-        store
-            .sync_import(&api, &token, String::new())
-            .await
-            .unwrap()
-    );
-    assert!(
-        store
-            .sync_import(&api, &token, String::new())
-            .await
-            .unwrap()
-    );
-    assert!(
-        !store
-            .sync_import(&api, &token, String::new())
-            .await
-            .unwrap()
-    );
+    assert!(store.sync_import(&api, &token, "").await.unwrap());
+    assert!(!store.sync_import(&api, &token, &id).await.unwrap());
+    assert!(store.sync_import(&api, &token, "").await.unwrap());
+    assert!(store.sync_import(&api, &token, "").await.unwrap());
+    assert!(!store.sync_import(&api, &token, "").await.unwrap());
     {
         let requests = requests.lock().unwrap();
         assert_eq!(requests.len(), 3);
-        assert!(
-            requests
-                .iter()
-                .any(|note| note.revision == 0 && note.text == original)
-        );
-        assert!(
-            requests
-                .iter()
-                .any(|note| note.revision == 1 && note.text == latest)
-        );
+        assert_eq!(requests[0].text.title, "Plan");
+        assert_eq!(requests[1].revision, 0);
+        assert!(Some(&requests[1].text) == edited.pending.as_ref());
+        assert_eq!(requests[2].revision, 1);
+        assert!(requests[2].text == edited.latest);
     }
-    let local = store.find(id).await.unwrap().unwrap();
+    let local = store.find(&id).await.unwrap().unwrap();
     assert_eq!(local.revision, 2);
-    assert!(local.latest == latest);
-    assert!(store.latest(String::new()).await.unwrap().is_none());
+    assert!(local.latest == edited.latest);
+    assert!(store.latest("").await.unwrap().is_none());
     assert_eq!(
         fs::read_to_string(source.join("工作.md")).unwrap(),
         "# 笔记\n正文关键词"
@@ -536,17 +513,13 @@ async fn imports_markdown_before_sending_and_retains_the_local_copy() {
     fs::write(source.join("Conflict.md"), "Keep my local copy").unwrap();
     assert_eq!(store.import(source).await.unwrap().added, 1);
     assert_eq!(
-        store.sync_import(&api, &token, String::new()).await,
+        store.sync_import(&api, &token, "").await,
         Err(Error::NoteConflict)
     );
-    let conflict = store.latest(String::new()).await.unwrap().unwrap();
+    let conflict = store.latest("").await.unwrap().unwrap();
     assert_eq!(conflict.latest.markdown, "Keep my local copy");
-    assert!(
-        !store
-            .sync_import(&api, &token, String::new())
-            .await
-            .unwrap()
-    );
+    assert!(conflict.pending.as_ref() == Some(&conflict.latest));
+    assert!(!store.sync_import(&api, &token, "").await.unwrap());
     server.abort();
 }
 
@@ -588,11 +561,11 @@ async fn migrates_legacy_drafts_once_without_removing_the_old_database() {
             .await
             .is_err()
     );
-    assert!(store.find(id.clone()).await.unwrap().is_none());
+    assert!(store.find(&id).await.unwrap().is_none());
     store.migrate(&old_path, async { Ok(key) }).await.unwrap();
-    assert_eq!(store.latest(String::new()).await.unwrap().unwrap().id, id);
+    assert_eq!(store.latest("").await.unwrap().unwrap().id, id);
     store
-        .save(Draft::synced(id.clone(), 2, NoteText::default()))
+        .save(&Draft::synced(id.clone(), 2, NoteText::default()))
         .await
         .unwrap();
     drop(store);
@@ -606,6 +579,6 @@ async fn migrates_legacy_drafts_once_without_removing_the_old_database() {
         .unwrap();
     drop(old_lock);
     assert!(old_path.exists());
-    assert!(store.latest(String::new()).await.unwrap().is_none());
-    assert_eq!(store.find(id).await.unwrap().unwrap().revision, 2);
+    assert!(store.latest("").await.unwrap().is_none());
+    assert_eq!(store.find(&id).await.unwrap().unwrap().revision, 2);
 }

@@ -6,7 +6,7 @@ use std::{
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use reqwest::{Client, RequestBuilder, StatusCode, Url};
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
@@ -452,24 +452,32 @@ impl Api {
         &self,
         token: &str,
         id: &str,
-        note: &workspace_protocol::Note,
+        revision: i64,
+        text: &workspace_protocol::NoteText,
     ) -> Result<i64, Error> {
+        #[derive(Serialize)]
+        struct NoteWrite<'a> {
+            revision: i64,
+            #[serde(flatten)]
+            text: &'a workspace_protocol::NoteText,
+        }
+
         let reply = self
             .client
             .put(self.url(&format!("/v1/notes/{id}"))?)
             .bearer_auth(token)
-            .json(note)
+            .json(&NoteWrite { revision, text })
             .send()
             .await
             .map_err(|_| Error::Unavailable)?;
         if reply.status() == StatusCode::CONFLICT {
             return Err(Error::NoteConflict);
         }
-        let revision: i64 = decode(expect_status(reply, StatusCode::OK)?).await?;
-        if note.revision.checked_add(1) != Some(revision) {
+        let next_revision: i64 = decode(expect_status(reply, StatusCode::OK)?).await?;
+        if revision.checked_add(1) != Some(next_revision) {
             return Err(Error::InvalidResponse);
         }
-        Ok(revision)
+        Ok(next_revision)
     }
 
     pub async fn delete_note(&self, token: &str, id: &str, revision: i64) -> Result<(), Error> {
