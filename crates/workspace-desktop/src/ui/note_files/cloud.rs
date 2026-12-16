@@ -162,7 +162,7 @@ impl NoteFiles {
             return;
         }
         self.note_owner.set(Some(user));
-        let current = self.current();
+        let mut current = Arc::new(self.current());
         let outbox = match self.outbox(user).await {
             Ok(outbox) => outbox,
             Err(error) => {
@@ -196,13 +196,7 @@ impl NoteFiles {
                 return;
             };
             if let Err(error) = self
-                .checkpoint(
-                    &outbox,
-                    state.id,
-                    state.revision,
-                    state.pending,
-                    Arc::new(current),
-                )
+                .checkpoint(&outbox, state.id, state.revision, state.pending, current)
                 .await
             {
                 self.cloud_error.set(Some(error));
@@ -215,7 +209,9 @@ impl NoteFiles {
         self.cloud_error.set(None);
         // Resolve any unacknowledged write before sending the latest text.
         for _ in 0..2 {
-            let current = Arc::new(self.current());
+            if untracked(|| self.differs(&current)) {
+                current = Arc::new(self.current());
+            }
             if !current.valid() {
                 // The next checkpoint preserves the newer text locally and reports the limit.
                 return;
@@ -270,8 +266,8 @@ impl NoteFiles {
                         })
                         .await
                     } else {
-                        let latest = Arc::new(self.current());
-                        self.checkpoint(&outbox, id.clone(), revision, None, latest)
+                        current = Arc::new(self.current());
+                        self.checkpoint(&outbox, id.clone(), revision, None, Arc::clone(&current))
                             .await
                     };
                     if !self.is_active(user, &id) {
