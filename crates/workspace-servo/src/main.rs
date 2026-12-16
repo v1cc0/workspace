@@ -247,7 +247,34 @@ impl WebViewDelegate for Delegate {
 }
 
 fn json_string_fits(text: &str, bytes: usize) -> bool {
-    text.len() <= bytes && serde_json::to_string(text).is_ok_and(|value| value.len() <= bytes)
+    struct Budget(usize);
+
+    impl Write for Budget {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0 = self
+                .0
+                .checked_sub(buf.len())
+                .ok_or(io::ErrorKind::InvalidData)?;
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    // Count Serde's escaped bytes without allocating a second copy of the text.
+    text.len() <= bytes && serde_json::to_writer(Budget(bytes), text).is_ok()
+}
+
+#[cfg(test)]
+#[test]
+fn json_string_fits_counts_quotes_and_escaped_bytes() {
+    for text in ["", "plain", "中文", "\"\\\n\t\0"] {
+        let len = serde_json::to_string(text).unwrap().len();
+        assert!(json_string_fits(text, len), "{text:?} should fit exactly");
+        assert!(!json_string_fits(text, len - 1), "{text:?} is too long");
+    }
 }
 
 fn context_address(url: &Url) -> Option<String> {
