@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use mermaid_rs_renderer::{RenderOptions, Theme};
@@ -144,7 +144,7 @@ pub(crate) fn notes(
     let picker = signal(None);
     let window = nsh_core::element::desktop::current_window();
     let closing = signal(false);
-    window.clone().on_close_press(move |_| closing.set(true));
+    window.on_close_press(move |_| closing.set(true));
     effect(move || {
         if closing.get() && !files.busy.get() {
             #[cfg(not(any(target_os = "linux", target_os = "windows")))]
@@ -433,7 +433,7 @@ pub(crate) fn notes(
 
 // Shorten large PNG destinations only while parsing. Accept the result only if
 // every temporary URL resolves to a paragraph image, in source order.
-fn inline_png_document(markdown: &str, parser: &Parser) -> Option<Document> {
+fn inline_png_document(markdown: &str, parser: impl FnOnce() -> Parser) -> Option<Document> {
     const PREFIX: &str = "](data:image/png;base64,";
     const MIN_SIZE: usize = 4096;
     if markdown.len() < MIN_SIZE || !markdown.contains(PREFIX) {
@@ -463,7 +463,7 @@ fn inline_png_document(markdown: &str, parser: &Parser) -> Option<Document> {
         return None;
     }
     compact.push_str(&markdown[from..]);
-    let mut document = parser.markdown(&compact);
+    let mut document = parser().markdown(&compact);
     let mut remaining = images.into_iter().peekable();
     for block in &mut document.blocks {
         if let Block::Paragraph { content, .. } = block {
@@ -486,13 +486,15 @@ fn preview(
     generation: Signal<Option<u64>>,
 ) -> impl IntoElement {
     let selection = signal(SharedString::default());
-    let extensions = vec![MarkdownExtension::language("mermaid", "mermaid")];
-    let parser = Parser::new()
-        .extensions(extensions.clone())
-        .plugins(&use_context::<MarkdownPlugins>().unwrap_or_default());
-    let document = match inline_png_document(&markdown, &parser) {
+    let mermaid = || MarkdownExtension::language("mermaid", "mermaid");
+    let compact = inline_png_document(&markdown, || {
+        Parser::new()
+            .extension(mermaid())
+            .plugins(&use_context::<MarkdownPlugins>().unwrap_or_default())
+    });
+    let document = match compact {
         Some(parsed) => text_view().document(parsed),
-        None => text_view().markdown(markdown),
+        None => text_view().markdown(markdown).extensions(vec![mermaid()]),
     };
     let document = document
         .selectable(true)
@@ -523,8 +525,7 @@ fn preview(
                 ..Default::default()
             }
         })
-        .extensions(extensions)
-        .render_custom(move |node: &CustomNode| mermaid_preview(zoom, node.text.clone()))
+        .render_custom(move |node: &CustomNode| mermaid_preview(zoom, &node.text))
         .render_image(
             move |InContext(source, _): &InContext<Image, TextViewImageContext>| {
                 render_note_image(zoom, source, generation)
@@ -544,7 +545,7 @@ fn render_note_image(zoom: Zoom, source: &Image, generation: Signal<Option<u64>>
     let label: SharedString = if source.alt.is_empty() {
         "笔记图片".into()
     } else {
-        source.alt.clone().into()
+        Arc::<str>::from(source.alt.as_str()).into()
     };
     if let Some(url) = note_image::remote_url(&source.src) {
         let loaded = resource(
@@ -552,7 +553,7 @@ fn render_note_image(zoom: Zoom, source: &Image, generation: Signal<Option<u64>>
             |(url, g), _| async move {
                 note_image::load(url, g)
                     .await
-                    .map(|(src, size)| (g, src, size))
+                    .map(|(src, size)| (g, ImageSrc::from(src), size))
             },
         );
         let decode_failed = signal(None::<u64>);
@@ -561,12 +562,15 @@ fn render_note_image(zoom: Zoom, source: &Image, generation: Signal<Option<u64>>
                 return image_status("[需连接隧道才能加载外链图片]");
             };
             if !loaded.loading()
-                && (loaded.error().is_some() || decode_failed.get() == Some(current))
+                && (loaded.with_error(|error| error.is_some())
+                    || decode_failed.get() == Some(current))
             {
                 return image_status("[无法加载外链图片]");
             }
-            if let Some((g, src, size)) = loaded.get().filter(|(g, ..)| *g == current) {
-                return note_picture(zoom, src.into(), size, label.clone())
+            if let Some((g, src, size)) =
+                loaded.with(|value| value.filter(|(g, ..)| *g == current).cloned())
+            {
+                return note_picture(zoom, src, size, label.clone())
                     .test_id("note-remote-image")
                     .on_error(move |_: &str| decode_failed.set(Some(g)))
                     .into_element();
@@ -589,7 +593,8 @@ fn render_note_image(zoom: Zoom, source: &Image, generation: Signal<Option<u64>>
     else {
         return image_status("[PNG 无法预览]");
     };
-    note_picture(zoom, source.src.clone().into(), size, label)
+    let src = Arc::<str>::from(source.src.as_str());
+    note_picture(zoom, src.into(), size, label)
         .test_id("note-inline-png")
         .into_element()
 }
@@ -616,7 +621,8 @@ fn note_picture(
         .object_fit(nsh_core::ResizeMode::Contain)
 }
 
-fn mermaid_preview(zoom: Zoom, source: String) -> impl IntoElement {
+fn mermaid_preview(zoom: Zoom, source: &str) -> impl IntoElement + use<> {
+    let source = SharedString::from(Arc::<str>::from(source));
     let input = source.clone();
     let diagram = resource(
         move || Some((input.clone(), dark())),
@@ -677,17 +683,19 @@ fn render_mermaid(source: &str, theme: Theme) -> Option<(ImageSrc, Size<Points>)
 
 #[cfg(test)]
 mod selection_tests {
-    use super::{Parser, inline_png_document, selection_markdown};
+    use super::{MarkdownExtension, Parser, inline_png_document, selection_markdown};
 
     #[test]
     fn large_png_preview_matches_the_full_parser_and_preserves_literals() {
-        let parser = Parser::new();
+        let parser = || Parser::new().extension(MarkdownExtension::language("mermaid", "mermaid"));
         let url = format!("data:image/png;base64,{}", "aB+/".repeat(1024));
         let image = format!("![图🙂]({url})");
-        let note = format!("# Test\n\n{image} ![second]({url}AA==)\n\nAfter");
+        let note = format!(
+            "# Test\n\n{image} ![second]({url}AA==)\n\n```mermaid\nflowchart LR\n  A --> B\n```\n\nAfter"
+        );
         assert_eq!(
-            inline_png_document(&note, &parser).unwrap(),
-            parser.markdown(&note)
+            inline_png_document(&note, parser).unwrap(),
+            parser().markdown(&note)
         );
         for literal in [
             format!("`{image}`"),
@@ -695,8 +703,9 @@ mod selection_tests {
             format!("[link]({url})"),
             format!("{image}\n\n> {image}"),
         ] {
-            assert!(inline_png_document(&literal, &parser).is_none());
+            assert!(inline_png_document(&literal, parser).is_none());
         }
+        assert!(inline_png_document("# Short note", || unreachable!()).is_none());
     }
 
     #[test]
