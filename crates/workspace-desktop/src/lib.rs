@@ -60,13 +60,13 @@ fn workspace(persist_scale: bool) -> impl IntoElement {
     let zoom = ui::Zoom::install(persist_scale);
     let draft = signal(SAMPLE.to_owned());
     let browser_mode = signal(false);
-    let (account, account_status, account_state) = account::account_control();
+    let (account, account_status, account_state) = account::account_control(zoom);
     let assistant_panel = ui::assistant::AssistantPanel::new();
     let (editor, note_actions, title, notes_status, note_assistant) =
-        ui::notes(draft, browser_mode, account_state);
+        ui::notes(zoom, draft, browser_mode, account_state);
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     let (browser, sites_menu, browser_status) =
-        browser::browser_view(browser_mode, note_assistant, assistant_panel);
+        browser::browser_view(zoom, browser_mode, note_assistant, assistant_panel);
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     let browser_status = ui::Feedback::default;
     #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -86,6 +86,7 @@ fn workspace(persist_scale: bool) -> impl IntoElement {
             .child(title),
     );
     let navigation = ui::navigation_tabs(
+        zoom,
         browser_mode,
         note_actions,
         #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -144,6 +145,7 @@ fn workspace(persist_scale: bool) -> impl IntoElement {
     let content = content.child(page(true).child(browser));
     shell
         .child(ui::assistant::split(
+            zoom,
             content,
             browser_mode,
             note_assistant,
@@ -151,11 +153,13 @@ fn workspace(persist_scale: bool) -> impl IntoElement {
             assistant_panel,
         ))
         .child(ui::status_bar(
+            zoom,
             browser_mode,
             account_status,
             browser_status,
             notes_status,
             ui::search::workspace_search(
+                zoom,
                 browser_mode,
                 note_assistant,
                 assistant_panel,

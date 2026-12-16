@@ -37,6 +37,7 @@ const COMPOSER_MAX_LINES: f32 = 6.0;
 const CONTEXT_TURNS: usize = workspace_protocol::model::HISTORY_TURNS;
 
 pub(crate) fn split(
+    zoom: Zoom,
     content: impl IntoElement,
     browser: Signal<bool>,
     notes: NoteAssistant,
@@ -44,7 +45,6 @@ pub(crate) fn split(
     panel: AssistantPanel,
 ) -> impl IntoElement {
     let scope = computed(move || account.conversation_scope());
-    let zoom = Zoom::current();
     let expanded = panel.expanded;
     let panel_visible = signal(true);
     let split_frame = element_ref();
@@ -168,6 +168,7 @@ pub(crate) fn split(
                                 .ease_out()
                                 .child(dynamic(move || {
                                     chat(
+                                        zoom,
                                         expanded,
                                         browser,
                                         notes,
@@ -537,6 +538,7 @@ fn append_composer_text_preserves_draft_and_rejects_overflow() {
 }
 
 fn chat(
+    zoom: Zoom,
     expanded: Signal<bool>,
     browser: Signal<bool>,
     notes: NoteAssistant,
@@ -550,7 +552,6 @@ fn chat(
         _ => Tab::Notes,
     };
     let chat_owner = Owner::current();
-    let zoom = Zoom::current();
     let toolbar_button_height = move || px((32.0 * zoom.factor()).min(40.0));
     let draft = signal(String::new());
     let pdf = signal(None::<Pdf>);
@@ -922,6 +923,7 @@ fn chat(
             .child(
                 view().items_end().child(
                     selection_menu(
+                        zoom,
                         text(move || {
                             turn.with(|turn| {
                                 turn.as_ref().map(|t| t.prompt.clone()).unwrap_or_default()
@@ -950,6 +952,7 @@ fn chat(
                 move || turn.with(|turn| turn.as_ref().is_some_and(|t| !t.reply.is_empty())),
                 move || {
                     selection_menu(
+                        zoom,
                         text_view()
                             .test_id("assistant-response")
                             .markdown(move || {
@@ -1080,6 +1083,7 @@ fn chat(
                                 .then(|| text(detail).selectable(true).text_size(zoom.size(13.0))),
                         )
                         .child(view().items_start().child(action_button(
+                            zoom,
                             "assistant-apply",
                             move || label,
                             false,
@@ -1161,6 +1165,7 @@ fn chat(
                                 .child(image(src).label("待发送图片").w(zoom.size(40.0)).h(zoom.size(40.0)))
                                 .child(text("已附加图片").min_w_0().flex_1().text_size(zoom.size(12.0)))
                                 .child(action_button(
+                                    zoom,
                                     "assistant-remove-image",
                                     || "移除图片",
                                     false,
@@ -1178,6 +1183,7 @@ fn chat(
                                 file.as_ref().map(|file| file.name.clone()).unwrap_or_default()
                             })).test_id("assistant-pdf-name").truncate().min_w_0().flex_1().text_size(zoom.size(12.0)))
                             .child(action_button(
+                                zoom,
                                 "assistant-remove-pdf",
                                 || "移除 PDF",
                                 false,
@@ -1227,7 +1233,7 @@ fn chat(
                         }))
                 }))
                 .child(
-                    input_selection_menu(text_input()
+                    input_selection_menu(zoom, text_input()
                         .element_ref(&input)
                         .on_selection_change(move |range: &nsh_core::element::Selection| { input_selection.replace(*range); })
                         .test_id("assistant-input")
@@ -1266,6 +1272,7 @@ fn chat(
                         .child(when(
                             move || active_tab() == Tab::Notes && pdf.with(Option::is_none),
                             move || action_button(
+                                zoom,
                                 "assistant-attach-pdf",
                                 || "添加 PDF",
                                 false,
@@ -1303,22 +1310,23 @@ fn chat(
                         ))
                         .child({
                             let disabled = move || busy.get() || loading.get() || picking.get() || pdf.with(Option::is_some) || draft.with(|value| value.trim().is_empty());
-                            styled_menu(Align::End)
+                            styled_menu(zoom, Align::End)
                                 .placement(Placement::Top)
                                 .trigger(
-                                    action_button("assistant-generate-image", || "生成图片", false, disabled, || {})
+                                    action_button(zoom, "assistant-generate-image", || "生成图片", false, disabled, || {})
                                         .icon(Some(IconName::Image))
                                         .px(zoom.size(6.0))
                                         .h(toolbar_button_height),
                                 )
                                 .children(ImageRatio::ALL.into_iter().map(|ratio| {
-                                    menu_action(image_ratio_id(ratio), move || ratio.label(), disabled, move || {
+                                    menu_action(zoom, image_ratio_id(ratio), move || ratio.label(), disabled, move || {
                                         send(SendMode::Image(ratio));
                                         input.focus();
                                     })
                                 }))
                         })
                         .child(action_button(
+                            zoom,
                             "assistant-send",
                             move || if busy.get() { "停止" } else { "发送" },
                             true,
@@ -1389,6 +1397,7 @@ fn generated_image(
         });
     let actions = actions
         .child(action_button(
+            zoom,
             "assistant-open-image",
             || "打开图片",
             false,
@@ -1396,6 +1405,7 @@ fn generated_image(
             move || open_system_image(open_image.clone(), owner, saved),
         ))
         .child(action_button(
+            zoom,
             "assistant-image-to-note",
             || "追加到笔记",
             false,
@@ -1424,6 +1434,7 @@ fn generated_image(
             },
         ))
         .child(action_button(
+            zoom,
             "assistant-image-to-chat",
             || "插入到聊天",
             false,
@@ -1437,6 +1448,7 @@ fn generated_image(
             },
         ))
         .child(action_button(
+            zoom,
             "assistant-save-image",
             || "保存 PNG",
             false,

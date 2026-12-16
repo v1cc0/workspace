@@ -27,6 +27,7 @@ fn cloud_status() -> (u64, bool) {
 }
 
 pub(crate) fn browser_view(
+    zoom: Zoom,
     selected: Signal<bool>,
     notes: NoteAssistant,
     assistant: AssistantPanel,
@@ -35,7 +36,6 @@ pub(crate) fn browser_view(
     impl IntoIterator<Item = impl IntoElement>,
     impl Fn() -> Feedback + Copy,
 ) {
-    let zoom = Zoom::current();
     let field = element_ref();
     effect(move || {
         if selected.get() {
@@ -159,7 +159,7 @@ pub(crate) fn browser_view(
         }
     };
 
-    let network_action = browser_network_action(local, move || {
+    let network_action = browser_network_action(zoom, local, move || {
         let use_local = !local.get_untracked();
         let reopen = loaded_url.get().filter(|_| !use_local && cloud_status().1);
         batch(|| {
@@ -172,6 +172,7 @@ pub(crate) fn browser_view(
     });
     let owner = Owner::current();
     let open_external = menu_action_icon(
+        zoom,
         "browser-open-external",
         || "在默认浏览器打开",
         IconName::ExternalLink,
@@ -202,6 +203,7 @@ pub(crate) fn browser_view(
     ]
     .map(move |(site, url)| {
         menu_action_icon(
+            zoom,
             site,
             move || site,
             IconName::Bookmark,
@@ -221,6 +223,7 @@ pub(crate) fn browser_view(
                 .gap(zoom.size(6.0))
                 .child(
                     action_button(
+                        zoom,
                         "browser-back",
                         || "后退",
                         false,
@@ -231,6 +234,7 @@ pub(crate) fn browser_view(
                 )
                 .child(
                     action_button(
+                        zoom,
                         "browser-forward",
                         || "前进",
                         false,
@@ -241,6 +245,7 @@ pub(crate) fn browser_view(
                 )
                 .child(
                     action_button(
+                        zoom,
                         "browser-reload",
                         || "刷新",
                         false,
@@ -258,12 +263,14 @@ pub(crate) fn browser_view(
                         .basis(zoom.size(120.0))
                         .min_w_0()
                         .child(browser_address(
+                            zoom,
                             field,
                             move || address.get(),
                             move |value| address.set(value.to_owned()),
                             navigate,
                         ))
                         .child(action_button(
+                            zoom,
                             "browser-open",
                             || "打开",
                             true,
@@ -367,6 +374,7 @@ pub(crate) fn browser_view(
                     .min_h_0()
                     .child(browser)
                     .child(browser_context_menu(
+                        zoom,
                         context,
                         notes,
                         assistant,

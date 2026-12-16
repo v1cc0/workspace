@@ -119,7 +119,9 @@ pub(crate) struct Account {
     tunnel_task: Stored<Option<Spawned<()>>>,
 }
 
-pub(crate) fn account_control() -> (impl IntoElement, impl Fn() -> ui::Feedback + Copy, Account) {
+pub(crate) fn account_control(
+    zoom: ui::Zoom,
+) -> (impl IntoElement, impl Fn() -> ui::Feedback + Copy, Account) {
     let api = config::public_origin().and_then(|origin| Api::new(&origin));
     let status = signal(match &api {
         Ok(_) => Status::Busy("正在恢复登录…"),
@@ -196,6 +198,7 @@ pub(crate) fn account_control() -> (impl IntoElement, impl Fn() -> ui::Feedback 
         .flex_shrink_0()
         .child(
             ui::action_button(
+                zoom,
                 "account-action",
                 move || status.get().action(),
                 false,
@@ -213,6 +216,7 @@ pub(crate) fn account_control() -> (impl IntoElement, impl Fn() -> ui::Feedback 
             move || status.with(Status::has_session),
             move || {
                 ui::account_menu(
+                    zoom,
                     move || match status.get() {
                         Status::SignedIn(profile, _) | Status::Unverified(Some(profile)) => {
                             format!("GitHub · @{}", profile.login)

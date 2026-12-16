@@ -13,6 +13,7 @@ use crate::{
 };
 
 pub(crate) fn workspace_search(
+    zoom: Zoom,
     browser: Signal<bool>,
     notes: NoteAssistant,
     chat: AssistantPanel,
@@ -20,7 +21,6 @@ pub(crate) fn workspace_search(
 ) -> impl IntoElement {
     let open = signal(false);
     let input = element_ref();
-    let zoom = Zoom::current();
     popover()
         .open(move || Some(open.get()))
         .on_open_change(move |event: &PopoverEvent| {
@@ -72,11 +72,12 @@ pub(crate) fn workspace_search(
                 .child(text("搜索笔记和对话").text_size(zoom.size(13.0)).truncate()),
         )
         .child(dynamic(move || {
-            search_panel(open, input, browser, notes, chat, account)
+            search_panel(zoom, open, input, browser, notes, chat, account)
         }))
 }
 
 fn search_panel(
+    zoom: Zoom,
     open: Signal<bool>,
     input: ElementRef,
     browser: Signal<bool>,
@@ -84,7 +85,6 @@ fn search_panel(
     chat: AssistantPanel,
     account: Account,
 ) -> impl IntoElement {
-    let zoom = Zoom::current();
     let files = notes.files;
     let owner = untracked(|| account.local_user());
     let query = signal(String::new());
@@ -200,6 +200,7 @@ fn search_panel(
                         .min_w_0(),
                 )
                 .child(action_button(
+                    zoom,
                     "workspace-search-submit",
                     || "搜索",
                     true,
@@ -218,7 +219,7 @@ fn search_panel(
                         view()
                             .gap_2()
                             .p_1()
-                            .child(status_text("workspace-search-notes", move || {
+                            .child(status_text(zoom, "workspace-search-notes", move || {
                                 if owner.is_some() && local.with(Option::is_none)
                                     || account.notes_user().is_some() && cloud.with(Option::is_none)
                                 {
@@ -237,6 +238,7 @@ fn search_panel(
                                 move || current.get(),
                                 move || {
                                     action_button(
+                                        zoom,
                                         "workspace-search-current-note",
                                         || "当前笔记",
                                         false,
@@ -255,6 +257,7 @@ fn search_panel(
                                 |(note, _)| note.id.clone(),
                                 move |hit, _| {
                                     action_button(
+                                        zoom,
                                         "workspace-search-note-result",
                                         move || {
                                             hit.with(|(note, _)| {
@@ -290,7 +293,7 @@ fn search_panel(
                                     .min_w_0()
                                 },
                             ))
-                            .child(status_text("workspace-search-chat", move || {
+                            .child(status_text(zoom, "workspace-search-chat", move || {
                                 chat.status()
                                     .unwrap_or_else(|| {
                                         if matches.with(Vec::is_empty) {
@@ -313,6 +316,7 @@ fn search_panel(
                                 |(index, _)| *index,
                                 move |hit, _| {
                                     action_button(
+                                        zoom,
                                         "workspace-search-chat-result",
                                         move || hit.with(|(_, snippet)| snippet.clone()),
                                         false,
@@ -341,6 +345,7 @@ fn search_panel(
                     .flex_row()
                     .gap_2()
                     .child(action_button(
+                        zoom,
                         "workspace-search-prev",
                         || "上一页",
                         false,
@@ -348,6 +353,7 @@ fn search_panel(
                         move || page.update(|page| *page = page.saturating_sub(1)),
                     ))
                     .child(action_button(
+                        zoom,
                         "workspace-search-next",
                         || "下一页",
                         false,

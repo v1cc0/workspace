@@ -128,6 +128,7 @@ fn selection_markdown(selected: &str) -> Option<String> {
 }
 
 pub(crate) fn notes(
+    zoom: Zoom,
     draft: Signal<String>,
     browser: Signal<bool>,
     account: Account,
@@ -138,7 +139,6 @@ pub(crate) fn notes(
     impl Fn() -> Feedback + Copy,
     NoteAssistant,
 ) {
-    let zoom = Zoom::current();
     let files = NoteFiles::new(draft, account);
     let picker = signal(None);
     let window = nsh_core::element::desktop::current_window();
@@ -196,6 +196,7 @@ pub(crate) fn notes(
     });
     let actions = [
         menu_action_icon(
+            zoom,
             "note-render",
             move || {
                 if rendered.get() {
@@ -209,6 +210,7 @@ pub(crate) fn notes(
             move || rendered.update(|current| *current = !*current),
         ),
         menu_action_icon(
+            zoom,
             "note-new",
             || "新建笔记",
             IconName::Plus,
@@ -216,6 +218,7 @@ pub(crate) fn notes(
             move || files.run(files.create()),
         ),
         menu_action_icon(
+            zoom,
             "note-open-cloud",
             || "打开云端笔记",
             IconName::Cloud,
@@ -223,6 +226,7 @@ pub(crate) fn notes(
             move || picker.set(account.notes_user().map(|user| (user, false))),
         ),
         menu_action_icon(
+            zoom,
             "note-open-local",
             || "打开本机笔记",
             IconName::Folder,
@@ -230,6 +234,7 @@ pub(crate) fn notes(
             move || picker.set(account.local_user().map(|user| (user, true))),
         ),
         menu_action_icon(
+            zoom,
             "note-recover",
             || "恢复待同步笔记",
             IconName::RotateCcw,
@@ -237,6 +242,7 @@ pub(crate) fn notes(
             move || files.run(files.recover(false)),
         ),
         menu_action_icon(
+            zoom,
             "note-open",
             move || {
                 if account.local_user().is_some() {
@@ -256,6 +262,7 @@ pub(crate) fn notes(
             },
         ),
         menu_action_icon(
+            zoom,
             "note-save",
             || "保存",
             IconName::Download,
@@ -263,6 +270,7 @@ pub(crate) fn notes(
             save,
         ),
         menu_action_icon(
+            zoom,
             "note-save-as",
             || "另存为 Markdown",
             IconName::FileCode,
@@ -270,6 +278,7 @@ pub(crate) fn notes(
             move || files.run(files.save(true)),
         ),
         menu_action_icon(
+            zoom,
             "note-save-pdf",
             || "另存为 PDF",
             IconName::FileText,
@@ -277,6 +286,7 @@ pub(crate) fn notes(
             move || files.run(files.save_pdf()),
         ),
         menu_action_icon(
+            zoom,
             "vim-mode",
             move || {
                 if mode.get() == vim::Mode::Off {
@@ -297,6 +307,7 @@ pub(crate) fn notes(
             },
         ),
         menu_action_icon(
+            zoom,
             "note-delete",
             || "删除笔记",
             IconName::Trash2,
@@ -307,7 +318,8 @@ pub(crate) fn notes(
     let title_ref = element_ref();
     let title_selection = stored(Selection::default());
     let title = input_selection_menu(
-        title_field()
+        zoom,
+        title_field(zoom)
             .element_ref(&title_ref)
             .value(move || files.title.get())
             .readonly(files.deleting)
@@ -326,14 +338,14 @@ pub(crate) fn notes(
         .flex_1()
         .min_h_0()
         .gap(zoom.size(8.0))
-        .child(when(
-            move || picker.get().is_some() && !browser.get(),
-            move || note_picker::picker(account, picker, files),
-        ))
+        .child(dynamic(move || {
+            let selection = picker.get()?;
+            (!browser.get()).then(|| note_picker::picker(zoom, account, picker, selection, files))
+        }))
         .child(when(
             move || !rendered.get() && mode.get() != vim::Mode::Off,
             move || {
-                status_text("editor-keys", move || match mode.get() {
+                status_text(zoom, "editor-keys", move || match mode.get() {
                     vim::Mode::Normal => {
                         "Vim · 普通  |  h j k l 移动 · i / a 插入 · 0 / $ 行首尾".into()
                     }
@@ -379,6 +391,7 @@ pub(crate) fn notes(
                 #[cfg(any(target_os = "linux", target_os = "windows"))]
                 let field = nsh_platform_gpui::fold_base64(field);
                 input_selection_menu(
+                    zoom,
                     field,
                     editor,
                     move || draft.get_untracked(),
@@ -409,7 +422,9 @@ pub(crate) fn notes(
                     .flex_1()
                     .min_h_0()
                     .p(zoom.size(8.0))
-                    .child(dynamic(move || preview(draft.get(), assistant, generation)))
+                    .child(dynamic(move || {
+                        preview(zoom, draft.get(), assistant, generation)
+                    }))
             },
         ));
     (page, actions, title, move || files.feedback(), assistant)
@@ -464,11 +479,11 @@ fn inline_png_document(markdown: &str, parser: &Parser) -> Option<Document> {
 }
 
 fn preview(
+    zoom: Zoom,
     markdown: String,
     notes: NoteAssistant,
     generation: Signal<Option<u64>>,
 ) -> impl IntoElement {
-    let zoom = Zoom::current();
     let selection = signal(SharedString::default());
     let extensions = vec![MarkdownExtension::language("mermaid", "mermaid")];
     let parser = Parser::new()
@@ -508,22 +523,23 @@ fn preview(
             }
         })
         .extensions(extensions)
-        .render_custom(|node: &CustomNode| mermaid_preview(node.text.clone()))
+        .render_custom(move |node: &CustomNode| mermaid_preview(zoom, node.text.clone()))
         .render_image(
             move |InContext(source, _): &InContext<Image, TextViewImageContext>| {
-                render_note_image(source, generation)
+                render_note_image(zoom, source, generation)
             },
         )
         .w_full()
         .text_color(move || theme().foreground);
     selection_menu(
+        zoom,
         document,
         move || selection.get_untracked().to_string(),
         notes,
     )
 }
 
-fn render_note_image(source: &Image, generation: Signal<Option<u64>>) -> AnyElement {
+fn render_note_image(zoom: Zoom, source: &Image, generation: Signal<Option<u64>>) -> AnyElement {
     let label: SharedString = if source.alt.is_empty() {
         "笔记图片".into()
     } else {
@@ -549,7 +565,7 @@ fn render_note_image(source: &Image, generation: Signal<Option<u64>>) -> AnyElem
                 return image_status("[无法加载外链图片]");
             }
             if let Some((g, src, size)) = loaded.get().filter(|(g, ..)| *g == current) {
-                return note_picture(src.into(), size, label.clone())
+                return note_picture(zoom, src.into(), size, label.clone())
                     .test_id("note-remote-image")
                     .on_error(move |_: &str| decode_failed.set(Some(g)))
                     .into_element();
@@ -572,7 +588,7 @@ fn render_note_image(source: &Image, generation: Signal<Option<u64>>) -> AnyElem
     else {
         return image_status("[PNG 无法预览]");
     };
-    note_picture(source.src.clone().into(), size, label)
+    note_picture(zoom, source.src.clone().into(), size, label)
         .test_id("note-inline-png")
         .into_element()
 }
@@ -584,12 +600,12 @@ fn image_status(message: &'static str) -> AnyElement {
 }
 
 fn note_picture(
+    zoom: Zoom,
     src: ImageSrc,
     (width, height): (f32, f32),
     label: SharedString,
 ) -> nsh_core::element::Image {
     let ratio = width / height;
-    let zoom = Zoom::current();
     image(src.size(Size::new(px(width), px(height))))
         .label(label)
         .w(move || px((600.0 * zoom.factor()).min(window().height.0 * 0.82 * ratio)))
@@ -599,8 +615,7 @@ fn note_picture(
         .object_fit(nsh_core::ResizeMode::Contain)
 }
 
-fn mermaid_preview(source: String) -> impl IntoElement {
-    let zoom = Zoom::current();
+fn mermaid_preview(zoom: Zoom, source: String) -> impl IntoElement {
     let input = source.clone();
     let diagram = resource(
         move || Some((input.clone(), dark())),

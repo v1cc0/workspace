@@ -2,7 +2,7 @@ use nsh_base::ContextMenuEvents;
 use nsh_core::prelude::*;
 use workspace_protocol::servo::ContextMenu;
 
-use crate::ui::{NoteAssistant, assistant::AssistantPanel, menu_action, styled_context_menu};
+use crate::ui::{NoteAssistant, Zoom, assistant::AssistantPanel, menu_action, styled_context_menu};
 
 #[derive(Clone, PartialEq, serde::Deserialize)]
 pub(super) struct MenuAt(pub u64, pub f32, pub f32, pub ContextMenu);
@@ -23,6 +23,7 @@ enum Destination {
 }
 
 pub(super) fn browser_context_menu(
+    zoom: Zoom,
     context: Signal<Option<MenuAt>>,
     notes: NoteAssistant,
     assistant: AssistantPanel,
@@ -34,6 +35,7 @@ pub(super) fn browser_context_menu(
             move || context.with(|at| at.as_ref().and_then(|at| value(&at.3)).is_some()),
             move || {
                 menu_action(
+                    zoom,
                     id,
                     move || label,
                     || false,

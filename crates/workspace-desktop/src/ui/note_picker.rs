@@ -9,12 +9,12 @@ use crate::{
 };
 
 pub(super) fn picker(
+    zoom: Zoom,
     account: Account,
     open: Signal<Option<(i64, bool)>>,
+    (owner, local): (i64, bool),
     files: NoteFiles,
 ) -> impl IntoElement {
-    let zoom = Zoom::current();
-    let (owner, local) = open.get_untracked().expect("open note picker");
     let label = if local {
         "打开本机笔记"
     } else {
@@ -74,16 +74,16 @@ pub(super) fn picker(
                         .shadow_md()
                         .child(text(label).text_size(zoom.size(16.0)).font_weight(FontWeight::SEMIBOLD))
                         .child(view().flex_row().gap(zoom.size(6.0)).child(
-                            field().test_id("note-search").label("搜索标题和正文").placeholder("搜索标题和正文")
+                            field(zoom).test_id("note-search").label("搜索标题和正文").placeholder("搜索标题和正文")
                                 .element_ref(&search_field).value(move || query.get())
                                 .on_change(move |value: &str| query.set(value.to_owned()))
                                 .on_submit(move |_: &str| apply_search())
                                 .max_length(workspace_protocol::NOTE_SEARCH_LIMIT)
                                 .min_h(zoom.size(32.0)).px(zoom.size(8.0)).text_size(zoom.size(14.0)).flex_1().min_w_0(),
-                        ).child(action_button("note-search-submit", || "搜索", false, || false, apply_search)))
+                        ).child(action_button(zoom, "note-search-submit", || "搜索", false, || false, apply_search)))
                         .child(when(
                             move || result.with(|result| !matches!(result, Some(Ok(page)) if !page.notes.is_empty() && page.total.is_none())),
-                            move || status_text("note-picker-status", move || result.with(|result| match result {
+                            move || status_text(zoom, "note-picker-status", move || result.with(|result| match result {
                                 None => "正在读取笔记…".into(),
                                 Some(Ok(page)) if page.notes.is_empty() && !search.with(|text| text.trim().is_empty()) => "没有匹配的笔记".into(),
                                 Some(Ok(page)) if page.notes.is_empty() => "暂无笔记".into(),
@@ -102,6 +102,7 @@ pub(super) fn picker(
                                     }),
                                     |note| note.id.clone(),
                                     move |note, _| action_button(
+                                        zoom,
                                         if local { "local-note-row" } else { "cloud-note-row" },
                                         move || note.with(|note| if note.title.trim().is_empty() {
                                             "未命名笔记".to_owned()
@@ -124,13 +125,13 @@ pub(super) fn picker(
                         )
                         .child(
                             view().flex_row().flex_wrap().gap(zoom.size(8.0))
-                                .child(action_button("cloud-notes-prev", || "上一页", false,
+                                .child(action_button(zoom, "cloud-notes-prev", || "上一页", false,
                                     move || page.get() == 0 || result.with(Option::is_none),
                                     move || page.update(|page| *page = page.saturating_sub(1))))
-                                .child(action_button("cloud-notes-next", || "下一页", false,
+                                .child(action_button(zoom, "cloud-notes-next", || "下一页", false,
                                     move || !result.with(|result| matches!(result, Some(Ok(page)) if page.more)),
                                     move || page.update(|page| *page = page.saturating_add(1))))
-                                .child(action_button("cloud-notes-close", || "关闭", false, || false, move || open.set(None))),
+                                .child(action_button(zoom, "cloud-notes-close", || "关闭", false, || false, move || open.set(None))),
                         ),
                 ),
         )

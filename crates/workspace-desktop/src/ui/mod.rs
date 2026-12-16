@@ -49,12 +49,7 @@ impl Zoom {
         on_key_with("ctrl+-", options, move |_| zoom.step(-1));
         on_key_with("ctrl+=", options, move |_| zoom.step(1));
         on_key_with("ctrl+0", options, move |_| zoom.set(DEFAULT_WINDOW_SCALE));
-        provide_context(zoom);
         zoom
-    }
-
-    pub(crate) fn current() -> Self {
-        use_context().expect("Workspace zoom context")
     }
 
     pub(crate) fn factor(self) -> f32 {
@@ -199,13 +194,13 @@ pub(crate) fn fast_duration() -> f32 {
 }
 
 pub(crate) fn navigation_tabs(
+    zoom: Zoom,
     selected: Signal<bool>,
     notes: impl IntoIterator<Item = impl IntoElement>,
     #[cfg(any(target_os = "linux", target_os = "windows"))] sites: impl IntoIterator<
         Item = impl IntoElement,
     >,
 ) -> impl IntoElement {
-    let zoom = Zoom::current();
     let refs = [element_ref(), element_ref()];
     let navigation = view()
         .role(AccessibilityRole::Tablist)
@@ -215,9 +210,25 @@ pub(crate) fn navigation_tabs(
         .flex_row()
         .gap(zoom.size(4.0))
         .pb(px(4.0))
-        .child(nav_tab("tab-notes", "笔记", false, selected, refs, notes));
+        .child(nav_tab(
+            zoom,
+            "tab-notes",
+            "笔记",
+            false,
+            selected,
+            refs,
+            notes,
+        ));
     #[cfg(any(target_os = "linux", target_os = "windows"))]
-    let navigation = navigation.child(nav_tab("tab-browser", "浏览", true, selected, refs, sites));
+    let navigation = navigation.child(nav_tab(
+        zoom,
+        "tab-browser",
+        "浏览",
+        true,
+        selected,
+        refs,
+        sites,
+    ));
     navigation.child(
         view()
             .absolute()
@@ -237,6 +248,7 @@ pub(crate) fn navigation_tabs(
 }
 
 fn nav_tab(
+    zoom: Zoom,
     id: &'static str,
     label: &'static str,
     browser: bool,
@@ -244,7 +256,6 @@ fn nav_tab(
     refs: [ElementRef; 2],
     items: impl IntoIterator<Item = impl IntoElement>,
 ) -> impl IntoElement {
-    let zoom = Zoom::current();
     let open = signal(false);
     let focused = signal(false);
     let current = move || selected.get() == browser;
@@ -276,7 +287,7 @@ fn nav_tab(
             }
         });
     }
-    styled_menu(Align::Center)
+    styled_menu(zoom, Align::Center)
         // Keep the menu shadow below the underline.
         .offset(px(6.0))
         .open(move || Some(current() && open.get()))
@@ -332,7 +343,8 @@ fn nav_tab(
                                 }),
                         )
                         .child(
-                            menu_chevron().opacity(move || if current() { 1.0_f32 } else { 0.0 }),
+                            menu_chevron(zoom)
+                                .opacity(move || if current() { 1.0_f32 } else { 0.0 }),
                         ),
                 ),
         )
@@ -340,13 +352,13 @@ fn nav_tab(
 }
 
 pub(crate) fn action_button<L: Into<SharedString>>(
+    zoom: Zoom,
     id: &'static str,
     label: impl Fn() -> L + Copy + 'static,
     primary: bool,
     disabled: impl Fn() -> bool + 'static,
     press: impl Fn() + 'static,
 ) -> ButtonElement {
-    let zoom = Zoom::current();
     nsh_shadcn::button("")
         .label(None::<SharedString>)
         .accessibility_label(move || Some(label().into()))
@@ -371,13 +383,13 @@ pub(crate) fn action_button<L: Into<SharedString>>(
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub(crate) fn browser_address(
+    zoom: Zoom,
     handle: ElementRef,
     value: impl Fn() -> String + 'static,
     change: impl Fn(&str) + 'static,
     submit: impl Fn(&str) + 'static,
 ) -> impl IntoElement {
-    let zoom = Zoom::current();
-    field()
+    field(zoom)
         .element_ref(&handle)
         .value(value)
         .on_change(change)
@@ -392,8 +404,7 @@ pub(crate) fn browser_address(
         .text_size(zoom.size(14.0))
 }
 
-fn title_field() -> nsh_core::element::Input {
-    let zoom = Zoom::current();
+fn title_field(zoom: Zoom) -> nsh_core::element::Input {
     note_field()
         .bg(move || theme().background)
         .hover(|s| s.bg(move || theme().muted))
@@ -433,8 +444,7 @@ fn note_field() -> nsh_core::element::Input {
         .focus(|s| s.border_b_color(active_underline))
 }
 
-fn field() -> nsh_core::element::Input {
-    let zoom = Zoom::current();
+fn field(zoom: Zoom) -> nsh_core::element::Input {
     text_input()
         .border_1()
         .border_color(move || theme().input)
@@ -474,13 +484,13 @@ pub(crate) struct Feedback {
 }
 
 pub(crate) fn status_bar(
+    zoom: Zoom,
     browser: Signal<bool>,
     account: impl Fn() -> Feedback + Copy + 'static,
     remote: impl Fn() -> Feedback + Copy + 'static,
     notes: impl Fn() -> Feedback + Copy + 'static,
     search: impl IntoElement,
 ) -> impl IntoElement {
-    let zoom = Zoom::current();
     let side = || view().flex_1().min_w_0();
     let errors = move || {
         let page = if browser.get() { remote() } else { notes() };
@@ -498,23 +508,27 @@ pub(crate) fn status_bar(
         .py(zoom.size(6.0))
         .border_t_1()
         .border_color(move || theme().border)
-        .child(side().child(status_text("workspace-context", move || {
-            let context = if browser.get() {
-                remote().message
-            } else {
-                notes().message
-            };
-            joined(&context, &account().message)
-        })))
+        .child(
+            side().child(status_text(zoom, "workspace-context", move || {
+                let context = if browser.get() {
+                    remote().message
+                } else {
+                    notes().message
+                };
+                joined(&context, &account().message)
+            })),
+        )
         .child(search)
         .child(side().items_end().child(when(
             move || !errors().is_empty(),
-            move || error_details(errors),
+            move || error_details(zoom, errors),
         )))
 }
 
-fn error_details(errors: impl Fn() -> Vec<Diagnostic> + Copy + 'static) -> impl IntoElement {
-    let zoom = Zoom::current();
+fn error_details(
+    zoom: Zoom,
+    errors: impl Fn() -> Vec<Diagnostic> + Copy + 'static,
+) -> impl IntoElement {
     let close = element_ref();
     let open = signal(false);
     popover()
@@ -596,7 +610,7 @@ fn error_details(errors: impl Fn() -> Vec<Diagnostic> + Copy + 'static) -> impl 
                                             .text_size(zoom.size(14.0))
                                             .font_weight(FontWeight::SEMIBOLD),
                                     )
-                                    .child(status_text("error-log", move || {
+                                    .child(status_text(zoom, "error-log", move || {
                                         error.with(|e| e.detail.to_string())
                                     }))
                                     .child(
@@ -609,6 +623,7 @@ fn error_details(errors: impl Fn() -> Vec<Diagnostic> + Copy + 'static) -> impl 
                 .child(
                     view().items_end().child(
                         action_button(
+                            zoom,
                             "error-close",
                             || "关闭",
                             false,
@@ -629,13 +644,14 @@ fn joined(left: &str, right: &str) -> String {
 }
 
 fn status_text(
+    zoom: Zoom,
     id: &'static str,
     message: impl Fn() -> String + 'static,
 ) -> nsh_core::element::Text {
     text(message)
         .test_id(id)
         .min_w_0()
-        .text_size(Zoom::current().size(13.0))
+        .text_size(zoom.size(13.0))
         .text_color(move || theme().muted_foreground)
 }
 
@@ -661,6 +677,7 @@ pub(crate) fn appearance_toggle() -> impl IntoElement {
 }
 
 pub(crate) fn account_menu(
+    zoom: Zoom,
     label: impl Fn() -> String + 'static,
     logout_label: impl Fn() -> &'static str + Copy + 'static,
     logout: impl Fn() + Copy + 'static,
@@ -668,10 +685,10 @@ pub(crate) fn account_menu(
     saving: impl Fn() -> bool + Copy + 'static,
     retry_save: impl Fn() + Copy + 'static,
 ) -> impl IntoElement {
-    let zoom = Zoom::current();
-    dropdown("account-menu", label, Align::End)
+    dropdown(zoom, "account-menu", label, Align::End)
         .child(when(unsaved, move || {
             menu_action(
+                zoom,
                 "account-retry-save",
                 move || {
                     if saving() {
@@ -685,7 +702,7 @@ pub(crate) fn account_menu(
             )
         }))
         .child(
-            menu_row()
+            menu_row(zoom)
                 .test_id("account-logout")
                 .disabled(saving)
                 .disabled_style(|style| style.opacity(0.55))
@@ -699,14 +716,14 @@ pub(crate) fn account_menu(
 }
 
 pub(crate) fn dropdown(
+    zoom: Zoom,
     id: &'static str,
     label: impl Fn() -> String + 'static,
     align: Align,
 ) -> nsh_base::MenuElement {
-    let zoom = Zoom::current();
     let radius = move || Length::from(px(theme().radius.0 * zoom.factor()));
     let open = signal(false);
-    styled_menu(align)
+    styled_menu(zoom, align)
         .on_open_change(move |event: &nsh_base::MenuEvent| {
             if let nsh_base::MenuEvent::OpenChange(is_open, _) = event {
                 open.set(*is_open);
@@ -735,12 +752,12 @@ pub(crate) fn dropdown(
                 .duration(duration)
                 .ease_out()
                 .child(text(label).text_size(zoom.size(13.0)))
-                .child(menu_chevron()),
+                .child(menu_chevron(zoom)),
         )
 }
 
-fn menu_chevron() -> nsh_core::element::Svg {
-    icon(IconName::ChevronDown).size(Zoom::current().size(12.0))
+fn menu_chevron(zoom: Zoom) -> nsh_core::element::Svg {
+    icon(IconName::ChevronDown).size(zoom.size(12.0))
 }
 
 pub(crate) fn styled_context_menu() -> nsh_base::ContextMenuElement {
@@ -755,6 +772,7 @@ pub(crate) fn styled_context_menu() -> nsh_base::ContextMenuElement {
 }
 
 pub(crate) fn selection_menu(
+    zoom: Zoom,
     trigger: impl IntoElement + 'static,
     selected: impl Fn() -> String + Copy + 'static,
     notes: notes::NoteAssistant,
@@ -769,6 +787,7 @@ pub(crate) fn selection_menu(
             }
         })
         .child(menu_action(
+            zoom,
             "copy-selection",
             || "复制",
             move || snapshot.with(|s| s.is_empty()),
@@ -782,6 +801,7 @@ pub(crate) fn selection_menu(
             },
         ))
         .child(menu_action(
+            zoom,
             "selection-to-note",
             || "加入当前笔记",
             move || snapshot.with(|s| s.trim().is_empty()),
@@ -799,6 +819,7 @@ fn selection_range(value: &str, selection: Selection) -> std::ops::Range<usize> 
 }
 
 fn input_selection_menu(
+    zoom: Zoom,
     input: nsh_core::element::Input,
     handle: ElementRef,
     value: impl Fn() -> String + Copy + 'static,
@@ -811,8 +832,9 @@ fn input_selection_menu(
         let value = value();
         value[selection_range(&value, selection.get())].to_owned()
     };
-    selection_menu(input, selected, notes)
+    selection_menu(zoom, input, selected, notes)
         .child(menu_action(
+            zoom,
             "cut-selection",
             || "剪切",
             move || readonly() || selected().is_empty(),
@@ -836,6 +858,7 @@ fn input_selection_menu(
             },
         ))
         .child(menu_action(
+            zoom,
             "paste-selection",
             || "粘贴",
             readonly,
@@ -855,6 +878,7 @@ fn input_selection_menu(
             },
         ))
         .child(menu_action(
+            zoom,
             "select-all-text",
             || "全选",
             move || value().is_empty(),
@@ -867,8 +891,7 @@ fn input_selection_menu(
         ))
 }
 
-fn styled_menu(align: Align) -> nsh_base::MenuElement {
-    let zoom = Zoom::current();
+fn styled_menu(zoom: Zoom, align: Align) -> nsh_base::MenuElement {
     let radius = move || Length::from(px(theme().radius.0 * zoom.factor()));
     menu()
         .align(align)
@@ -891,24 +914,24 @@ fn styled_menu(align: Align) -> nsh_base::MenuElement {
 }
 
 pub(crate) fn menu_action(
+    zoom: Zoom,
     id: &'static str,
     label: impl Fn() -> &'static str + Copy + 'static,
     disabled: impl Fn() -> bool + 'static,
     press: impl Fn() + 'static,
 ) -> nsh_base::MenuItemElement {
-    menu_action_row(id, label, disabled, press)
-        .child(text(label).text_size(Zoom::current().size(13.0)))
+    menu_action_row(zoom, id, label, disabled, press).child(text(label).text_size(zoom.size(13.0)))
 }
 
 pub(crate) fn menu_action_icon(
+    zoom: Zoom,
     id: &'static str,
     label: impl Fn() -> &'static str + Copy + 'static,
     glyph: IconName,
     disabled: impl Fn() -> bool + 'static,
     press: impl Fn() + 'static,
 ) -> nsh_base::MenuItemElement {
-    let zoom = Zoom::current();
-    menu_action_row(id, label, disabled, press)
+    menu_action_row(zoom, id, label, disabled, press)
         .gap(zoom.size(8.0))
         .child(icon(glyph).size(zoom.size(16.0)))
         .child(text(label).text_size(zoom.size(13.0)))
@@ -927,6 +950,7 @@ pub(crate) async fn external_browser_error() {
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub(crate) fn browser_network_action(
+    zoom: Zoom,
     local: Signal<bool>,
     press: impl Fn() + 'static,
 ) -> nsh_base::MenuItemElement {
@@ -934,7 +958,6 @@ pub(crate) fn browser_network_action(
 
     const GLOBE: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3 12h18"/></svg>"#;
     const CLOUD: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><path d="M2 17a4 4 0 0 1 4-4h1a6 6 0 0 1 11.7-.6L16 17H2Zm15.5 0 2.3-4a4 4 0 0 1 2.7 4h-5Z"/><path d="M2 18.5h20v1H2z"/></svg>"#;
-    let zoom = Zoom::current();
     let label = move || {
         if local.get() {
             "使用云端网络浏览"
@@ -952,7 +975,7 @@ pub(crate) fn browser_network_action(
             })
             .unwrap_or(theme.foreground)
     };
-    menu_action_row("browser-network", label, || false, press)
+    menu_action_row(zoom, "browser-network", label, || false, press)
         .gap(zoom.size(8.0))
         .child(
             svg(move || ImageSrc::svg_markup(if local.get() { CLOUD } else { GLOBE }))
@@ -965,12 +988,13 @@ pub(crate) fn browser_network_action(
 }
 
 fn menu_action_row(
+    zoom: Zoom,
     id: &'static str,
     label: impl Fn() -> &'static str + 'static,
     disabled: impl Fn() -> bool + 'static,
     press: impl Fn() + 'static,
 ) -> nsh_base::MenuItemElement {
-    menu_row()
+    menu_row(zoom)
         .test_id(id)
         .accessibility_label(move || Some(label().into()))
         .disabled(disabled)
@@ -978,8 +1002,7 @@ fn menu_action_row(
         .on_select(press)
 }
 
-fn menu_row() -> nsh_base::MenuItemElement {
-    let zoom = Zoom::current();
+fn menu_row(zoom: Zoom) -> nsh_base::MenuItemElement {
     menu_item()
         .flex_row()
         .items_center()
