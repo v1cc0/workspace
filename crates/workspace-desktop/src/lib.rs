@@ -35,10 +35,20 @@ pub struct AppProps {
     pub persist_scale: bool,
 }
 
+impl AppProps {
+    fn zoom_persistence(&self) -> ui::ZoomPersistence {
+        if self.persist_scale {
+            ui::ZoomPersistence::DesktopConfig
+        } else {
+            ui::ZoomPersistence::WindowOnly
+        }
+    }
+}
+
 /// The Workspace window hosts notes, the assistant, and the browser on Linux and Windows.
 #[component]
 pub fn App(props: AppProps) -> impl IntoElement {
-    let persist_scale = props.persist_scale;
+    let persistence = props.zoom_persistence();
     let mut attributes = nsh_core::desktop::WindowAttributes::default();
     attributes.close_on_press = Some(false);
     nsh_core::element::desktop::window()
@@ -46,18 +56,18 @@ pub fn App(props: AppProps) -> impl IntoElement {
         .title("Workspace")
         .default_size(size(px(1100.0), px(760.0)))
         .attributes(attributes)
-        .content(move || workspace(persist_scale))
+        .content(move || workspace(persistence))
 }
 
 /// Mounts Workspace content in the visible GPUI host window on Linux.
 #[cfg(target_os = "linux")]
 #[component]
 pub fn HostedApp(props: AppProps) -> impl IntoElement {
-    workspace(props.persist_scale)
+    workspace(props.zoom_persistence())
 }
 
-fn workspace(persist_scale: bool) -> impl IntoElement {
-    let zoom = ui::Zoom::install(persist_scale);
+fn workspace(persistence: ui::ZoomPersistence) -> impl IntoElement {
+    let zoom = ui::Zoom::install(persistence);
     let draft = signal(SAMPLE.to_owned());
     let browser_mode = signal(false);
     let (account, account_status, account_state) = account::account_control(zoom);

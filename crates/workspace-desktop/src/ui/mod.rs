@@ -25,22 +25,27 @@ const INSTANT_MS: f32 = 120.0;
 const FAST_MS: f32 = 180.0;
 
 #[derive(Clone, Copy)]
+pub(crate) enum ZoomPersistence {
+    WindowOnly,
+    DesktopConfig,
+}
+
+#[derive(Clone, Copy)]
 pub(crate) struct Zoom {
     percent: Signal<i32>,
     save_failed: Signal<Option<Diagnostic>>,
-    persist: bool,
+    persistence: ZoomPersistence,
 }
 
 impl Zoom {
-    pub(crate) fn install(persist: bool) -> Self {
+    pub(crate) fn install(persistence: ZoomPersistence) -> Self {
         let zoom = Self {
-            percent: signal(if persist {
-                config::window_scale()
-            } else {
-                DEFAULT_WINDOW_SCALE
+            percent: signal(match persistence {
+                ZoomPersistence::WindowOnly => DEFAULT_WINDOW_SCALE,
+                ZoomPersistence::DesktopConfig => config::window_scale(),
             }),
             save_failed: signal(None),
-            persist,
+            persistence,
         };
         let options = KeyOptions {
             when: When::Always,
@@ -79,7 +84,7 @@ impl Zoom {
     }
 
     fn save(self) {
-        if self.persist {
+        if matches!(self.persistence, ZoomPersistence::DesktopConfig) {
             self.save_failed.set(
                 config::save_window_scale(self.percent.get_untracked())
                     .err()
@@ -193,6 +198,12 @@ pub(crate) fn fast_duration() -> f32 {
     if reduce_motion() { 0.0 } else { FAST_MS }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MainTab {
+    Notes,
+    Browser,
+}
+
 pub(crate) fn navigation_tabs(
     zoom: Zoom,
     selected: Signal<bool>,
@@ -210,25 +221,9 @@ pub(crate) fn navigation_tabs(
         .flex_row()
         .gap(zoom.size(4.0))
         .pb(px(4.0))
-        .child(nav_tab(
-            zoom,
-            "tab-notes",
-            "笔记",
-            false,
-            selected,
-            refs,
-            notes,
-        ));
+        .child(nav_tab(zoom, MainTab::Notes, selected, refs, notes));
     #[cfg(any(target_os = "linux", target_os = "windows"))]
-    let navigation = navigation.child(nav_tab(
-        zoom,
-        "tab-browser",
-        "浏览",
-        true,
-        selected,
-        refs,
-        sites,
-    ));
+    let navigation = navigation.child(nav_tab(zoom, MainTab::Browser, selected, refs, sites));
     navigation.child(
         view()
             .absolute()
@@ -249,13 +244,16 @@ pub(crate) fn navigation_tabs(
 
 fn nav_tab(
     zoom: Zoom,
-    id: &'static str,
-    label: &'static str,
-    browser: bool,
+    tab: MainTab,
     selected: Signal<bool>,
     refs: [ElementRef; 2],
     items: impl IntoIterator<Item = impl IntoElement>,
 ) -> impl IntoElement {
+    let (id, label, other) = match tab {
+        MainTab::Notes => ("tab-notes", "笔记", MainTab::Browser),
+        MainTab::Browser => ("tab-browser", "浏览", MainTab::Notes),
+    };
+    let browser = tab == MainTab::Browser;
     let open = signal(false);
     let focused = signal(false);
     let current = move || selected.get() == browser;
@@ -275,14 +273,15 @@ fn nav_tab(
                 ..Default::default()
             };
             for (key, target) in [
-                ("left", !browser),
-                ("right", !browser),
-                ("home", false),
-                ("end", true),
+                ("left", other),
+                ("right", other),
+                ("home", MainTab::Notes),
+                ("end", MainTab::Browser),
             ] {
                 on_key_with(key, options, move |_| {
-                    selected.set(target);
-                    refs[usize::from(target)].focus();
+                    let browser = target == MainTab::Browser;
+                    selected.set(browser);
+                    refs[usize::from(browser)].focus();
                 });
             }
         });
