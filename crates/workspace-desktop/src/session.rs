@@ -238,17 +238,28 @@ impl Api {
         Ok(Self { origin, client })
     }
 
-    fn url(&self, path: &str) -> Url {
-        self.origin
-            .join(path)
-            .expect("validated origin and absolute API path")
+    fn url(&self, path: &str) -> Result<Url, Error> {
+        if !path.starts_with('/') || path.starts_with("//") {
+            return Err(Error::Configuration);
+        }
+        let url = self.origin.join(path).map_err(|_| Error::Configuration)?;
+        // HTTP(S) URL parsing also treats backslashes as path separators.
+        if url.origin() != self.origin.origin()
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.fragment().is_some()
+        {
+            return Err(Error::Configuration);
+        }
+        Ok(url)
     }
 
-    pub(crate) fn model_request(&self, path: &str, token: &str) -> RequestBuilder {
-        self.client
-            .post(self.url(path))
+    pub(crate) fn model_request(&self, path: &str, token: &str) -> Result<RequestBuilder, Error> {
+        Ok(self
+            .client
+            .post(self.url(path)?)
             .bearer_auth(token)
-            .timeout(Duration::from_secs(300))
+            .timeout(Duration::from_secs(300)))
     }
 
     pub async fn start(&self) -> Result<(Flow, String), Error> {
@@ -259,7 +270,7 @@ impl Api {
         let flow: Flow = decode(
             response(
                 self.client
-                    .post(self.url("/v1/auth/flows"))
+                    .post(self.url("/v1/auth/flows")?)
                     .json(&json!({"code_challenge": challenge})),
                 StatusCode::CREATED,
             )
@@ -272,7 +283,7 @@ impl Api {
         {
             return Err(Error::InvalidResponse);
         }
-        let mut expected = self.url(START);
+        let mut expected = self.url(START)?;
         expected
             .query_pairs_mut()
             .append_pair("flow_id", &flow.flow_id);
@@ -306,7 +317,7 @@ impl Api {
     async fn poll(&self, flow: &Flow, verifier: &str) -> Result<Option<Session>, Error> {
         let response = self
             .client
-            .post(self.url(&format!("/v1/auth/flows/{}/exchange", flow.flow_id)))
+            .post(self.url(&format!("/v1/auth/flows/{}/exchange", flow.flow_id))?)
             .json(&json!({"verifier": verifier}))
             .send()
             .await
@@ -340,7 +351,7 @@ impl Api {
     ) -> Result<(Profile, Option<workspace_protocol::TunnelConfig>), Error> {
         let AccountResponse { profile, tunnel } = decode(
             response(
-                self.client.get(self.url("/v1/me")).bearer_auth(token),
+                self.client.get(self.url("/v1/me")?).bearer_auth(token),
                 StatusCode::OK,
             )
             .await?,
@@ -367,7 +378,7 @@ impl Api {
     ) -> Result<workspace_protocol::CloudProfile, Error> {
         let reply = self
             .client
-            .get(self.url("/v1/tunnel/config"))
+            .get(self.url("/v1/tunnel/config")?)
             .bearer_auth(token)
             .send()
             .await
@@ -384,7 +395,7 @@ impl Api {
         page: u32,
         search: &str,
     ) -> Result<workspace_protocol::NotePage, Error> {
-        let mut url = self.url("/v1/notes");
+        let mut url = self.url("/v1/notes")?;
         url.query_pairs_mut().append_pair("page", &page.to_string());
         if !search.is_empty() {
             url.query_pairs_mut().append_pair("q", search);
@@ -406,7 +417,7 @@ impl Api {
         let note: workspace_protocol::Note = decode_limited(
             response(
                 self.client
-                    .get(self.url(&format!("/v1/notes/{id}")))
+                    .get(self.url(&format!("/v1/notes/{id}"))?)
                     .bearer_auth(token),
                 StatusCode::OK,
             )
@@ -428,7 +439,7 @@ impl Api {
     ) -> Result<i64, Error> {
         let reply = self
             .client
-            .put(self.url(&format!("/v1/notes/{id}")))
+            .put(self.url(&format!("/v1/notes/{id}"))?)
             .bearer_auth(token)
             .json(note)
             .send()
@@ -447,7 +458,7 @@ impl Api {
     pub async fn delete_note(&self, token: &str, id: &str, revision: i64) -> Result<(), Error> {
         let reply = self
             .client
-            .delete(self.url(&format!("/v1/notes/{id}?revision={revision}")))
+            .delete(self.url(&format!("/v1/notes/{id}?revision={revision}"))?)
             .bearer_auth(token)
             .send()
             .await
@@ -462,7 +473,7 @@ impl Api {
     pub async fn revoke(&self, token: &str) -> Result<(), Error> {
         response(
             self.client
-                .post(self.url("/v1/auth/logout"))
+                .post(self.url("/v1/auth/logout")?)
                 .bearer_auth(token),
             StatusCode::NO_CONTENT,
         )

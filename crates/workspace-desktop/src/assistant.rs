@@ -320,7 +320,9 @@ pub(crate) async fn stream(
         pdf: pdf.map(Pdf::input),
     };
     let events = events(
-        api.model_request(wire::RESPOND_PATH, token).json(&request),
+        api.model_request(wire::RESPOND_PATH, token)
+            .map_err(|_| Error::InvalidResponse)?
+            .json(&request),
         4 * 1024 * 1024,
     )
     .await?;
@@ -377,7 +379,9 @@ pub(crate) async fn generate(
         png: source.map(|image| STANDARD.encode(&image.bytes)),
     };
     let events = events(
-        api.model_request(wire::IMAGE_PATH, token).json(&input),
+        api.model_request(wire::IMAGE_PATH, token)
+            .map_err(|_| Error::InvalidResponse)?
+            .json(&input),
         wire::IMAGE_JSON_BYTES + 64 * 1024,
     )
     .await?;

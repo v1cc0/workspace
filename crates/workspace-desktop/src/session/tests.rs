@@ -14,6 +14,42 @@ use tokio::net::TcpListener;
 const ID: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const TOKEN: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
+#[test]
+fn api_url_and_model_request_stay_on_the_configured_origin() {
+    const ORIGIN: &str = "https://workspace.invalid:8443";
+    let api = Api::new(ORIGIN).unwrap();
+    let path = format!("/v1/notes/{ID}?revision=7");
+    assert_eq!(api.url(&path).unwrap().as_str(), format!("{ORIGIN}{path}"));
+
+    for path in [
+        "v1/me",
+        "https://workspace.invalid:8443/v1/me",
+        "//other.invalid/v1/me",
+        r"/\other.invalid/v1/me",
+        r"/\workspace.invalid:9443/v1/me",
+        r"/\[invalid/v1/me",
+        r"/\user@workspace.invalid:8443/v1/me",
+        r"/\:pass@workspace.invalid:8443/v1/me",
+        "/v1/me#fragment",
+    ] {
+        assert_eq!(api.url(path), Err(Error::Configuration), "{path}");
+        assert!(
+            matches!(api.model_request(path, TOKEN), Err(Error::Configuration)),
+            "{path}"
+        );
+    }
+
+    let path = workspace_protocol::model::RESPOND_PATH;
+    let request = api.model_request(path, TOKEN).unwrap().build().unwrap();
+    assert_eq!(request.method(), reqwest::Method::POST);
+    assert_eq!(request.url().as_str(), format!("{ORIGIN}{path}"));
+    assert_eq!(
+        request.headers()["authorization"],
+        format!("Bearer {TOKEN}")
+    );
+    assert_eq!(request.timeout().copied(), Some(Duration::from_secs(300)));
+}
+
 #[tokio::test]
 async fn network_cancels_its_child_when_the_caller_is_dropped() {
     struct DropFlag(Arc<AtomicBool>);

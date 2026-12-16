@@ -312,6 +312,24 @@ impl Turn {
     }
 }
 
+fn finish_turn(turns: &mut [Turn], status: Option<&'static str>) -> Option<&'static str> {
+    if let Some(turn) = turns.last_mut() {
+        turn.status = status;
+        Some(status.unwrap_or("回复已完成"))
+    } else {
+        status
+    }
+}
+
+#[test]
+fn missing_turn_does_not_report_completion() {
+    assert_eq!(finish_turn(&mut [], None), None);
+    assert_eq!(
+        finish_turn(&mut [], Some("已停止生成。")),
+        Some("已停止生成。")
+    );
+}
+
 #[test]
 fn restored_turn_keeps_content_without_replaying_actions() {
     let mut png = std::io::Cursor::new(Vec::new());
@@ -651,10 +669,15 @@ fn chat(
         });
     }
     let finish = move |status: Option<&'static str>| {
-        turns.update(|turns| turns.last_mut().unwrap().status = status);
+        let mut message = None;
+        turns.update(|turns| message = finish_turn(turns, status));
         busy.set(false);
         follow();
-        announce_for_accessibility(status.unwrap_or("回复已完成"));
+        if let Some(message) = message {
+            announce_for_accessibility(message);
+        } else {
+            log::warn!("Assistant reply finished without a turn");
+        }
     };
     let apply = move |index: usize| {
         let Some((action, target)) = turns.with_untracked(|turns| turns[index].proposal.clone())
@@ -744,8 +767,9 @@ fn chat(
         let scope = scope.get();
         let task = async move {
             let complete = async || {
-                if let Some(scope) = scope.clone() {
-                    let turn = turns.with_untracked(|turns| turns.last().unwrap().clone());
+                if let Some(scope) = scope.clone()
+                    && let Some(turn) = turns.with_untracked(|turns| turns.last().cloned())
+                {
                     let result = network(async move {
                         local_db::open()
                             .await?
@@ -786,7 +810,11 @@ fn chat(
                 .unwrap_or(Err(assistant::Error::Network));
                 match result {
                     Ok(image) => {
-                        turns.update(|turns| turns.last_mut().unwrap().image = Some(image));
+                        turns.update(|turns| {
+                            if let Some(turn) = turns.last_mut() {
+                                turn.image = Some(image);
+                            }
+                        });
                         complete().await;
                     }
                     Err(error) => {
@@ -834,9 +862,10 @@ fn chat(
                         reply.push_str(&delta);
                     }
                     turns.update(|turns| {
-                        let turn = turns.last_mut().unwrap();
-                        turn.reply = SharedString::from(reply.clone());
-                        turn.status = None;
+                        if let Some(turn) = turns.last_mut() {
+                            turn.reply = SharedString::from(reply.clone());
+                            turn.status = None;
+                        }
                     });
                     follow();
                 }
@@ -844,7 +873,11 @@ fn chat(
             let (result, ()) = tokio::join!(network, receive);
             match result.unwrap_or(Err(assistant::Error::Network)) {
                 Ok(action) => {
-                    let index = turns.with_untracked(|turns| turns.len() - 1);
+                    let Some(index) = turns.with_untracked(|turns| turns.len().checked_sub(1))
+                    else {
+                        finish(None);
+                        return;
+                    };
                     if is_pdf {
                         pdf.set(None);
                         turns.update(|turns| {
