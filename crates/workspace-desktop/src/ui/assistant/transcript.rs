@@ -38,7 +38,10 @@ pub(super) fn transcript(
         ..
     } = requests;
     let row = move |at: Position| {
-        let turn = computed(move || turns.with(|turns| turns.get(at.index()).cloned()));
+        let turn = computed(move || {
+            let index = at.index();
+            turns.with(|turns| turns.get(index).map(|turn| turn.content.clone()))
+        });
         let question_selection = signal(String::new());
         let response_selection = signal(SharedString::default());
         view()
@@ -177,10 +180,14 @@ pub(super) fn transcript(
                 },
             ))
             .child(when(
-                move || turn.with(|turn| turn.as_ref().is_some_and(|t| t.proposal.is_some())),
                 move || {
-                    let proposal = turn.with_untracked(|turn| {
-                        let turn = turn.as_ref()?;
+                    let index = at.index();
+                    turns.with(|turns| turns.get(index).is_some_and(|turn| turn.proposal.is_some()))
+                },
+                move || {
+                    let index = at.index();
+                    let proposal = turns.with_untracked(|turns| {
+                        let turn = turns.get(index)?;
                         let (action, _) = turn.proposal.as_ref()?;
                         Some(match action {
                             Action::WriteNote {
@@ -191,10 +198,9 @@ pub(super) fn transcript(
                                 } else {
                                     "追加到笔记"
                                 };
-                                let detail = (turn.pdf_name.is_none() && !markdown.is_empty())
-                                    .then(|| {
-                                        SharedString::from(Arc::<str>::from(markdown.as_str()))
-                                    });
+                                let detail = (turn.content.pdf_name.is_none()
+                                    && !markdown.is_empty())
+                                .then(|| SharedString::from(Arc::<str>::from(markdown.as_str())));
                                 (label, detail)
                             }
                             Action::RenderNote {} => ("打开笔记预览", None),

@@ -19,6 +19,13 @@ const CONTEXT_TURNS: usize = workspace_protocol::model::HISTORY_TURNS;
 
 #[derive(Clone, PartialEq)]
 pub(super) struct Turn {
+    // Rendering and archiving can snapshot the content without copying the pending action.
+    pub(super) content: TurnContent,
+    pub(super) proposal: Option<(Action, (u64, u64))>,
+}
+
+#[derive(Clone, PartialEq)]
+pub(super) struct TurnContent {
     pub(super) prompt: SharedString,
     pub(super) reply: SharedString,
     pub(super) status: Option<&'static str>,
@@ -27,38 +34,40 @@ pub(super) struct Turn {
     pub(super) pdf_name: Option<SharedString>,
     prompt_image: Option<GeneratedImage>,
     pub(super) image: Option<GeneratedImage>,
-    pub(super) proposal: Option<(Action, (u64, u64))>,
     pub(super) applied: Option<&'static str>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
-struct TurnText {
-    prompt: String,
-    reply: String,
+struct TurnText<T> {
+    prompt: T,
+    reply: T,
     tab: Tab,
     // Preserve the marker so archived page-sharing turns stay out of model context.
     shared_page: bool,
-    pdf_name: Option<String>,
+    pdf_name: Option<T>,
 }
 
-impl Turn {
-    fn archive(self) -> Result<Conversation, Error> {
+impl TurnContent {
+    fn archive(&self) -> Result<Conversation, Error> {
         let text = TurnText {
-            prompt: self.prompt.to_string(),
-            reply: self.reply.to_string(),
+            prompt: self.prompt.as_str(),
+            reply: self.reply.as_str(),
             tab: self.tab,
             shared_page: self.shared_page,
-            pdf_name: self.pdf_name.map(|name| name.to_string()),
+            pdf_name: self.pdf_name.as_deref(),
         };
         Ok(Conversation {
             text: serde_json::to_string(&text).map_err(|_| Error::LocalNotes)?,
-            prompt_png: self.prompt_image.map(|image| image.bytes.to_vec()),
-            reply_png: self.image.map(|image| image.bytes.to_vec()),
+            prompt_png: self.prompt_image.as_ref().map(|image| image.bytes.to_vec()),
+            reply_png: self.image.as_ref().map(|image| image.bytes.to_vec()),
         })
     }
+}
 
+impl Turn {
     fn from_archive(turn: Conversation) -> Result<Self, Error> {
-        let text: TurnText = serde_json::from_str(&turn.text).map_err(|_| Error::LocalNotes)?;
+        let text: TurnText<String> =
+            serde_json::from_str(&turn.text).map_err(|_| Error::LocalNotes)?;
         let decode = |bytes: Option<Vec<u8>>| {
             bytes
                 .map(GeneratedImage::from_png)
@@ -66,24 +75,26 @@ impl Turn {
                 .map_err(|_| Error::LocalNotes)
         };
         Ok(Self {
-            prompt: text.prompt.into(),
-            reply: text.reply.into(),
-            status: None,
-            tab: text.tab,
-            shared_page: text.shared_page,
-            pdf_name: text.pdf_name.map(Into::into),
-            prompt_image: decode(turn.prompt_png)?,
-            image: decode(turn.reply_png)?,
+            content: TurnContent {
+                prompt: text.prompt.into(),
+                reply: text.reply.into(),
+                status: None,
+                tab: text.tab,
+                shared_page: text.shared_page,
+                pdf_name: text.pdf_name.map(Into::into),
+                prompt_image: decode(turn.prompt_png)?,
+                image: decode(turn.reply_png)?,
+                applied: None,
+            },
             // Old proposals are not valid for the current note.
             proposal: None,
-            applied: None,
         })
     }
 }
 
 fn finish_turn(turns: &mut [Turn], status: Option<&'static str>) -> Option<&'static str> {
     if let Some(turn) = turns.last_mut() {
-        turn.status = status;
+        turn.content.status = status;
         Some(status.unwrap_or("回复已完成"))
     } else {
         status
@@ -107,22 +118,41 @@ fn restored_turn_keeps_content_without_replaying_actions() {
         .unwrap();
     let image = GeneratedImage::from_png(png.into_inner()).unwrap();
     let turn = Turn {
-        prompt: "请总结".into(),
-        reply: "这是摘要。".into(),
-        status: None,
-        tab: Tab::Notes,
-        shared_page: false,
-        pdf_name: Some("notes.pdf".into()),
-        prompt_image: None,
-        image: Some(image.clone()),
+        content: TurnContent {
+            prompt: "请总结".into(),
+            reply: "这是摘要。".into(),
+            status: None,
+            tab: Tab::Notes,
+            shared_page: true,
+            pdf_name: Some("notes.pdf".into()),
+            prompt_image: Some(image.clone()),
+            image: Some(image.clone()),
+            applied: None,
+        },
         proposal: Some((Action::RenderNote {}, (0, 0))),
-        applied: None,
     };
-    let restored = Turn::from_archive(turn.archive().unwrap()).unwrap();
-    assert_eq!(restored.prompt.as_ref(), "请总结");
-    assert_eq!(restored.reply.as_ref(), "这是摘要。");
-    assert_eq!(restored.pdf_name.as_deref(), Some("notes.pdf"));
-    assert!(restored.image.as_ref() == Some(&image));
+    let snapshot = turn.content.clone();
+    assert!(Arc::ptr_eq(
+        &snapshot.prompt_image.as_ref().unwrap().bytes,
+        &image.bytes,
+    ));
+    assert!(Arc::ptr_eq(
+        &snapshot.image.as_ref().unwrap().bytes,
+        &image.bytes
+    ));
+    let archived = snapshot.archive().unwrap();
+    assert_eq!(
+        archived.text,
+        r#"{"prompt":"请总结","reply":"这是摘要。","tab":"Notes","shared_page":true,"pdf_name":"notes.pdf"}"#,
+    );
+    let restored = Turn::from_archive(archived).unwrap();
+    assert_eq!(restored.content.prompt.as_ref(), "请总结");
+    assert_eq!(restored.content.reply.as_ref(), "这是摘要。");
+    assert!(restored.content.shared_page);
+    assert_eq!(restored.content.pdf_name.as_deref(), Some("notes.pdf"));
+    assert!(restored.content.prompt_image.as_ref() == Some(&image));
+    assert!(restored.content.image.as_ref() == Some(&image));
+    assert!(turn.proposal.is_some());
     assert!(restored.proposal.is_none());
 }
 
@@ -136,6 +166,7 @@ fn context_history(turns: &[Turn], tab: Tab) -> Vec<(SharedString, SharedString)
     let mut history: Vec<_> = turns
         .iter()
         .rev()
+        .map(|turn| &turn.content)
         .filter(|turn| {
             turn.tab == tab
                 && turn.status.is_none()
@@ -153,7 +184,7 @@ fn context_history(turns: &[Turn], tab: Tab) -> Vec<(SharedString, SharedString)
 
 #[test]
 fn context_history_keeps_latest_eligible_turns_in_order() {
-    let plain = Turn {
+    let plain = TurnContent {
         prompt: "older question".into(),
         reply: "older reply".into(),
         status: None,
@@ -162,33 +193,37 @@ fn context_history_keeps_latest_eligible_turns_in_order() {
         pdf_name: None,
         prompt_image: None,
         image: None,
-        proposal: None,
         applied: None,
     };
-    let mut turns = vec![plain.clone(); CONTEXT_TURNS];
-    let excluded = Turn {
+    let excluded = TurnContent {
         prompt: "excluded question".into(),
         ..plain.clone()
     };
-    turns.extend([
-        Turn {
-            shared_page: true,
-            ..excluded.clone()
-        },
-        Turn {
-            pdf_name: Some("synthetic.pdf".into()),
-            ..excluded.clone()
-        },
-        Turn {
-            status: Some("stopped"),
-            ..excluded
-        },
-        Turn {
-            prompt: "latest question".into(),
-            reply: "latest reply".into(),
-            ..plain
-        },
-    ]);
+    let turns: Vec<_> = std::iter::repeat_n(plain.clone(), CONTEXT_TURNS)
+        .chain([
+            TurnContent {
+                shared_page: true,
+                ..excluded.clone()
+            },
+            TurnContent {
+                pdf_name: Some("synthetic.pdf".into()),
+                ..excluded.clone()
+            },
+            TurnContent {
+                status: Some("stopped"),
+                ..excluded
+            },
+            TurnContent {
+                prompt: "latest question".into(),
+                reply: "latest reply".into(),
+                ..plain
+            },
+        ])
+        .map(|content| Turn {
+            content,
+            proposal: None,
+        })
+        .collect();
     let history = context_history(&turns, Tab::Notes);
     assert_eq!(history.len(), CONTEXT_TURNS);
     assert!(
@@ -293,7 +328,7 @@ impl Requests {
     fn restore_attachment(self) {
         let draft = self.composer.draft;
         let Some((image, prompt)) = self.history.turns.with_untracked(|turns| {
-            let turn = turns.last()?;
+            let turn = &turns.last()?.content;
             (turn.prompt_image.is_some() || turn.pdf_name.is_some())
                 .then(|| (turn.prompt_image.clone(), turn.prompt.clone()))
         }) else {
@@ -331,7 +366,7 @@ impl Requests {
         if let Some((action, target)) = proposal {
             let message = self.notes.apply(target, action);
             announce_for_accessibility(message);
-            turns.update(|turns| turns[index].applied = Some(message));
+            turns.update(|turns| turns[index].content.applied = Some(message));
             self.follow();
         }
     }
@@ -386,21 +421,23 @@ impl Requests {
         let history = turns.with_untracked(|turns| context_history(turns, tab));
         turns.update(|turns| {
             turns.push(Turn {
-                prompt: prompt.clone(),
-                reply: SharedString::default(),
-                status: Some(match mode {
-                    SendMode::Image(_) if prompt_image.is_some() => "正在修改图片…",
-                    SendMode::Image(_) => "正在生成图片…",
-                    _ if attachment.is_some() => "正在总结 PDF…",
-                    _ => "正在等待回复…",
-                }),
-                tab,
-                shared_page: false,
-                pdf_name: attachment.as_ref().map(|pdf| pdf.name.clone().into()),
-                image: None,
-                prompt_image: prompt_image.clone(),
+                content: TurnContent {
+                    prompt: prompt.clone(),
+                    reply: SharedString::default(),
+                    status: Some(match mode {
+                        SendMode::Image(_) if prompt_image.is_some() => "正在修改图片…",
+                        SendMode::Image(_) => "正在生成图片…",
+                        _ if attachment.is_some() => "正在总结 PDF…",
+                        _ => "正在等待回复…",
+                    }),
+                    tab,
+                    shared_page: false,
+                    pdf_name: attachment.as_ref().map(|pdf| pdf.name.clone().into()),
+                    image: None,
+                    prompt_image: prompt_image.clone(),
+                    applied: None,
+                },
                 proposal: None,
-                applied: None,
             })
         });
         draft.set(String::new());
@@ -415,12 +452,13 @@ impl Requests {
         let task = async move {
             let complete = async move || {
                 if let Some(scope) = scope
-                    && let Some(turn) = turns.with_untracked(|turns| turns.last().cloned())
+                    && let Some(content) =
+                        turns.with_untracked(|turns| turns.last().map(|turn| turn.content.clone()))
                 {
                     let result = network(async move {
                         local_db::open()
                             .await?
-                            .append_turn(&scope, turn.archive()?)
+                            .append_turn(&scope, content.archive()?)
                             .await
                             .map_err(|_| Error::LocalNotes)
                     })
@@ -459,7 +497,7 @@ impl Requests {
                     Ok(image) => {
                         turns.update(|turns| {
                             if let Some(turn) = turns.last_mut() {
-                                turn.image = Some(image);
+                                turn.content.image = Some(image);
                             }
                         });
                         complete().await;
@@ -509,14 +547,15 @@ impl Requests {
                     }
                     turns.update(|turns| {
                         if let Some(turn) = turns.last_mut() {
-                            turn.reply = Arc::<str>::from(reply.as_str()).into();
-                            turn.status = None;
+                            turn.content.reply = Arc::<str>::from(reply.as_str()).into();
+                            turn.content.status = None;
                         }
                     });
                     self.follow();
                 }
+                reply
             };
-            let (result, ()) = tokio::join!(network, receive);
+            let (result, reply) = tokio::join!(network, receive);
             match result.unwrap_or(Err(assistant::Error::Network)) {
                 Ok(action) => {
                     let Some(index) = turns.with_untracked(|turns| turns.len().checked_sub(1))
@@ -530,7 +569,7 @@ impl Requests {
                             let turn = &mut turns[index];
                             turn.proposal = Some((
                                 Action::WriteNote {
-                                    markdown: turn.reply.to_string(),
+                                    markdown: reply,
                                     replace: false,
                                     preview: false,
                                 },

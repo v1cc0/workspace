@@ -362,7 +362,7 @@ impl AssistantPanel {
                 .enumerate()
                 .rev()
                 .filter_map(|(index, turn)| {
-                    [&turn.prompt, &turn.reply]
+                    [&turn.content.prompt, &turn.content.reply]
                         .into_iter()
                         .find_map(|message| super::search::excerpt(message, query))
                         .map(|snippet| (index, snippet))
