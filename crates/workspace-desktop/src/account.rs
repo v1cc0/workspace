@@ -1,4 +1,7 @@
-use std::time::{Duration, Instant};
+use std::{
+    borrow::Cow,
+    time::{Duration, Instant},
+};
 
 use nsh_core::prelude::*;
 use nsh_shadcn::ButtonVariant;
@@ -351,7 +354,7 @@ impl Account {
         let save_result = api.save(token.clone()).await;
         let saved = save_result.is_ok();
         self.vault_error.set(save_result.err());
-        self.open_tunnel(api, &profile, &token, transport);
+        self.open_tunnel(api, &profile, Cow::Borrowed(&token), transport);
         self.credential.replace(Some(Credential { token, saved }));
         self.status.set(Status::SignedIn(profile, saved));
         Ok(())
@@ -387,9 +390,12 @@ impl Account {
     }
 
     async fn verify(self, api: Api, token: &str) {
-        let worker = api.clone();
         let candidate = token.to_owned();
-        let result = network(async move { worker.verify_user(&candidate).await }).await;
+        let result = network(async move {
+            let verified = api.verify_user(&candidate).await;
+            Ok((api, candidate, verified))
+        })
+        .await;
         let Some(saved) = self.credential.with(|credential| {
             credential
                 .as_ref()
@@ -406,11 +412,11 @@ impl Account {
             return;
         }
         match result {
-            Ok((profile, transport)) => {
-                self.open_tunnel(api, &profile, token, transport);
+            Ok((api, candidate, Ok((profile, transport)))) => {
+                self.open_tunnel(api, &profile, Cow::Owned(candidate), transport);
                 self.status.set(Status::SignedIn(profile, saved));
             }
-            Err(Error::Unauthorized) => {
+            Ok((api, _, Err(Error::Unauthorized))) => {
                 self.credential.replace(None);
                 self.close_tunnel();
                 self.status.set(Status::Busy("正在清理过期会话…"));
@@ -428,7 +434,7 @@ impl Account {
                     "登录已过期。系统凭据未能删除。"
                 }));
             }
-            Err(error) => {
+            Ok((_, _, Err(error))) | Err(error) => {
                 // The gateway checks expiry and revocation without the HTTPS API.
                 if error != Error::Unavailable {
                     self.close_tunnel();
@@ -448,17 +454,17 @@ impl Account {
         self,
         api: Api,
         profile: &Profile,
-        token: &str,
+        token: Cow<'_, str>,
         transport: Option<TunnelConfig>,
     ) {
-        if !tunnel::matches_session(token, transport.as_ref()) {
+        if !tunnel::matches_session(&token, transport.as_ref()) {
             self.close_tunnel();
         }
         if self.tunnel_task.with(|task| task.is_some()) {
             return;
         }
         let profile = profile.clone();
-        let token = token.to_owned();
+        let token = token.into_owned();
         let task = spawn(async move {
             match network(async move {
                 api.remember(&token, &profile).await?;
