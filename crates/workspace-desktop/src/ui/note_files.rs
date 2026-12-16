@@ -27,6 +27,15 @@ struct CloudNote {
     queued_import: bool,
 }
 
+impl CloudNote {
+    fn pending_write(&mut self, current: &NoteText) -> Note {
+        Note {
+            revision: self.revision,
+            text: self.pending.get_or_insert_with(|| current.clone()).clone(),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct NoteFiles {
     pub draft: Signal<String>,
@@ -338,30 +347,27 @@ impl NoteFiles {
                 queued_import: false,
             }));
         }
-        let session = session
-            .filter(|(owner, _, _)| *owner == user && self.account.notes_user() == Some(user));
-        if !current.valid()
-            || session.is_none()
-            || self.cloud_error.get_untracked() == Some(Error::NoteConflict)
-        {
-            let state = self.cloud.get_untracked().expect("active cloud note");
+        let valid = current.valid();
+        let session = session.filter(|(owner, _, _)| {
+            *owner == user
+                && self.account.notes_user() == Some(user)
+                && valid
+                && self.cloud_error.get_untracked() != Some(Error::NoteConflict)
+        });
+        let Some((_, api, token)) = session else {
+            let Some(state) = self.cloud.get_untracked() else {
+                return;
+            };
             if let Err(error) = self
-                .checkpoint(
-                    &outbox,
-                    state.id,
-                    state.revision,
-                    state.pending,
-                    current.clone(),
-                )
+                .checkpoint(&outbox, state.id, state.revision, state.pending, current)
                 .await
             {
                 self.cloud_error.set(Some(error));
-            } else if !current.valid() {
+            } else if !valid {
                 self.cloud_error.set(Some(Error::NoteTooLarge));
             }
             return;
-        }
-        let (_, api, token) = session.expect("confirmed session");
+        };
         self.cloud_error.set(None);
         // Resolve any unacknowledged write before sending the latest text.
         for _ in 0..2 {
@@ -370,24 +376,15 @@ impl NoteFiles {
                 // The next checkpoint preserves the newer text locally and reports the limit.
                 return;
             }
+            let mut write = None;
             self.cloud.update(|state| {
-                state
+                write = state
                     .as_mut()
-                    .expect("active cloud note")
-                    .pending
-                    .get_or_insert_with(|| current.clone());
+                    .map(|state| (state.id.clone(), state.pending_write(&current)));
             });
-            let (id, note) = self.cloud.with_untracked(|state| {
-                let state = state.as_ref().expect("active cloud note");
-                let text = state.pending.clone().expect("pending cloud write");
-                (
-                    state.id.clone(),
-                    Note {
-                        revision: state.revision,
-                        text,
-                    },
-                )
-            });
+            let Some((id, note)) = write else {
+                return;
+            };
             if let Err(error) = self
                 .checkpoint(
                     &outbox,
@@ -413,27 +410,35 @@ impl NoteFiles {
                     .map(|revision| (revision, note.text))
             })
             .await;
+            if self.active_id(user).as_deref() != Some(id.as_str()) {
+                return;
+            }
             match result {
                 Ok((revision, text)) => {
                     let latest = self.current();
                     let done = text == latest;
                     let local = if done {
                         let store = outbox.clone();
-                        let synced = Draft::synced(id, revision, text.clone());
+                        let synced = Draft::synced(id.clone(), revision, text.clone());
                         network(async move { store.save(synced).await }).await
                     } else {
-                        self.checkpoint(&outbox, id, revision, None, latest).await
+                        self.checkpoint(&outbox, id.clone(), revision, None, latest)
+                            .await
                     };
+                    if self.active_id(user).as_deref() != Some(id.as_str()) {
+                        return;
+                    }
                     if let Err(error) = local {
                         self.cloud_error.set(Some(error));
                         return;
                     }
                     self.cloud.update(|state| {
-                        let state = state.as_mut().expect("active cloud note");
-                        state.revision = revision;
-                        state.pending = None;
-                        state.queued_import &= !done;
-                        state.saved = Some(text.clone());
+                        if let Some(state) = state {
+                            state.revision = revision;
+                            state.pending = None;
+                            state.queued_import &= !done;
+                            state.saved = Some(text.clone());
+                        }
                     });
                     self.baseline.set(text);
                     if done {
@@ -444,7 +449,9 @@ impl NoteFiles {
                     }
                 }
                 Err(error) => {
-                    let state = self.cloud.get_untracked().expect("active cloud note");
+                    let Some(state) = self.cloud.get_untracked() else {
+                        return;
+                    };
                     let disk_result = if self.current() != current {
                         self.checkpoint(
                             &outbox,
@@ -967,10 +974,10 @@ impl NoteFiles {
                 return;
             }
         }
-        let current = self.path.get_untracked();
-        let replacing = current.is_some() && !copy;
-        let path = if replacing {
-            current.unwrap()
+        let current = self.path.get_untracked().filter(|_| !copy);
+        let replacing = current.is_some();
+        let path = if let Some(path) = current {
+            path
         } else {
             let Ok(directory) = note_file::directory().and_then(|dir| {
                 std::fs::create_dir_all(&dir)?;
@@ -1064,4 +1071,35 @@ impl NoteFiles {
 
 fn markdown() -> FileFilter {
     FileFilter::new("Markdown", ["md", "markdown"])
+}
+
+#[cfg(test)]
+#[test]
+fn retry_keeps_the_unacknowledged_note_text_and_revision() {
+    let mut cloud = CloudNote {
+        id: "note-id".into(),
+        revision: 3,
+        saved: None,
+        pending: None,
+        queued_import: false,
+    };
+    let original = NoteText {
+        title: "Original title".into(),
+        markdown: "Original draft".into(),
+    };
+    let first = cloud.pending_write(&original);
+    assert!(
+        first.text == original,
+        "the first write must use the original draft"
+    );
+    let latest = NoteText {
+        title: "New title".into(),
+        markdown: "Edited while waiting".into(),
+    };
+    let retry = cloud.pending_write(&latest);
+    assert_eq!(retry.revision, 3);
+    assert!(
+        retry.text == original,
+        "the retry must use the unacknowledged draft"
+    );
 }
