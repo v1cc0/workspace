@@ -1,5 +1,6 @@
 use std::{
     cell::{Cell, RefCell},
+    fmt::Display,
     io::{self, BufRead, BufReader, BufWriter, Write},
     rc::Rc,
     sync::mpsc::{self, Receiver, SyncSender, TryRecvError},
@@ -75,7 +76,7 @@ impl Delegate {
         self.image_request.set(Some(request));
         let current = self.image_request.clone();
         let events = self.events.clone();
-        webview.evaluate_javascript(image_script(hit, &url), move |result| {
+        webview.evaluate_javascript(image_script(hit, url), move |result| {
             if current.get() != Some(request) {
                 return;
             }
@@ -215,14 +216,15 @@ impl WebViewDelegate for Delegate {
         }
     }
 
-    fn notify_history_changed(&self, _: WebView, entries: Vec<Url>, current: usize) {
+    fn notify_history_changed(&self, _: WebView, mut entries: Vec<Url>, current: usize) {
         self.cancel_context_menu();
-        if let Some(url) = entries.get(current).filter(|url| wire::is_web_url(url)) {
-            self.events.borrow_mut().push(Event::Location {
-                url: url.to_string(),
-                back: current > 0 && wire::is_web_url(&entries[current - 1]),
-                forward: entries.get(current + 1).is_some_and(wire::is_web_url),
-            });
+        if entries.get(current).is_some_and(wire::is_web_url) {
+            let back = current > 0 && wire::is_web_url(&entries[current - 1]);
+            let forward = entries.get(current + 1).is_some_and(wire::is_web_url);
+            let url = entries.swap_remove(current).into();
+            self.events
+                .borrow_mut()
+                .push(Event::Location { url, back, forward });
         }
     }
 
@@ -270,14 +272,14 @@ fn selection_script(x: f32, y: f32) -> String {
     )
 }
 
-fn image_script(hit: ContextRequest, url: &str) -> String {
-    let url = serde_json::Value::from(url).to_string();
+fn image_script(hit: ContextRequest, url: String) -> String {
+    let url = serde_json::Value::String(url);
     let edge = wire::MAX_CONTEXT_PNG_EDGE;
     let limit = wire::MAX_CONTEXT_PNG_BASE64;
     context_script(
         hit.x,
         hit.y,
-        &format!(
+        format_args!(
             r#"
         if (element.localName !== 'img' || element.currentSrc !== {url}
             || !element.complete || !element.naturalWidth || !element.naturalHeight) return '';
@@ -303,7 +305,7 @@ fn image_script(hit: ContextRequest, url: &str) -> String {
     )
 }
 
-fn context_script(x: f32, y: f32, action: &str) -> String {
+fn context_script(x: f32, y: f32, action: impl Display) -> String {
     format!(
         r#"(() => {{
         let w = window, x = {x} / devicePixelRatio, y = {y} / devicePixelRatio;
@@ -325,12 +327,25 @@ fn context_script(x: f32, y: f32, action: &str) -> String {
     )
 }
 
+#[cfg(test)]
+#[test]
+fn image_script_embeds_the_image_url_as_a_json_string() {
+    let hit = ContextRequest {
+        id: 17,
+        x: 12.5,
+        y: 24.0,
+    };
+    let url = "http://127.0.0.1/image?q=\"\\\n";
+    let script = image_script(hit, url.to_owned());
+    assert!(script.contains(r#"element.currentSrc !== "http://127.0.0.1/image?q=\"\\\n""#));
+    assert!(script.contains("x = 12.5 / devicePixelRatio, y = 24 / devicePixelRatio"));
+}
+
 #[cfg(windows)]
-async fn open_relay(name: &str) -> io::Result<tokio::net::windows::named_pipe::NamedPipeClient> {
+async fn open_relay(pipe: &str) -> io::Result<tokio::net::windows::named_pipe::NamedPipeClient> {
     use tokio::net::windows::named_pipe::ClientOptions;
-    let pipe = format!(r"\\.\pipe\{name}");
     for _ in 0..50 {
-        match ClientOptions::new().open(&pipe) {
+        match ClientOptions::new().open(pipe) {
             Err(e) if e.raw_os_error() == Some(231) => {
                 // The parent is creating the next instance after a concurrent CONNECT.
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -360,6 +375,8 @@ fn cloud_proxy(password: &str, #[cfg(windows)] name: String) -> io::Result<Strin
         let _guard = runtime.enter();
         TcpListener::from_std(listener)?
     };
+    #[cfg(windows)]
+    let pipe = std::sync::Arc::new(format!(r"\\.\pipe\{name}"));
     std::thread::spawn(move || {
         runtime.block_on(async move {
             let mut streams = JoinSet::new();
@@ -367,10 +384,10 @@ fn cloud_proxy(password: &str, #[cfg(windows)] name: String) -> io::Result<Strin
                 while streams.try_join_next().is_some() {}
                 if streams.len() < 128 {
                     #[cfg(windows)]
-                    let name = name.clone();
+                    let pipe = pipe.clone();
                     streams.spawn(async move {
                         #[cfg(windows)]
-                        let mut relay = open_relay(&name).await?;
+                        let mut relay = open_relay(&pipe).await?;
                         #[cfg(target_os = "linux")]
                         let mut relay =
                             tokio::net::UnixStream::connect("/run/workspace-proxy.sock").await?;

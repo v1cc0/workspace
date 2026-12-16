@@ -169,7 +169,7 @@ fn read_events(
                 context.redraw();
             }
             Event::ContextImage { request, png } => {
-                context.emit("contextImage", serde_json::json!([request, png]));
+                context.emit("contextImage", context_image_data(request, png));
             }
             Event::Location { url, back, forward } => {
                 lock_events(events)?.menu = None;
@@ -191,6 +191,65 @@ fn read_events(
         }
     }
     Ok(())
+}
+
+fn context_image_data(request: u64, png: Option<String>) -> JsonValue {
+    JsonValue::Array(vec![request.into(), png.into()])
+}
+
+fn context_menu_data(
+    request: u64,
+    local: gpui::Point<gpui::Pixels>,
+    wire::ContextMenu {
+        link,
+        image,
+        selection,
+    }: wire::ContextMenu,
+) -> JsonValue {
+    let menu = [("link", link), ("image", image), ("selection", selection)]
+        .into_iter()
+        .collect();
+    JsonValue::Array(vec![
+        request.into(),
+        local.x.as_f32().into(),
+        local.y.as_f32().into(),
+        menu,
+    ])
+}
+
+#[cfg(test)]
+#[test]
+fn context_event_data_moves_text_and_preserves_payload_shape() {
+    let png = "QUJD".to_owned();
+    let png_bytes = png.as_ptr();
+    let data = context_image_data(17, Some(png));
+    assert_eq!(data, serde_json::json!([17, "QUJD"]));
+    assert_eq!(data[1].as_str().unwrap().as_ptr(), png_bytes);
+    assert_eq!(context_image_data(17, None), serde_json::json!([17, null]));
+
+    let selection = "中文\n\"选中\"".to_owned();
+    let selection_bytes = selection.as_ptr();
+    let data = context_menu_data(
+        17,
+        gpui::point(gpui::px(12.5), gpui::px(24.)),
+        wire::ContextMenu {
+            link: Some("http://127.0.0.1/link".into()),
+            image: None,
+            selection: Some(selection),
+        },
+    );
+    assert_eq!(
+        data,
+        serde_json::json!([17, 12.5, 24.0, {
+            "link": "http://127.0.0.1/link",
+            "image": null,
+            "selection": "中文\n\"选中\"",
+        }])
+    );
+    assert_eq!(
+        data[3]["selection"].as_str().unwrap().as_ptr(),
+        selection_bytes
+    );
 }
 
 #[cfg(test)]
@@ -439,7 +498,7 @@ impl NativeComponent for Browser {
                     && !self.input.send(Command::ReadContextImage { request })
                 {
                     self.context
-                        .emit("contextImage", serde_json::json!([request, null]));
+                        .emit("contextImage", context_image_data(request, None));
                 }
             }
             "src" => {
@@ -612,10 +671,8 @@ impl NativeComponent for Browser {
             && let Some((bounds, _)) = input.geometry.get()
         {
             let local = point - bounds.origin;
-            self.context.emit(
-                "contextMenu",
-                serde_json::json!([request, local.x.as_f32(), local.y.as_f32(), menu]),
-            );
+            self.context
+                .emit("contextMenu", context_menu_data(request, local, menu));
         }
         Some(
             gpui::div()
