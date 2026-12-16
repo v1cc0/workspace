@@ -26,9 +26,15 @@ cargo build --release --locked --manifest-path crates/workspace-servo/Cargo.toml
 
 ### 测试
 
-从仓库根目录运行 `cargo test --workspace --locked`。NSH CLI 0.10.0 要求本地 NSH 补丁来自完整的 NSH 源码签出；目前仓库使用单独的 `vendor/nsh-platform-gpui` 补丁，CLI 的 `nsh check` 和 `nsh test` 路径受此限制。
+从仓库根目录运行 `cargo test --workspace --locked`。这会使用发布构建的锁定依赖。NSH CLI 0.10.0 要求它识别的 NSH 依赖来自同一位置，因此直接对本仓库运行 `nsh check` 或 `nsh test` 时，会拒绝独立的 `vendor/nsh-platform-gpui` 补丁。
 
-界面测试可能恢复已登录账户。请在隔离的测试环境中运行，使用独立的配置、数据、运行目录和凭据，并阻止测试访问线上服务。Linux 上也请使用独立的 D-Bus 会话。原生验收直接运行构建出的 `workspace`，检查窗口、本机浏览和退出。
+需要用原版 CLI 检查时，可在**临时副本**中使用同版本 NSH 源码，不改主仓库的锁文件：
+
+1. 准备 Workspace 的干净副本，以及 NSH 的 [`v0.10.0` 完整源码树](https://github.com/longbridge/nsh/tree/138a434c038b0d7604eb8eaf82719aeb882629b2)。浅克隆即可。将 `vendor/nsh-platform-gpui/src/` 覆盖到源码树的 `crates/gpui/nsh-platform-gpui/src/`，保留上游的 `Cargo.toml`。
+2. 在 Workspace 副本的 `Cargo.toml` 和 `.cargo/config.toml` 中，将 `nsh-platform-gpui` 的补丁改为上述源码目录的绝对路径。在 `.cargo/config.toml` 的 `[patch.crates-io]` 中也将 `nsh-core`、`nsh-base`、`nsh-engine`、`nsh-gpu` 和 `nsh-platform-macos` 指向同一源码树的 `crates/<包名>`。保留 `nsh-shadcn` 和 `gpui-fast-windows` 的本地补丁；`.cargo/config.toml` 也作用于 NSH 生成的检查工作区。
+3. 从 Workspace 副本根目录运行 `nsh check --format json crates/workspace-desktop`。在 Linux 验证过这条路径。此检查使用临时依赖图，不能替代主仓库的锁定 Cargo 检查。不要提交临时路径、锁文件或 `.nsh/` 产物。
+
+界面测试可能恢复已登录账户。请在隔离的测试环境中运行，使用独立的 HOME、配置、数据、运行目录和凭据，并阻止测试访问线上服务。Linux 上还需使用无服务自动启动的独立 D-Bus，不能连接宿主的凭据库或读屏总线。原生验收直接运行构建出的 `workspace`，检查窗口、本机浏览和退出。
 
 ### 账户和设置
 
