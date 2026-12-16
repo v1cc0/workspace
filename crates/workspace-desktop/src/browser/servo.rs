@@ -4,7 +4,7 @@ use std::{
     process::{Child, Command as Process, Stdio},
     rc::Rc,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, MutexGuard,
         atomic::{AtomicBool, Ordering},
         mpsc::{self, SyncSender, TrySendError},
     },
@@ -38,12 +38,23 @@ enum Engine {
 struct Session {
     child: Engine,
     commands: SyncSender<Command>,
-    latest: Arc<Mutex<Option<Frame>>>,
-    context_menu: Arc<Mutex<Option<(u64, wire::ContextMenu)>>>,
+    pending: Arc<Mutex<PendingEvents>>,
     stopped: Arc<AtomicBool>,
 }
 
 type Frame = (Viewport, Vec<u8>);
+
+#[derive(Default)]
+struct PendingEvents {
+    frame: Option<Frame>,
+    menu: Option<(u64, wire::ContextMenu)>,
+}
+
+fn lock_events(events: &Mutex<PendingEvents>) -> io::Result<MutexGuard<'_, PendingEvents>> {
+    events
+        .lock()
+        .map_err(|_| io::Error::other("Servo event cache is poisoned"))
+}
 
 impl Session {
     fn start(context: ComponentContext, route: Route) -> io::Result<Self> {
@@ -80,7 +91,7 @@ impl Session {
         };
         let mut input = BufWriter::new(input);
         let output = BufReader::new(output);
-        let latest = Arc::new(Mutex::new(None));
+        let events = Arc::new(Mutex::new(PendingEvents::default()));
         let stopped = Arc::new(AtomicBool::new(false));
         std::thread::spawn(move || {
             for command in pending {
@@ -92,12 +103,10 @@ impl Session {
                 }
             }
         });
-        let frames = latest.clone();
-        let context_menu = Arc::new(Mutex::new(None));
-        let menus = context_menu.clone();
+        let incoming = events.clone();
         let closing = stopped.clone();
         std::thread::spawn(move || {
-            let result = read_events(output, &frames, &menus, &context);
+            let result = read_events(output, &incoming, &context);
             if !closing.swap(true, Ordering::Relaxed) {
                 if let Err(error) = result {
                     log::warn!("Servo frame stream: {error}");
@@ -116,8 +125,7 @@ impl Session {
         Ok(Self {
             child,
             commands,
-            latest,
-            context_menu,
+            pending: events,
             stopped,
         })
     }
@@ -138,8 +146,7 @@ impl Drop for Session {
 
 fn read_events(
     mut output: impl io::BufRead,
-    frames: &Mutex<Option<Frame>>,
-    menus: &Mutex<Option<(u64, wire::ContextMenu)>>,
+    events: &Mutex<PendingEvents>,
     context: &ComponentContext,
 ) -> io::Result<()> {
     let mut line = Vec::new();
@@ -153,19 +160,19 @@ fn read_events(
                 for [red, _, blue, _] in pixels.as_chunks_mut::<4>().0 {
                     std::mem::swap(red, blue);
                 }
-                if frames.lock().unwrap().replace((size, pixels)).is_none() {
+                if lock_events(events)?.frame.replace((size, pixels)).is_none() {
                     context.redraw();
                 }
             }
             Event::ContextMenu { request, menu } => {
-                menus.lock().unwrap().replace((request, menu));
+                lock_events(events)?.menu.replace((request, menu));
                 context.redraw();
             }
             Event::ContextImage { request, png } => {
                 context.emit("contextImage", serde_json::json!([request, png]));
             }
             Event::Location { url, back, forward } => {
-                menus.lock().unwrap().take();
+                lock_events(events)?.menu = None;
                 context.emit("location", url.into());
                 context.emit(
                     "historyChanged",
@@ -173,17 +180,32 @@ fn read_events(
                 );
             }
             Event::Loading => {
-                menus.lock().unwrap().take();
+                lock_events(events)?.menu = None;
                 context.emit("loading", JsonValue::Null);
             }
             Event::Loaded => context.emit("loaded", JsonValue::Null),
             Event::Failed => {
-                menus.lock().unwrap().take();
+                lock_events(events)?.menu = None;
                 context.emit("error", "Servo 无法继续显示此网页。".into());
             }
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn poisoned_servo_event_cache_returns_an_io_error() {
+    let events = Mutex::new(PendingEvents::default());
+    let interrupted = std::panic::catch_unwind(|| {
+        let _guard = events.lock().expect("fresh event cache");
+        panic!("interrupt the event writer while it holds the lock");
+    });
+    assert!(interrupted.is_err());
+    let Err(error) = lock_events(&events) else {
+        panic!("a poisoned event cache must not be reused");
+    };
+    assert_eq!(error.kind(), io::ErrorKind::Other);
 }
 
 #[derive(Default)]
@@ -516,8 +538,20 @@ impl NativeComponent for Browser {
             self.clear_session(window, app);
             return None;
         }
-        let frame = session.latest.lock().unwrap().take();
-        let menu = session.context_menu.lock().unwrap().take();
+        let pending = lock_events(&session.pending).map(|mut events| std::mem::take(&mut *events));
+        let PendingEvents { frame, menu } = match pending {
+            Ok(events) => events,
+            Err(error) => {
+                let report = !session.stopped.swap(true, Ordering::Relaxed);
+                self.clear_session(window, app);
+                if report {
+                    log::warn!("Servo frame stream: {error}");
+                    self.context
+                        .emit("error", "Servo 无法继续显示此网页。".into());
+                }
+                return None;
+            }
+        };
         if let Some((size, bytes)) = frame
             && self.viewport == Some(size)
         {
