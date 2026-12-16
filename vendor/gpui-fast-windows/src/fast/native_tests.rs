@@ -313,7 +313,8 @@ fn initially_hidden_window_resumes_frames_when_shown() {
 
     let completed = Arc::new(AtomicUsize::new(0));
     let result = completed.clone();
-    Application::with_platform(Rc::new(crate::WindowsPlatform::new(false).unwrap())).run(move |cx| {
+    let platform = Rc::new(crate::WindowsPlatform::new(false).unwrap());
+    Application::with_platform(platform).run(move |cx| {
         cx.set_quit_mode(QuitMode::Explicit);
         let opening = cx.open_window(
             WindowOptions {
@@ -330,12 +331,16 @@ fn initially_hidden_window_resumes_frames_when_shown() {
         );
         cx.spawn(async move |cx| {
             let window = opening.await.unwrap();
-            let hwnd = window.update(cx, |_, window, _| native(window)).unwrap();
             // Let the frame worker process the initial request while the HWND is hidden.
             pause(cx, 250).await;
-            unsafe {
-                let _ = ShowWindow(HWND(hwnd as _), SW_SHOWNOACTIVATE);
-            }
+            window
+                .update(cx, |_, window, _| {
+                    let hwnd = HWND(native(window) as _);
+                    // SAFETY: `cx.spawn` runs on the Windows thread that owns this HWND.
+                    // We get and use it synchronously while `update` borrows the live window.
+                    let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+                })
+                .unwrap();
             pause(cx, 250).await;
             window
                 .update(cx, |_, window, _| chain(window, result, 2))
