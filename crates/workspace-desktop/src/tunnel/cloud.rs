@@ -89,13 +89,15 @@ impl Carrier {
         child
             .stdin
             .as_mut()
-            .unwrap()
+            .ok_or_else(|| io::Error::other("workspace-cloud stdin was not piped"))?
             .write_all(format!("{config}\n").as_bytes())
             .await?;
         let mut line = String::new();
-        BufReader::new(child.stdout.take().unwrap().take(64))
-            .read_line(&mut line)
-            .await?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| io::Error::other("workspace-cloud stdout was not piped"))?;
+        BufReader::new(stdout.take(64)).read_line(&mut line).await?;
         let address = line
             .trim()
             .parse::<SocketAddr>()

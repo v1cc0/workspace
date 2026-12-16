@@ -1,4 +1,4 @@
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::tunnel::Connection;
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -27,8 +27,22 @@ struct Tunnel {
 }
 
 impl TunnelState {
+    fn lock(&self) -> MutexGuard<'_, Tunnel> {
+        self.0.lock().unwrap_or_else(|error| {
+            let mut state = error.into_inner();
+            if let Some(connection) = state.connection.take() {
+                connection.close();
+            }
+            state.generation = state.generation.wrapping_add(1);
+            state.session = state.session.wrapping_add(1);
+            self.0.clear_poison();
+            log::warn!("Reset tunnel state after its lock was poisoned");
+            state
+        })
+    }
+
     pub fn set(&self, conn: Option<Connection>) {
-        let mut state = self.0.lock().unwrap();
+        let mut state = self.lock();
         state.generation += 1;
         // A dropped transport can be redialed. Explicit removal or live replacement revokes the page.
         if state
@@ -44,13 +58,13 @@ impl TunnelState {
     }
 
     pub fn snapshot(&self) -> (u64, Option<Connection>) {
-        let state = self.0.lock().unwrap();
+        let state = self.lock();
         (state.generation, state.connection.clone())
     }
 
     #[cfg(any(target_os = "linux", windows))]
     pub(crate) fn browser_snapshot(&self) -> (u64, Option<Connection>) {
-        let mut state = self.0.lock().unwrap();
+        let mut state = self.lock();
         if state.connection.as_ref().is_some_and(Connection::revoked) {
             state.connection = None;
             state.session += 1;
@@ -192,10 +206,9 @@ async fn read_initial_request(
 
         let mut headers = [httparse::EMPTY_HEADER; 64];
         let mut req = httparse::Request::new(&mut headers);
-        let status = req.parse(&bytes)?;
-        if !status.is_complete() {
+        let httparse::Status::Complete(mut header_len) = req.parse(&bytes)? else {
             continue;
-        }
+        };
 
         if !req.headers.iter().any(|header| {
             header.name.eq_ignore_ascii_case("Proxy-Authorization")
@@ -203,7 +216,6 @@ async fn read_initial_request(
         }) {
             return Ok(None);
         }
-        let mut header_len = status.unwrap();
         let method = req.method.unwrap_or("").to_string();
         let path = req.path.unwrap_or("").to_string();
 
@@ -375,6 +387,32 @@ mod tests {
             .await?
             .unwrap();
         assert_eq!(request.bytes, b"POST /a%2Fb?query=1 HTTP/1.1\r\nHost: example.com\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn poisoned_tunnel_revokes_the_old_connection_and_allows_a_fresh_one()
+    -> anyhow::Result<()> {
+        let state = TunnelState::default();
+        let (old, _upstream) = crate::tunnel::fixture::Fixture::start().await?;
+        state.set(Some(old.clone()));
+        let generation = state.snapshot().0;
+        let session = state.lock().session;
+        let interrupted = std::panic::catch_unwind(|| {
+            let _guard = state.0.lock().unwrap();
+            panic!("interrupt an update while it holds the lock");
+        });
+        assert!(interrupted.is_err());
+
+        let (current, connection) = state.snapshot();
+        assert_ne!(current, generation);
+        assert_ne!(state.lock().session, session);
+        assert!(connection.is_none());
+        assert!(old.revoked());
+
+        let (fresh, _upstream) = crate::tunnel::fixture::Fixture::start().await?;
+        state.set(Some(fresh));
+        assert!(state.snapshot().1.is_some_and(|conn| conn.available()));
         Ok(())
     }
 
