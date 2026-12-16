@@ -50,7 +50,7 @@ async fn cloud_page_survives_transport_loss() -> anyhow::Result<()> {
             },
         )?;
         let mut seen = std::collections::HashSet::new();
-        while seen.len() < 7 {
+        while seen.len() < 9 {
             let path = serve(&mut upstream).await?;
             if matches!(
                 path.as_str(),
@@ -59,6 +59,8 @@ async fn cloud_page_survives_transport_loss() -> anyhow::Result<()> {
                     | "/image"
                     | "/before"
                     | "/ws"
+                    | "/proxy-denied"
+                    | "denied.fixture.invalid:80"
                     | "secure.fixture.invalid:443"
                     | "socket.fixture.invalid:443"
             ) {
@@ -98,6 +100,10 @@ async fn serve(connection: &mut Fixture) -> anyhow::Result<String> {
     let mut bytes = vec![0; u16::from_be_bytes(size).into()];
     recv.read_exact(&mut bytes).await?;
     let target = String::from_utf8(bytes)?;
+    if target == "denied.fixture.invalid:80" {
+        send.write_all(&[workspace_protocol::REJECTED]).await?;
+        return Ok(target);
+    }
     send.write_all(&[workspace_protocol::OK]).await?;
     if target.ends_with(":443") {
         let mut tls = [0; 3];
@@ -120,6 +126,7 @@ async fn serve(connection: &mut Fixture) -> anyhow::Result<String> {
             new WebSocket('ws://browser.fixture.invalid/ws');
             new WebSocket('wss://socket.fixture.invalid/ws');
             fetch('https://secure.fixture.invalid/', {mode:'no-cors'}).catch(()=>{});
+            fetch('http://denied.fixture.invalid/', {mode:'no-cors'}).catch(() => fetch('/proxy-denied'));
             let state = 'before';
             setInterval(() => fetch('/' + state).catch(() => state = 'resumed'), 150);
         </script>"#,

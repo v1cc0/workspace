@@ -646,25 +646,29 @@ impl Service<Destination> for ProxyConnector {
     fn call(&mut self, req: Destination) -> Self::Future {
         match self.matcher.intercept(&req) {
             Some(intercept) => {
-                // Hyper's CONNECT defaults to 443 even for a plain HTTP destination.
-                let mut req = req;
-                if req.scheme_str() == Some("http") && req.port().is_none() {
-                    if let Some(host) = req.host() {
-                        let authority = format!("{host}:80").parse().expect("valid HTTP host");
-                        let mut parts = req.into_parts();
-                        parts.authority = Some(authority);
-                        req = Destination::from_parts(parts).expect("valid HTTP destination");
+                let client = self.client.clone();
+                Box::pin(async move {
+                    // Hyper's CONNECT defaults to 443 even for a plain HTTP destination.
+                    let mut req = req;
+                    if req.scheme_str() == Some("http") && req.port().is_none() {
+                        if let Some(host) = req.host() {
+                            let authority = Authority::from_maybe_shared(format!("{host}:80"))
+                                .map_err(|error| ConnectionError::ProxyError(error.into()))?;
+                            let mut parts = req.into_parts();
+                            parts.authority = Some(authority);
+                            req = Destination::from_parts(parts)
+                                .map_err(|error| ConnectionError::ProxyError(error.into()))?;
+                        }
                     }
-                }
-                let mut tunnel = Tunnel::new(intercept.uri().clone(), self.client.clone());
-                let final_tunnel = if let Some(auth) = intercept.basic_auth() {
-                    tunnel.with_auth(auth.clone())
-                } else {
+                    let mut tunnel = Tunnel::new(intercept.uri().clone(), client);
+                    if let Some(auth) = intercept.basic_auth() {
+                        tunnel = tunnel.with_auth(auth.clone());
+                    }
                     tunnel
-                }
-                .call(req)
-                .map_err(|error| ConnectionError::ProxyError(BoxError::from(error)));
-                Box::pin(final_tunnel)
+                        .call(req)
+                        .await
+                        .map_err(|error| ConnectionError::ProxyError(error.into()))
+                })
             },
             None => Box::pin(
                 self.client
