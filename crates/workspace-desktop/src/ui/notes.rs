@@ -621,11 +621,14 @@ fn mermaid_preview(zoom: Zoom, source: String) -> impl IntoElement {
     let diagram = resource(
         move || Some((input.clone(), dark())),
         |(input, dark), _| async move {
-            blocking(move || render_mermaid(&input, dark))
-                .await
-                .ok()
-                .flatten()
-                .ok_or(())
+            blocking(move || {
+                let theme = if dark { Theme::dark() } else { Theme::modern() };
+                render_mermaid(&input, theme)
+            })
+            .await
+            .ok()
+            .flatten()
+            .ok_or(())
         },
     );
     dynamic(move || {
@@ -654,18 +657,14 @@ fn mermaid_preview(zoom: Zoom, source: String) -> impl IntoElement {
     })
 }
 
-fn render_mermaid(source: &str, dark: bool) -> Option<(ImageSrc, Size<Points>)> {
+fn render_mermaid(source: &str, theme: Theme) -> Option<(ImageSrc, Size<Points>)> {
     // shortcut: render blocks up to 16 KiB, revisit when the renderer can limit layout work.
     if source.len() > 16 * 1024 {
         return None;
     }
-    let options = if dark {
-        RenderOptions {
-            theme: Theme::dark(),
-            ..RenderOptions::default()
-        }
-    } else {
-        RenderOptions::default()
+    let options = RenderOptions {
+        theme,
+        layout: Default::default(),
     };
     let svg =
         std::panic::catch_unwind(|| mermaid_rs_renderer::render_with_options(source, options))
