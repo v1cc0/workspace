@@ -74,7 +74,7 @@ impl Session {
                     super::cloud::Browser::start(&executable, state, id, reader, writer)?;
                 commands
                     .try_send(Command::Cloud { password })
-                    .expect("empty command queue");
+                    .map_err(|_| io::Error::other("could not enqueue Servo cloud configuration"))?;
                 Engine::Cloud(browser)
             }
         };
@@ -444,8 +444,11 @@ impl NativeComponent for Browser {
             }
             return;
         };
-        if self.session.is_none() && self.pending_url.is_some() {
-            match Session::start(self.context.clone(), self.route.expect("navigation route")) {
+        if let Some(route) = self.route
+            && self.session.is_none()
+            && self.pending_url.is_some()
+        {
+            match Session::start(self.context.clone(), route) {
                 Ok(session) => {
                     self.input.commands.replace(Some(session.commands.clone()));
                     self.input.online.set(true);
@@ -454,11 +457,9 @@ impl NativeComponent for Browser {
                 Err(error) => {
                     log::warn!("Start Servo beside Workspace: {error}");
                     self.pending_url = None;
-                    let message = match self.route {
-                        Some(Route::Cloud(_)) => {
-                            "无法启动云端浏览。请检查网络隔离环境和 Servo 安装。"
-                        }
-                        _ => "无法启动 Servo。请检查 Workspace 同目录的浏览程序。",
+                    let message = match route {
+                        Route::Cloud(_) => "无法启动云端浏览。请检查网络隔离环境和 Servo 安装。",
+                        Route::Local => "无法启动 Servo。请检查 Workspace 同目录的浏览程序。",
                     };
                     self.context.emit("error", message.into());
                 }
