@@ -128,10 +128,20 @@ impl VaultError {
     }
 }
 
+enum UnlockPrompt {
+    Allow,
+    Disallow,
+}
+
+pub(crate) enum DatabaseKeyMode {
+    ExistingOnly,
+    CreateIfMissing,
+}
+
 async fn vault<T: Send + 'static>(
     service: &'static str,
     username: String,
-    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] prompt: bool,
+    prompt: UnlockPrompt,
     operation: impl FnOnce(keyring::Entry) -> keyring::Result<T> + Send + 'static,
 ) -> Result<T, VaultError> {
     RUNTIME
@@ -140,6 +150,8 @@ async fn vault<T: Send + 'static>(
         .spawn_blocking(move || {
             #[cfg(target_os = "linux")]
             vault_unlocked(service, &username, prompt)?;
+            #[cfg(not(target_os = "linux"))]
+            let _ = prompt;
             let entry =
                 keyring::Entry::new(service, &username).map_err(|_| VaultError::Unavailable)?;
             operation(entry).map_err(|error| match error {
@@ -152,14 +164,19 @@ async fn vault<T: Send + 'static>(
 }
 
 #[cfg(target_os = "linux")]
-fn vault_unlocked(service_name: &str, username: &str, prompt: bool) -> Result<(), VaultError> {
+fn vault_unlocked(
+    service_name: &str,
+    username: &str,
+    prompt: UnlockPrompt,
+) -> Result<(), VaultError> {
     use secret_service::{EncryptionType, Error, blocking::SecretService};
 
     // Only an explicit save can show the system's password prompt.
+    let allow_prompt = matches!(prompt, UnlockPrompt::Allow);
     let check = || {
         let service = SecretService::connect(EncryptionType::Plain)?;
         let collection = service.get_default_collection()?;
-        if prompt && collection.is_locked()? {
+        if allow_prompt && collection.is_locked()? {
             collection.unlock()?;
         }
         collection.ensure_unlocked()?;
@@ -168,7 +185,7 @@ fn vault_unlocked(service_name: &str, username: &str, prompt: bool) -> Result<()
         if items.locked.is_empty() {
             return Ok(());
         }
-        if prompt {
+        if allow_prompt {
             service.unlock_all(&items.locked.iter().collect::<Vec<_>>())?;
             if service.search_items(attributes.into())?.locked.is_empty() {
                 return Ok(());
@@ -485,11 +502,16 @@ impl Api {
         URL_SAFE_NO_PAD.encode(Sha256::digest(format!("{}#{user}", self.origin)))
     }
 
-    pub(crate) async fn store_key(scope: String, create: bool) -> Result<[u8; 32], Error> {
-        vault(NOTES_VAULT, scope, false, move |entry| {
-            match entry.get_secret() {
+    pub(crate) async fn store_key(scope: String, mode: DatabaseKeyMode) -> Result<[u8; 32], Error> {
+        vault(
+            NOTES_VAULT,
+            scope,
+            UnlockPrompt::Disallow,
+            move |entry| match entry.get_secret() {
                 Ok(bytes) => Ok(bytes.try_into().ok()),
-                Err(keyring::Error::NoEntry) if create => {
+                Err(keyring::Error::NoEntry)
+                    if matches!(mode, DatabaseKeyMode::CreateIfMissing) =>
+                {
                     let mut key = [0; 32];
                     if getrandom::fill(&mut key).is_err() {
                         return Ok(None);
@@ -498,8 +520,8 @@ impl Api {
                     Ok(Some(key))
                 }
                 Err(error) => Err(error),
-            }
-        })
+            },
+        )
         .await
         .ok()
         .flatten()
@@ -539,30 +561,39 @@ impl Api {
     }
 
     pub(crate) async fn restore(&self) -> Result<Option<String>, VaultError> {
-        vault(VAULT, self.origin.to_string(), false, |entry| {
-            match entry.get_password() {
+        vault(
+            VAULT,
+            self.origin.to_string(),
+            UnlockPrompt::Disallow,
+            |entry| match entry.get_password() {
                 Ok(token) => Ok(valid_token(&token).then_some(token)),
                 Err(keyring::Error::NoEntry) => Ok(None),
                 Err(error) => Err(error),
-            }
-        })
+            },
+        )
         .await
     }
 
     pub(crate) async fn save(&self, token: String) -> Result<(), VaultError> {
-        vault(VAULT, self.origin.to_string(), true, move |entry| {
-            entry.set_password(&token)
-        })
+        vault(
+            VAULT,
+            self.origin.to_string(),
+            UnlockPrompt::Allow,
+            move |entry| entry.set_password(&token),
+        )
         .await
     }
 
     pub(crate) async fn forget(&self) -> Result<(), VaultError> {
-        vault(VAULT, self.origin.to_string(), false, |entry| {
-            match entry.delete_credential() {
+        vault(
+            VAULT,
+            self.origin.to_string(),
+            UnlockPrompt::Disallow,
+            |entry| match entry.delete_credential() {
                 Err(keyring::Error::NoEntry) => Ok(()),
                 result => result,
-            }
-        })
+            },
+        )
         .await
     }
 }

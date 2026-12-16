@@ -15,7 +15,7 @@ use crate::{
     config,
     local_db::{self, Database},
     note_file,
-    session::{Api, Error},
+    session::{Api, DatabaseKeyMode, Error},
 };
 
 #[derive(Clone, Copy, Default, Deserialize, PartialEq, Serialize)]
@@ -68,7 +68,7 @@ impl Outbox {
             && path.try_exists().map_err(|_| Error::LocalNotes)?
         {
             store
-                .migrate(&path, Api::store_key(scope, false))
+                .migrate(&path, Api::store_key(scope, DatabaseKeyMode::ExistingOnly))
                 .await
                 .map_err(|_| Error::LocalNotes)?;
         }

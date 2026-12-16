@@ -216,6 +216,21 @@ async fn isolated_keyring_round_trip() {
             assert_eq!(api.forget().await, Ok(()));
         }
         "empty" => assert_eq!(api.restore().await, Ok(None)),
+        "key-modes" => {
+            let scope = api.notes_scope(1);
+            assert_eq!(
+                Api::store_key(scope.clone(), DatabaseKeyMode::ExistingOnly).await,
+                Err(Error::LocalNotes)
+            );
+            let key = Api::store_key(scope.clone(), DatabaseKeyMode::CreateIfMissing)
+                .await
+                .expect("create the fixture database key");
+            assert!(
+                Api::store_key(scope, DatabaseKeyMode::ExistingOnly)
+                    .await
+                    .is_ok_and(|stored| stored == key)
+            );
+        }
         "unavailable" => {
             assert_eq!(api.save(TOKEN.into()).await, Err(VaultError::Unavailable));
             assert_eq!(api.restore().await, Err(VaultError::Unavailable));

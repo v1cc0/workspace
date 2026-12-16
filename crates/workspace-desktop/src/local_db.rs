@@ -10,7 +10,7 @@ use turso::{Builder, Connection, EncryptionOpts, params};
 
 use crate::{
     config,
-    session::{Api, Error},
+    session::{Api, DatabaseKeyMode, Error},
 };
 
 pub(crate) struct Database {
@@ -33,11 +33,12 @@ pub(crate) async fn open() -> Result<&'static Arc<Database>, Error> {
             fs::create_dir_all(&dir).map_err(|_| Error::LocalNotes)?;
             let path = dir.join("workspace.db");
             let lock = Database::lock(&path).map_err(|_| Error::LocalNotes)?;
-            let key = Api::store_key(
-                "workspace.db".into(),
-                !path.try_exists().map_err(|_| Error::LocalNotes)?,
-            )
-            .await?;
+            let mode = if path.try_exists().map_err(|_| Error::LocalNotes)? {
+                DatabaseKeyMode::ExistingOnly
+            } else {
+                DatabaseKeyMode::CreateIfMissing
+            };
+            let key = Api::store_key("workspace.db".into(), mode).await?;
             Database::open(&path, key, lock)
                 .await
                 .map_err(|_| Error::LocalNotes)
