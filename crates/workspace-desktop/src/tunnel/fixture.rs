@@ -1,31 +1,30 @@
 //! Synthetic authenticated loopback proxy and TLS gateway. No public network or accounts.
 use super::*;
+use std::io;
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
-    sync::mpsc,
+    sync::mpsc::{self, error::TryRecvError},
+    task::JoinSet,
 };
 use tokio_rustls::{TlsAcceptor, server::TlsStream};
 
-pub(crate) struct Fixture {
-    listener: tokio::task::JoinHandle<()>,
-    streams: mpsc::Receiver<TlsStream<TcpStream>>,
-}
+const GATEWAY_NAME: &str = "gateway.fixture.invalid";
 
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        self.listener.abort();
-    }
+pub(crate) struct Fixture {
+    listener: JoinSet<io::Result<()>>,
+    // A missing stream records an expected TLS certificate refusal.
+    streams: mpsc::Receiver<Option<TlsStream<TcpStream>>>,
 }
 
 impl Fixture {
     pub(crate) async fn start() -> anyhow::Result<(Connection, Self)> {
-        Self::with_status("gateway.fixture.invalid", wire::OK).await
+        Self::with_status(GATEWAY_NAME, wire::OK).await
     }
 
     async fn with_status(name: &str, status: u8) -> anyhow::Result<(Connection, Self)> {
         let server = TcpListener::bind("127.0.0.1:0").await?;
         let address = server.local_addr()?;
-        let cert = rcgen::generate_simple_self_signed(vec!["gateway.fixture.invalid".into()])?;
+        let cert = rcgen::generate_simple_self_signed(vec![GATEWAY_NAME.into()])?;
         let key = rustls::pki_types::PrivateKeyDer::Pkcs8(cert.signing_key.serialize_der().into());
         let tls = rustls::ServerConfig::builder_with_provider(Arc::new(
             rustls::crypto::ring::default_provider(),
@@ -51,56 +50,100 @@ impl Fixture {
         )
         .map_err(|e| anyhow::anyhow!("{e:?}"))?;
         let (sender, streams) = mpsc::channel(16);
-        let listener = tokio::spawn(async move {
-            while let Ok((socket, _)) = server.accept().await {
+        let expect_bad_certificate = name != GATEWAY_NAME;
+        let mut listener = JoinSet::new();
+        listener.spawn(async move {
+            loop {
+                let (socket, _) = server.accept().await?;
                 let mut socket = BufReader::new(socket);
                 let mut headers = String::new();
-                while socket.read_line(&mut headers).await.unwrap() > 0
-                    && !headers.ends_with("\r\n\r\n")
-                {}
+                while socket.read_line(&mut headers).await? > 0 && !headers.ends_with("\r\n\r\n") {}
                 assert!(headers.starts_with("CONNECT 127.0.0.1:9443 HTTP/1.1\r\n"));
                 assert!(headers.contains("Proxy-Authorization: Basic fixture\r\n"));
                 socket
                     .get_mut()
                     .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-                    .await
-                    .unwrap();
-                let Ok(mut stream) = acceptor.accept(socket.into_inner()).await else {
-                    continue;
+                    .await?;
+                let mut stream = match acceptor.accept(socket.into_inner()).await {
+                    Ok(stream) => stream,
+                    Err(error)
+                        if expect_bad_certificate
+                            && matches!(
+                                error.get_ref().and_then(|cause| cause.downcast_ref()),
+                                Some(rustls::Error::AlertReceived(
+                                    rustls::AlertDescription::BadCertificate
+                                ))
+                            ) =>
+                    {
+                        if sender.send(None).await.is_err() {
+                            break;
+                        }
+                        continue;
+                    }
+                    Err(error) => return Err(error),
                 };
                 let mut frame = [0; 1 + wire::TOKEN_LEN];
-                stream.read_exact(&mut frame).await.unwrap();
+                stream.read_exact(&mut frame).await?;
                 assert_eq!(frame[0], wire::VERSION);
                 assert_eq!(frame[1..], [b'a'; wire::TOKEN_LEN]);
-                stream.write_all(&[status]).await.unwrap();
-                if sender.send(stream).await.is_err() {
+                stream.write_all(&[status]).await?;
+                if sender.send(Some(stream)).await.is_err() {
                     break;
                 }
             }
+            Ok(())
         });
         Ok((conn, Self { listener, streams }))
     }
 
+    async fn check_listener(&mut self) -> anyhow::Result<()> {
+        if self.streams.is_closed()
+            && let Some(result) = self.listener.join_next().await
+        {
+            result??;
+        }
+        Ok(())
+    }
+
+    async fn recv(&mut self) -> anyhow::Result<Option<TlsStream<TcpStream>>> {
+        if let Some(stream) = self.streams.recv().await {
+            return Ok(stream);
+        }
+        self.check_listener().await?;
+        anyhow::bail!("fixture stopped")
+    }
+
     pub(crate) async fn accept(&mut self) -> anyhow::Result<TlsStream<TcpStream>> {
-        self.streams
-            .recv()
-            .await
-            .ok_or_else(|| anyhow::anyhow!("fixture stopped"))
+        self.recv()
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("fixture client rejected the TLS certificate"))
     }
 }
 
 #[tokio::test]
 async fn verifies_name_and_stops_on_rejection() -> anyhow::Result<()> {
     let (conn, mut server) = Fixture::with_status("wrong.invalid", wire::OK).await?;
-    assert!(matches!(conn.open().await, Err(Error::Unavailable)));
+    let opened = conn.open().await;
+    server.check_listener().await?;
+    assert!(matches!(opened, Err(Error::Unavailable)));
     assert!(conn.interrupted());
-    assert!(server.streams.try_recv().is_err());
-    let (conn, mut server) =
-        Fixture::with_status("gateway.fixture.invalid", wire::REJECTED).await?;
-    assert!(matches!(conn.open().await, Err(Error::Unauthorized)));
+    for _ in 0..2 {
+        assert!(timeout(wire::TIMEOUT, server.recv()).await??.is_none());
+    }
+    assert!(matches!(
+        server.streams.try_recv(),
+        Err(TryRecvError::Empty)
+    ));
+    let (conn, mut server) = Fixture::with_status(GATEWAY_NAME, wire::REJECTED).await?;
+    let opened = conn.open().await;
+    server.check_listener().await?;
+    assert!(matches!(opened, Err(Error::Unauthorized)));
     assert!(conn.revoked());
     server.accept().await?;
-    assert!(server.streams.try_recv().is_err());
+    assert!(matches!(
+        server.streams.try_recv(),
+        Err(TryRecvError::Empty)
+    ));
     Ok(())
 }
 
@@ -110,8 +153,33 @@ async fn retries_only_before_target_and_prefers_working_carrier() -> anyhow::Res
     let refused = TcpListener::bind("127.0.0.1:0").await?;
     Arc::get_mut(&mut conn.0).unwrap().carriers[0] = cloud::Carrier::fixture(refused.local_addr()?);
     drop(refused);
-    let _stream = conn.open().await.map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    let opened = conn.open().await;
+    server.check_listener().await?;
+    let _stream = opened.map_err(|e| anyhow::anyhow!("{e:?}"))?;
     server.accept().await?;
     assert_eq!(conn.0.preferred.load(Ordering::Relaxed), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn accept_reports_incomplete_auth_frame() -> anyhow::Result<()> {
+    let (conn, mut server) = Fixture::start().await?;
+    let _client = timeout(wire::TIMEOUT, async {
+        let socket = conn.0.carriers[0]
+            .connect(conn.0.config.gateway_port)
+            .await?;
+        let mut stream = conn.0.tls.connect(conn.0.name.clone(), socket).await?;
+        stream.write_all(&[wire::VERSION]).await?;
+        stream.shutdown().await?;
+        Ok::<_, io::Error>(stream)
+    })
+    .await??;
+    let Err(error) = timeout(wire::TIMEOUT, server.accept()).await? else {
+        anyhow::bail!("fixture accepted an incomplete auth frame");
+    };
+    assert_eq!(
+        error.downcast_ref::<io::Error>().map(io::Error::kind),
+        Some(io::ErrorKind::UnexpectedEof)
+    );
     Ok(())
 }
