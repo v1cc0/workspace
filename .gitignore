@@ -11,6 +11,8 @@ target/
 .env
 .env.local
 config.toml
+sync-to-dev.sh
+sync-to-studio.sh
 
 # agent files
 AGENTS.md
