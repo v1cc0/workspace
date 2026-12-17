@@ -418,7 +418,11 @@ impl Requests {
         };
         let session = self.account.assistant_session();
         let target = self.notes.target();
-        let history = turns.with_untracked(|turns| context_history(turns, tab));
+        let history = if mode == SendMode::Chat {
+            turns.with_untracked(|turns| context_history(turns, tab))
+        } else {
+            Vec::new()
+        };
         turns.update(|turns| {
             turns.push(Turn {
                 content: TurnContent {
@@ -553,9 +557,9 @@ impl Requests {
                     });
                     self.follow();
                 }
-                reply
+                is_pdf.then_some(reply)
             };
-            let (result, reply) = tokio::join!(network, receive);
+            let (result, pdf_reply) = tokio::join!(network, receive);
             match result.unwrap_or(Err(assistant::Error::Network)) {
                 Ok(action) => {
                     let Some(index) = turns.with_untracked(|turns| turns.len().checked_sub(1))
@@ -563,13 +567,13 @@ impl Requests {
                         self.finish(None);
                         return;
                     };
-                    if is_pdf {
+                    if let Some(markdown) = pdf_reply {
                         pdf.set(None);
                         turns.update(|turns| {
                             let turn = &mut turns[index];
                             turn.proposal = Some((
                                 Action::WriteNote {
-                                    markdown: reply,
+                                    markdown,
                                     replace: false,
                                     preview: false,
                                 },

@@ -215,7 +215,12 @@ impl GeneratedImage {
     }
 
     pub(crate) fn data_uri(&self) -> String {
-        format!("data:image/png;base64,{}", STANDARD.encode(&self.bytes))
+        const PREFIX: &str = "data:image/png;base64,";
+        let encoded_len = self.bytes.len().div_ceil(3) * 4;
+        let mut uri = String::with_capacity(PREFIX.len() + encoded_len);
+        uri.push_str(PREFIX);
+        STANDARD.encode_string(&self.bytes, &mut uri);
+        uri
     }
 
     pub(crate) fn note_markdown(&self, budget: usize) -> Option<String> {
@@ -505,6 +510,12 @@ mod tests {
         let resized = STANDARD.decode(encoded).unwrap();
         let size = nsh_core::picker::image_size(&resized).unwrap();
         assert!(size.width.0 < 256 && size.height.0 < 256);
+        let preview = image.data_uri();
+        let preview_png = preview.strip_prefix("data:image/png;base64,").unwrap();
+        assert_eq!(
+            STANDARD.decode(preview_png).unwrap().as_slice(),
+            &*image.bytes
+        );
     }
 
     #[tokio::test]
