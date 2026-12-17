@@ -292,6 +292,14 @@ impl Account {
         ))
     }
 
+    pub fn has_session_token(self, token: &str) -> bool {
+        self.credential.with(|credential| {
+            credential
+                .as_ref()
+                .is_some_and(|entry| entry.token == token)
+        })
+    }
+
     fn session_token(self) -> Option<String> {
         self.credential
             .with(|credential| credential.as_ref().map(|entry| entry.token.clone()))

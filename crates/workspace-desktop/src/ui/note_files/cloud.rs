@@ -238,14 +238,16 @@ impl NoteFiles {
                 self.cloud_error.set(Some(error));
                 return;
             }
-            if self.account.notes_user() != Some(user) {
+            if self.account.notes_user() != Some(user)
+                || !self.account.has_session_token(&credentials.1)
+            {
                 return;
             }
-            let credentials = Arc::clone(&credentials);
+            let worker = Arc::clone(&credentials);
             let target = id.clone();
             let pending = Arc::clone(&text);
             let result = network(async move {
-                let (api, token) = credentials.as_ref();
+                let (api, token) = worker.as_ref();
                 api.save_note(token, &target, revision, &pending).await
             })
             .await;
@@ -309,8 +311,12 @@ impl NoteFiles {
                         )
                         .await
                     };
+                    // A rejected old token must not block autosave after sign-in.
+                    let stale_auth = error == Error::Unauthorized
+                        && (self.account.local_user() != Some(user)
+                            || !self.account.has_session_token(&credentials.1));
                     self.cloud_error
-                        .set(Some(disk_result.err().unwrap_or(error)));
+                        .set(disk_result.err().or((!stale_auth).then_some(error)));
                     return;
                 }
             }
