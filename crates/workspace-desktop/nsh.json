@@ -3,6 +3,7 @@
   "id": "com.v1cc0.workspace",
   "version": "0.0.2",
   "build": 1,
+  "icon": "assets/workspace.svg",
   "rust": ".",
   "root": "App",
   "theme": "theme.json",

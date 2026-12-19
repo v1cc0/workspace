@@ -42,6 +42,9 @@ url = "2.5"
 workspace-protocol.workspace = true
 turso.workspace = true
 
+[build-dependencies]
+embed-resource = "3.0.12"
+
 [dev-dependencies]
 axum = "0.8.9"
 rcgen = "0.14"
