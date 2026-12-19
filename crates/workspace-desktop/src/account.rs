@@ -4,7 +4,6 @@ use std::{
 };
 
 use nsh_core::prelude::*;
-use nsh_shadcn::ButtonVariant;
 use workspace_protocol::TunnelConfig;
 
 use crate::{
@@ -197,46 +196,28 @@ pub(crate) fn account_control(
     cleanup(|| tunnel::install(None));
     effect(move || announce_for_accessibility(status.with(Status::text)));
 
-    let control = view()
-        .flex_shrink_0()
-        .child(
-            ui::action_button(
-                zoom,
-                "account-action",
-                move || status.with(Status::action),
-                ButtonVariant::Secondary,
-                move || {
-                    status.with(|status| matches!(status, Status::Busy(_)))
-                        || account.api.with(|api| api.is_err())
-                },
-                move || account.press(),
-            )
-            .style_when(
-                move || status.with(Status::has_session),
-                |s| s.hidden().pointer_events(PointerEvents::None),
-            ),
-        )
-        .child(when(
-            move || status.with(Status::has_session),
-            move || {
-                ui::account_menu(
-                    zoom,
-                    move || {
-                        status.with(|status| match status {
-                            Status::SignedIn(profile, _) | Status::Unverified(Some(profile)) => {
-                                format!("GitHub · @{}", profile.login)
-                            }
-                            _ => "GitHub 账户".into(),
-                        })
-                    },
-                    move || status.with(Status::action),
-                    move || account.press(),
-                    move || status.with(|status| matches!(status, Status::SignedIn(_, false))),
-                    move || account.saving.get(),
-                    move || account.retry_save(),
-                )
-            },
-        ));
+    let control = ui::account_menu(
+        zoom,
+        move || {
+            status.with(|status| match status {
+                Status::SignedIn(profile, _) | Status::Unverified(Some(profile)) => {
+                    format!("GitHub · @{}", profile.login)
+                }
+                _ => "GitHub 账户".into(),
+            })
+        },
+        move || status.with(Status::action),
+        move || {
+            status.with(|status| matches!(status, Status::Busy(_)))
+                || account.api.with(|api| api.is_err())
+                || account.saving.get()
+        },
+        move || account.press(),
+        move || status.with(Status::has_session),
+        move || status.with(|status| matches!(status, Status::SignedIn(_, false))),
+        move || account.saving.get(),
+        move || account.retry_save(),
+    );
     (
         control,
         move || {
@@ -320,10 +301,12 @@ impl Account {
             Status::SignedOut(_) | Status::Failed(_) => {
                 self.vault_error.set(None);
                 self.status.set(Status::Waiting);
-                let task = spawn(async move {
-                    if let Err(error) = self.login(api).await {
-                        self.status.set(Status::Failed(error.message()));
-                    }
+                let task = self.owner.run(move || {
+                    spawn(async move {
+                        if let Err(error) = self.login(api).await {
+                            self.status.set(Status::Failed(error.message()));
+                        }
+                    })
                 });
                 self.login_task.replace(Some(task));
             }
@@ -399,18 +382,20 @@ impl Account {
             return;
         };
         self.saving.set(true);
-        spawn(async move {
-            let result = api.save(token).await;
-            let saved = result.is_ok();
-            // The saving flag blocks logout and verification from changing the credential.
-            self.credential.with(|credential| {
-                if let Some(credential) = credential {
-                    credential.saved = saved;
-                }
+        self.owner.run(move || {
+            spawn(async move {
+                let result = api.save(token).await;
+                let saved = result.is_ok();
+                // The saving flag blocks logout and verification from changing the credential.
+                self.credential.with(|credential| {
+                    if let Some(credential) = credential {
+                        credential.saved = saved;
+                    }
+                });
+                self.vault_error.set(result.err());
+                self.status.set(Status::SignedIn(login, saved));
+                self.saving.set(false);
             });
-            self.vault_error.set(result.err());
-            self.status.set(Status::SignedIn(login, saved));
-            self.saving.set(false);
         });
     }
 

@@ -43,17 +43,17 @@ features = ["std"]
 default-features = false
 
 [dependencies.nsh-base]
-version = "0.10.0"
+version = "0.10.1"
 features = ["plot"]
 default-features = false
 
 [dependencies.nsh-core]
-version = "0.10.0"
+version = "0.10.1"
 
 [dev-dependencies.nsh-engine]
-version = "0.10.0"
+version = "0.10.1"
 default-features = false
 
 [dev-dependencies.nsh-testing]
-version = "0.10.0"
+version = "0.10.1"
 default-features = false

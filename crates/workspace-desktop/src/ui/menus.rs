@@ -161,47 +161,6 @@ fn nav_tab(
         .children(items)
 }
 
-pub(crate) fn dropdown(
-    zoom: Zoom,
-    id: &'static str,
-    label: impl Fn() -> String + 'static,
-    align: Align,
-) -> nsh_base::MenuElement {
-    let radius = move || Length::from(px(theme().radius.0 * zoom.factor()));
-    let open = signal(false);
-    styled_menu(zoom, align)
-        .on_open_change(move |event: &nsh_base::MenuEvent| {
-            if let nsh_base::MenuEvent::OpenChange(is_open, _) = event {
-                open.set(*is_open);
-            }
-        })
-        .trigger(
-            view()
-                .test_id(id)
-                .flex_row()
-                .items_center()
-                .gap(zoom.size(8.0))
-                .min_h(zoom.size(32.0))
-                .px(zoom.size(12.0))
-                .rounded(radius)
-                .bg(move || {
-                    if open.get() {
-                        theme().accent
-                    } else {
-                        theme().secondary
-                    }
-                })
-                .hover(|s| s.bg(move || theme().accent))
-                .active(|s| s.bg(move || theme().input))
-                .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
-                .transition_colors()
-                .duration(duration)
-                .ease_out()
-                .child(text(label).text_size(zoom.size(13.0)))
-                .child(menu_chevron(zoom)),
-        )
-}
-
 fn menu_chevron(zoom: Zoom) -> nsh_core::element::Svg {
     icon(IconName::ChevronDown).size(zoom.size(12.0))
 }

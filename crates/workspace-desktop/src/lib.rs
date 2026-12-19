@@ -149,9 +149,9 @@ fn workspace(persistence: ui::ZoomPersistence) -> impl IntoElement {
                 .justify_end()
                 .items_center()
                 .gap(px(6.0))
-                .child(zoom.ruler())
-                .child(ui::appearance_toggle())
-                .child(account),
+                .child(account)
+                .child(zoom.control())
+                .child(ui::appearance_toggle()),
         );
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     let header = nsh_base::title_bar().child(header.flex_1().min_w_0().pr(px(6.0)));

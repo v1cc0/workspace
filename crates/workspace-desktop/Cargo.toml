@@ -9,7 +9,7 @@ name = "workspace"
 path = "src/main.rs"
 
 [target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]
-nsh-platform-gpui = { version = "0.10.0", default-features = false, features = ["shader", "editor", "emoji-picker", "highlight", "math", "plot", "rich-editor", "term", "svg", "net"] }
+nsh-platform-gpui = { version = "0.10.1", default-features = false, features = ["shader", "editor", "emoji-picker", "highlight", "math", "plot", "rich-editor", "term", "svg", "net"] }
 
 [dependencies]
 anyhow = "1"
@@ -17,8 +17,8 @@ httparse = "1"
 log = "0.4"
 rustls-platform-verifier = "0.7.1"
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring"] }
-nsh-core = { version = "0.10.0", features = ["svg"] }
-nsh-base = "0.10.0"
+nsh-core = { version = "0.10.1", features = ["svg"] }
+nsh-base = "0.10.1"
 nsh-shadcn = "0.1.2"
 markdown2pdf = { version = "1.6.2", default-features = false }
 mermaid-rs-renderer = { version = "0.3.1", default-features = false }
@@ -55,4 +55,4 @@ secret-service = { version = "6.0.0", features = ["crypto-rust"] }
 windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Security_Authorization", "Win32_Security_Isolation", "Win32_System_Threading"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-nsh-platform-macos = { version = "0.10.0", default-features = false, features = ["shader", "editor", "emoji-picker", "highlight", "math", "plot", "rich-editor", "term"] }
+nsh-platform-macos = { version = "0.10.1", default-features = false, features = ["shader", "editor", "emoji-picker", "highlight", "math", "plot", "rich-editor", "term"] }

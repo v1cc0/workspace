@@ -2,15 +2,15 @@
 
 ## Scandinavian desktop
 
-A single top bar centers the page tabs, with the editable note title on the left and a zoom ruler, appearance button and account actions on the right. Press an inactive tab to switch pages. Press the selected tab to open its actions. Appearance starts at the system setting; the eclipse button switches directly to the opposite appearance. Sign-out remains in the account menu. The bottom bar holds context on the left, workspace search in the center and errors on the right. The browser groups address, history and bookmarks above its page. The embedded page owns its colors.
+A single top bar centers the page tabs, with the editable note title on the left and the account menu, zoom percentage and appearance button on the right, in that order. Press an inactive tab to switch pages. Press the selected tab to open its actions. Appearance starts at the system setting; the sun and crescent button switches directly to the opposite appearance. The account menu includes a disabled Dashboard placeholder and the current GitHub action. The bottom bar holds context on the left, workspace search in the center and errors on the right. The browser groups address, history and bookmarks above its page. The embedded page owns its colors.
 
-On Windows and Linux with client-side decorations, this bar replaces the separate title row. The zoom, appearance and account controls sit beside the caption buttons. Empty space moves the window and double click toggles maximization. The window manager still owns resize and window placement, and its supported actions determine which caption buttons are enabled. Closing from the caption uses the existing draft check. macOS retains its native title bar.
+On Windows and Linux with client-side decorations, this bar replaces the separate title row. The caption buttons follow the account, zoom and appearance controls. Empty space moves the window and double click toggles maximization. The window manager still owns resize and window placement, and its supported actions determine which caption buttons are enabled. Closing from the caption uses the existing draft check. macOS retains its native title bar.
 
 ### Workspace tools motion inventory
 
 | State change | Motion and reduced motion |
 | --- | --- |
-| Ruler hover, press, focus and value changes | Thumb color transitions at `instant`; focus ring and tick snapping are immediate. Click arms the wheel and adds a pink underline until the pointer leaves. Click, drag and wheel update zoom without smoothing. With reduced motion, only the color duration goes to zero. |
+| Zoom percentage and popup | The percentage uses the shared `instant` hover and press colors. The popup fades below it at `instant` without moving the header. Focus enters the vertical slider immediately, and the value steps immediately with up/down or pointer input. Escape returns focus; an outside press dismisses. Reduced motion removes the fades and color transitions. |
 | Appearance button | The new palette and accessible action update immediately. Hover and press colors use `instant`, or zero with reduced motion. |
 | Search trigger and query focus | No surrounding frame. A two-point underline uses the selected-tab hue and appears immediately below the control with focus. |
 | Search popup, result and pagination buttons | Popup uses the shared `instant` ease-out fade with immediate focus, and Escape returns focus to the trigger. Result and pagination buttons retain their shared hover, press and keyboard focus feedback. No transition with reduced motion. |
@@ -19,7 +19,7 @@ On Windows and Linux with client-side decorations, this bar replaces the separat
 | GPUI note editor | Fold long Base64 payloads in the displayed text immediately. Keep the source intact. The vertical scroll thumb follows the visible lines and responds directly to dragging and track clicks. Reduced motion uses the same behavior. |
 | Note image preview | Center the full image within the text column, limited by document zoom and viewport height. Preserve the aspect ratio. A remote image replaces its plain-text loading or error status in place once it loads. No animated resize. |
 
-In an isolated Linux window, light and dark captures show the tab, search and composer underlines in the same accent, with no field frame. The search surface retains its shared radius, neutral fill and shadow. The enlarged portrait stays centered without clipping at the captured size, and the compact layout remains covered by headless tests. Native pointer tests exercised click-to-arm, both wheel directions, disarming on exit, and switching appearance. Exact transition timing and screen-reader traversal were not checked in this pass.
+In an isolated Linux window, light and dark captures show the tab, search and composer underlines in the same accent, with no field frame. The search surface retains its shared radius, neutral fill and shadow. The enlarged portrait stays centered without clipping at the captured size, and the compact layout remains covered by headless tests. These captures predate the zoom popup and the new appearance glyphs.
 
 Notes open in a full-document Markdown editor. The Notes menu offers Render Note, Open, Save, Save As and Vim. The same render action returns to the source. The system folder chooser imports Markdown into the active account's local library. Open Cloud Note and Open Local Note share the keyboard-dismissible picker. The title is a single-line field in the top bar. The bottom bar reports import results and save errors. Native confirmation protects the draft before replacing it or closing the window. UI text uses the system font and raw Markdown uses monospace. Window zoom scales the chrome, document and web page.
 
@@ -73,13 +73,13 @@ The send action captures the active tab. Note edits target the same draft revisi
 
 ### Account control motion inventory
 
-The editor header shows the current account and one account action. Editing remains available during sign-in. The sign-in action opens the system browser. The same button cancels the wait, retries a connection, or signs out as the account state changes. Tab reaches the button before the editor, and Enter or Space activates it. Focus stays on the same button across states where it remains enabled.
+The account icon opens the same menu in every sign-in state. Dashboard is visible but disabled while it has no destination. Editing remains available during sign-in. The GitHub action opens the system browser, cancels the wait, or signs out as the account state changes. Tab reaches the menu trigger before the editor, and Enter or Space opens it.
 
 | State change | Tool and token | Reduced motion |
 | --- | --- | --- |
 | Hover, press or keyboard focus | Semantic background transition at `instant` (120 ms, ease-out), with immediate focus ring | Duration zero |
-| Restore, wait for browser, accept, fail, expire or sign out | Update status text in place. Swap the button label in place. Send an accessibility announcement | Same |
-| Selection, local overlays, drag and continuously animated progress | None | None |
+| Restore, wait for browser, accept, fail, expire or sign out | Update status text in place. Update the menu action in place. Send an accessibility announcement | Same |
+| Account menu | Shared `instant` opacity transition. The menu owns dismissal, keyboard navigation and focus return | Immediate |
 
 ## Browser networking
 

@@ -6,30 +6,33 @@ mod notes;
 pub(crate) mod search;
 mod vim;
 
-use nsh_base::{SliderValue, button, input, popover, slider, theme};
+use nsh_base::{Slider, SliderApi, SliderValue, button, input, popover, slider, theme};
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 use nsh_core::element::ElementRef;
 use nsh_core::{
-    element::{AdaptiveColor, SharedString},
+    element::{AdaptiveColor, ImageSrc, SharedString},
+    geometry::Axis,
     keymap::When,
     platform::Appearance,
     prelude::*,
 };
 
-use nsh_shadcn::{ButtonElement, ButtonVariant};
+use nsh_shadcn::{ButtonElement, ButtonVariant, IconName, icon};
 
 use crate::config::{self, DEFAULT_WINDOW_SCALE, WINDOW_SCALE_RANGE};
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub(crate) use menus::browser_network_action;
-pub(crate) use menus::{
-    dropdown, menu_action, menu_action_icon, navigation_tabs, selection_menu, styled_context_menu,
-};
 use menus::{input_selection_menu, menu_row, styled_menu};
+pub(crate) use menus::{
+    menu_action, menu_action_icon, navigation_tabs, selection_menu, styled_context_menu,
+};
 pub(crate) use notes::{NoteAssistant, notes};
 
 const INSTANT_MS: f32 = 120.0;
 const FAST_MS: f32 = 180.0;
+const ZOOM_STEP: i32 = 10;
+const HEADER_TOOL: &str = "h-8 shrink-0 items-center justify-center rounded-md hover:bg-accent active:bg-input focus-visible:outline-2 focus-visible:outline-ring";
 
 #[derive(Clone, Copy)]
 pub(crate) enum ZoomPersistence {
@@ -76,7 +79,7 @@ impl Zoom {
         self.set(
             self.percent
                 .get_untracked()
-                .saturating_add(steps.saturating_mul(10)),
+                .saturating_add(steps.saturating_mul(ZOOM_STEP)),
         );
     }
 
@@ -107,93 +110,65 @@ impl Zoom {
         }
     }
 
-    pub(crate) fn ruler(self) -> impl IntoElement {
-        let min = *WINDOW_SCALE_RANGE.start();
-        let max = *WINDOW_SCALE_RANGE.end();
-        let wheel_active = signal(false);
-        let wheel_remainder = stored(0.0_f32);
-        view()
-            .window_drag(false)
-            .flex_row()
-            .items_center()
-            .gap_1()
-            .flex_shrink_0()
-            .border_b(px(2.0))
-            .border_b_color(move || if wheel_active.get() { active_underline() } else { AdaptiveColor::TRANSPARENT })
-            .on_mouse_up(move |event: &MouseEvent| {
-                if matches!(event.button, Some(MouseButton::Left | MouseButton::Middle)) {
-                    wheel_active.set(true);
+    pub(crate) fn control(self) -> impl IntoElement {
+        let control = component_ref::<Slider>();
+        popover()
+            .placement(Placement::Bottom)
+            .align(Align::Center)
+            .margin(px(8.0))
+            .offset(px(4.0))
+            .on_open(move || {
+                if let Some(slider) = control.api::<SliderApi>() {
+                    slider.focus(None);
                 }
             })
-            .on_mouse_leave(move |_: &MouseEvent| {
-                wheel_active.set(false);
-                wheel_remainder.replace(0.0);
+            .popup_style(|s| {
+                s.px_2()
+                    .py_3()
+                    .rounded(move || theme().radius)
+                    .bg(move || theme().popover)
+                    .border_1()
+                    .border_color(move || theme().border)
+                    .shadow_md()
+                    .transition_opacity()
+                    .duration(duration)
+                    .ease_out()
             })
-            .on_wheel(move |event: &WheelEvent| {
-                if wheel_active.get_untracked() {
-                    // Accumulate smooth scroll until it is equivalent to a detent.
-                    let distance = wheel_remainder.get() - event.delta.points(px(40.0)).y.0;
-                    let steps = (distance / 40.0) as i32;
-                    wheel_remainder.replace(distance % 40.0);
-                    if steps != 0 {
-                        self.step(steps);
-                    }
-                }
-            })
-            .child(
+            .popup_starting_style(|s| s.opacity(0.0))
+            .popup_ending_style(|s| s.opacity(0.0))
+            .trigger(
                 view()
-                    .relative()
-                    .w(px(142.0))
+                    .test_id("workspace-zoom")
+                    .window_drag(false)
+                    .label(move || format!("窗口缩放：{}%", self.percent.get()))
+                    .app_class(HEADER_TOOL)
+                    .w(px(48.0))
+                    .transition_colors()
+                    .duration(duration)
+                    .ease_out()
                     .child(
-                        view()
-                            .absolute()
-                            .inset_0()
-                            .px(px(5.5))
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .pointer_events(PointerEvents::None)
-                            .accessibility_elements_hidden(true)
-                            .children((min..=max).step_by(10).map(|tick| {
-                                view()
-                                    .w(px(1.0))
-                                    .h(px(if matches!(tick, 50 | 100 | 150 | 200) {
-                                        12.0
-                                    } else {
-                                        6.0
-                                    }))
-                                    .bg(move || theme().muted_foreground)
-                            })),
-                    )
-                    .child(
-                        slider()
-                            .test_id("workspace-zoom-ruler")
-                            .accessibility_label("窗口缩放百分比")
-                            .min(f64::from(min))
-                            .max(f64::from(max))
-                            .step(10.0)
-                            .value(move || SliderValue::Single(f64::from(self.percent.get())))
-                            .on_change(move |value: &SliderValue| {
-                                self.percent.set(value.end() as i32)
-                            })
-                            .on_change_end(move |_: &SliderValue| self.save())
-                            .track_style(|s| s.h(px(32.0)).px(px(6.0)).justify_center())
-                            .indicator_style(|s| s.h(px(16.0)))
-                            .thumb_class("hover:bg-foreground active:bg-foreground focus-visible:outline-2 focus-visible:outline-ring")
-                            .thumb_style(|s| {
-                                s.w(px(4.0)).h_full().rounded_full().bg(active_underline)
-                                    .transition_colors().duration(duration).ease_out()
-                            }),
+                        text(move || format!("{}%", self.percent.get()))
+                            .text_size(px(12.0))
+                            .tabular_nums(),
                     ),
             )
             .child(
-                text(move || format!("{}%", self.percent.get()))
-                    .test_id("workspace-zoom")
-                    .w(px(36.0))
-                    .text_size(px(12.0))
-                    .text_right()
-                    .tabular_nums()
-                    .text_color(move || theme().muted_foreground),
+                slider()
+                    .component_ref(&control)
+                    .test_id("workspace-zoom-slider")
+                    .accessibility_label("窗口缩放百分比")
+                    .axis(Axis::Vertical)
+                    .min(f64::from(*WINDOW_SCALE_RANGE.start()))
+                    .max(f64::from(*WINDOW_SCALE_RANGE.end()))
+                    .step(f64::from(ZOOM_STEP))
+                    .value(move || SliderValue::Single(f64::from(self.percent.get())))
+                    .on_change(move |value: &SliderValue| self.percent.set(value.end() as i32))
+                    .on_change_end(move |_: &SliderValue| self.save())
+                    .track_style(|s| s.w(px(32.0)).h(px(144.0)).items_center())
+                    .indicator_class("h-full w-1.5 rounded-full bg-muted")
+                    .range_style(|s| s.rounded_full().bg(active_underline))
+                    .thumb_class("size-4 rounded-full border border-border bg-background shadow-sm hover:ring-4 focus-visible:ring-4 ring-ring/50")
+                    .thumb_style(|s| s.transition_colors().duration(duration).ease_out()),
             )
     }
 }
@@ -525,29 +500,63 @@ pub(crate) fn appearance_toggle() -> impl IntoElement {
             "切换深色"
         }
     };
-    // Lucide's Eclipse glyph (ISC); this release of nsh-shadcn does not bundle it.
-    let eclipse = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="10"/><path d="M12 2a7 7 0 1 0 10 10"/></svg>"#;
+    // Lucide's Sun and Moon glyphs (ISC).
+    const SUN: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.42 1.42m11.3 11.3 1.42 1.42M2 12h2m16 0h2M4.93 19.07l1.42-1.42m11.3-11.3 1.42-1.42"/></svg>"#;
+    const MOON: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20.985 12.486a9 9 0 1 1-9.473-9.472c.405-.022.617.46.402.803a6.5 6.5 0 0 0 8.268 8.268c.344-.215.825-.004.803.401"/></svg>"#;
     button()
         .test_id("appearance-toggle")
         .accessibility_label(move || Some(next().into()))
         .on_press(move || {
-            nsh_core::element::set_color_scheme(if dark() { Appearance::Light } else { Appearance::Dark });
+            nsh_core::element::set_color_scheme(if dark() {
+                Appearance::Light
+            } else {
+                Appearance::Dark
+            });
         })
-        .app_class("size-8 items-center justify-center rounded-md hover:bg-accent active:bg-input focus-visible:outline-2 focus-visible:outline-ring")
-        .transition_colors().duration(duration).ease_out()
-        .child(svg(nsh_core::element::ImageSrc::svg_markup(eclipse)).size(px(16.0)).accessibility_elements_hidden(true))
+        .app_class(HEADER_TOOL)
+        .w_8()
+        .transition_colors()
+        .duration(duration)
+        .ease_out()
+        .child(
+            svg(move || ImageSrc::svg_markup(if dark() { SUN } else { MOON }))
+                .size(px(16.0))
+                .accessibility_elements_hidden(true),
+        )
 }
 
 pub(crate) fn account_menu(
     zoom: Zoom,
     label: impl Fn() -> String + 'static,
-    logout_label: impl Fn() -> &'static str + Copy + 'static,
-    logout: impl Fn() + Copy + 'static,
-    unsaved: impl Fn() -> bool + Copy + 'static,
+    action_label: impl Fn() -> &'static str + Copy + 'static,
+    action_disabled: impl Fn() -> bool + 'static,
+    action: impl Fn() + 'static,
+    signed_in: impl Fn() -> bool + 'static,
+    unsaved: impl Fn() -> bool + 'static,
     saving: impl Fn() -> bool + Copy + 'static,
     retry_save: impl Fn() + Copy + 'static,
 ) -> impl IntoElement {
-    dropdown(zoom, "account-menu", label, Align::End)
+    styled_menu(zoom, Align::End)
+        .trigger(
+            view()
+                .test_id("account-menu")
+                .window_drag(false)
+                .label(label)
+                .app_class(HEADER_TOOL)
+                .w_8()
+                .transition_colors()
+                .duration(duration)
+                .ease_out()
+                .child(icon(IconName::User)),
+        )
+        .child(
+            menu_row(zoom)
+                .test_id("account-dashboard")
+                .accessibility_label("Dashboard")
+                .disabled(true)
+                .disabled_style(|s| s.opacity(0.55))
+                .child(text("Dashboard").text_size(zoom.size(13.0))),
+        )
         .child(when(unsaved, move || {
             menu_action(
                 zoom,
@@ -564,15 +573,13 @@ pub(crate) fn account_menu(
             )
         }))
         .child(
-            menu_row(zoom)
-                .test_id("account-logout")
-                .disabled(saving)
-                .disabled_style(|style| style.opacity(0.55))
-                .on_select(logout)
-                .child(
-                    text(logout_label)
-                        .text_size(zoom.size(13.0))
-                        .text_color(move || theme().destructive),
-                ),
+            menu_action(
+                zoom,
+                "account-action",
+                action_label,
+                action_disabled,
+                action,
+            )
+            .style_when(signed_in, |s| s.text_color(move || theme().destructive)),
         )
 }

@@ -26,11 +26,11 @@ cargo build --release --locked --manifest-path crates/workspace-servo/Cargo.toml
 
 ### 测试
 
-从仓库根目录运行 `cargo test --workspace --locked`。这会使用发布构建的锁定依赖。NSH CLI 0.10.0 要求它识别的 NSH 依赖来自同一位置，因此直接对本仓库运行 `nsh check` 或 `nsh test` 时，会拒绝独立的 `vendor/nsh-platform-gpui` 补丁。
+从仓库根目录运行 `cargo test --workspace --locked`。这会使用发布构建的锁定依赖。NSH CLI 0.10.1 要求它识别的 NSH 依赖来自同一位置，因此直接对本仓库运行 `nsh check` 或 `nsh test` 时，会拒绝独立的 `vendor/nsh-platform-gpui` 补丁。
 
 需要用原版 CLI 检查时，可在**临时副本**中使用同版本 NSH 源码，不改主仓库的锁文件：
 
-1. 准备 Workspace 的干净副本，以及 NSH 的 [`v0.10.0` 完整源码树](https://github.com/longbridge/nsh/tree/138a434c038b0d7604eb8eaf82719aeb882629b2)。浅克隆即可。将 `vendor/nsh-platform-gpui/src/` 覆盖到源码树的 `crates/gpui/nsh-platform-gpui/src/`，保留上游的 `Cargo.toml`。
+1. 准备 Workspace 的干净副本，以及 NSH 的 [`v0.10.1` 完整源码树](https://github.com/longbridge/nsh/tree/v0.10.1)。浅克隆即可。将 `vendor/nsh-platform-gpui/src/` 覆盖到源码树的 `crates/gpui/nsh-platform-gpui/src/`，保留上游的 `Cargo.toml`。
 2. 在 Workspace 副本的 `Cargo.toml` 和 `.cargo/config.toml` 中，将 `nsh-platform-gpui` 的补丁改为上述源码目录的绝对路径。在 `.cargo/config.toml` 的 `[patch.crates-io]` 中也将 `nsh-core`、`nsh-base`、`nsh-engine`、`nsh-gpu` 和 `nsh-platform-macos` 指向同一源码树的 `crates/<包名>`。保留 `nsh-shadcn` 和 `gpui-fast-windows` 的本地补丁；`.cargo/config.toml` 也作用于 NSH 生成的检查工作区。
 3. 从 Workspace 副本根目录运行 `nsh check --format json crates/workspace-desktop`。在 Linux 验证过这条路径。此检查使用临时依赖图，不能替代主仓库的锁定 Cargo 检查。不要提交临时路径、锁文件或 `.nsh/` 产物。
 
@@ -38,7 +38,7 @@ cargo build --release --locked --manifest-path crates/workspace-servo/Cargo.toml
 
 ### 账户和设置
 
-点击「使用 GitHub 登录」，在系统浏览器授权，再回到桌面确认 GitHub 用户名。
+点击顶栏账户图标，选择「使用 GitHub 登录」，在系统浏览器授权，再回到桌面。账户的辅助功能标签显示已登录的 GitHub 用户名。
 
 首次运行 `workspace` 时，应用在 `~/.config/workspace/` 创建 [config.toml.example](config.toml.example)。若设置了绝对路径 `XDG_CONFIG_HOME`，应用使用 `$XDG_CONFIG_HOME/workspace/`。应用保留目录中已有的示例和配置文件。
 
@@ -46,7 +46,7 @@ cargo build --release --locked --manifest-path crates/workspace-servo/Cargo.toml
 
 桌面在启动时从系统凭据库恢复会话，再向服务验证。Linux 登录后保存会话时，如果钥匙串已锁定，Workspace 会请求系统弹出解锁窗口。取消解锁或凭据库不可用时，登录仅在本次运行有效。可在账户菜单选择「重试保存登录」。退出登录会撤销当前服务端会话并清除已保存的凭据。若服务不可达，桌面会提示远端会话尚未撤销。
 
-右上角缩放尺可点击或拖动，范围为 50%–200%，每格 10 个百分点。点亮尺下的粉色线后，可在尺上滚动鼠标滚轮调整；移开鼠标即退出滚轮调整。也可用 `Ctrl+-`、`Ctrl+=` 调整，或用 `Ctrl+0` 恢复 100%。缩放应用于窗口界面、Markdown 内容和浏览器页面。日食图标单击切换浅色或深色，启动时跟随系统。GitHub 账户菜单只保留账户操作。
+点击顶栏的缩放百分比，打开纵向滑块。向上拖动或按 `↑` 放大，向下拖动或按 `↓` 缩小，范围为 50%–200%，每步 10 个百分点。按 Escape 或点击弹层外部可关闭。也可用 `Ctrl+-`、`Ctrl+=` 调整，或用 `Ctrl+0` 恢复 100%。缩放应用于窗口界面、Markdown 内容和浏览器页面。点击太阳或月牙图标切换浅色或深色，启动时跟随系统。账户菜单里的 Dashboard 暂不可用。
 
 底部状态栏中间的放大镜可搜索当前草稿、有权访问的本机和云端笔记，以及当前账户在本机的助手对话文字。点击结果可打开笔记或跳到对话。左侧显示当前页面状态；点击右侧错误可查看日志和处理建议。
 

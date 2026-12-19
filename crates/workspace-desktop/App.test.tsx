@@ -265,16 +265,48 @@ test("long drafts remain editable with reduced motion in a small dark window", a
   expect(app.value(editor)).toBe("长文后继续编辑");
 });
 
-test("the zoom ruler drags across 50 to 200 percent", async () => {
+test("the zoom popup keeps the header in place and increases upward from 50 to 200 percent", async () => {
   const app = await open(".", { width: 800, height: 600, platform: "linux", reducedMotion: true });
+  const trigger = "id:workspace-zoom";
   const thumb = "role:adjustable[窗口缩放百分比]";
-  await app.drag(thumb, { x: -55, y: 0 });
+  await app.waitFor(zoomValue(100));
+  expect(app.shows(thumb)).toBe(false);
+  const triggerFrame = app.layout(trigger)!;
+  const titleY = app.layout(title)!.y;
+  await app.press(trigger);
+  await app.waitFor(thumb);
+  expect(app.layout(title)!.y).toBe(titleY);
+  expect(app.layout(thumb)!.y).toBeGreaterThan(triggerFrame.y + triggerFrame.height);
+  await app.keyboard.press("up");
+  await app.waitFor(zoomValue(110));
+  await app.keyboard.press("down");
+  await app.waitFor(zoomValue(100));
+  await app.drag(thumb, { x: 0, y: 55 });
   await app.waitFor(zoomValue(50));
-  await app.drag(thumb, { x: 145, y: 0 });
+  await app.drag(thumb, { x: 0, y: -150 });
   await app.waitFor(zoomValue(200));
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => !app.shows(thumb));
 });
 
-test("the eclipse button switches directly between light and dark", async () => {
+test("the signed-out account icon opens Dashboard and GitHub login in header order", async () => {
+  const app = await open(".", { platform: "linux", reducedMotion: true });
+  const account = "id:account-menu";
+  const dashboard = "id:account-dashboard";
+  await app.waitUntil(() => status(app.texts(), "未登录"));
+  expect(app.layout(account)!.x).toBeLessThan(app.layout("id:workspace-zoom")!.x);
+  expect(app.layout("id:workspace-zoom")!.x).toBeLessThan(app.layout("id:appearance-toggle")!.x);
+  expect(app.shows(dashboard)).toBe(false);
+  await app.press(account);
+  await app.waitFor(dashboard);
+  expect(app.enabled(dashboard)).toBe(false);
+  await app.waitFor("text:使用 GitHub 登录");
+  expect(app.enabled("id:account-action")).toBe(true);
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => !app.shows(dashboard));
+});
+
+test("the appearance button switches directly between light and dark", async () => {
   const app = await open(".", { platform: "linux", colorScheme: "dark", reducedMotion: true });
   const light = "role:button[切换浅色]";
   const dark = "role:button[切换深色]";
@@ -484,7 +516,7 @@ test("Ctrl zoom is bounded and resets while the editor has focus", async () => {
   const titleField = app.layout(title)!;
   const notes = app.layout("id:tab-notes")!;
   const browse = app.layout("id:tab-browser")!;
-  const account = app.layout("id:account-action")!;
+  const account = app.layout("id:account-menu")!;
   const windowWidth = app.layout("id:workspace-status")!.width;
   expect(Math.abs((notes.x + browse.x + browse.width - windowWidth) / 2)).toBeLessThan(2);
   expect(titleField.x + titleField.width).toBeLessThan(notes.x);
