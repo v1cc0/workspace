@@ -16,7 +16,7 @@ use workspace_protocol::CloudProfile;
 
 use crate::session::Error;
 
-pub(super) struct Carrier {
+pub(crate) struct Carrier {
     pub(super) outbound: Value,
     relay: OnceCell<Relay>,
 }
@@ -31,15 +31,6 @@ pub(super) fn carriers(settings: CloudProfile, host: &str) -> Result<[Carrier; 2
     if !settings.valid() {
         return Err(Error::InvalidResponse);
     }
-    let hysteria = json!({
-        "protocol":"hysteria",
-        "settings":{"version":2,"address":settings.hysteria_address,"port":settings.hysteria_port},
-        "streamSettings":{
-            "network":"hysteria", "security":"tls",
-            "tlsSettings":{"serverName":host,"alpn":["h3"]},
-            "hysteriaSettings":{"version":2,"auth":settings.hysteria_auth}
-        }
-    });
     let xhttp = json!({
         "protocol":"vless",
         "settings":{"address":host,"port":settings.xhttp_port,"id":settings.vless_id,"encryption":"none"},
@@ -49,13 +40,42 @@ pub(super) fn carriers(settings: CloudProfile, host: &str) -> Result<[Carrier; 2
             "xhttpSettings":{"host":host,"path":settings.xhttp_path}
         }
     });
-    Ok([hysteria, xhttp].map(|outbound| Carrier {
-        outbound,
-        relay: OnceCell::new(),
-    }))
+    Ok([
+        Carrier::hysteria(
+            settings.hysteria_address,
+            settings.hysteria_port,
+            host,
+            &settings.hysteria_auth,
+        ),
+        Carrier {
+            outbound: xhttp,
+            relay: OnceCell::new(),
+        },
+    ])
 }
 
 impl Carrier {
+    pub(crate) fn hysteria(
+        address: std::net::Ipv6Addr,
+        port: u16,
+        name: &str,
+        ticket: &str,
+    ) -> Self {
+        let outbound = json!({
+            "protocol":"hysteria",
+            "settings":{"version":2,"address":address,"port":port},
+            "streamSettings":{
+                "network":"hysteria", "security":"tls",
+                "tlsSettings":{"serverName":name,"alpn":["h3"]},
+                "hysteriaSettings":{"version":2,"auth":ticket}
+            }
+        });
+        Self {
+            outbound,
+            relay: OnceCell::new(),
+        }
+    }
+
     async fn launch(&self) -> io::Result<Relay> {
         let mut random = [0; 32];
         getrandom::fill(&mut random).map_err(io::Error::other)?;
@@ -111,7 +131,7 @@ impl Carrier {
         })
     }
 
-    pub(super) async fn connect(&self, port: u16) -> io::Result<TcpStream> {
+    pub(crate) async fn connect(&self, port: u16) -> io::Result<TcpStream> {
         let relay = self.relay.get_or_try_init(|| self.launch()).await?;
         let mut socket = TcpStream::connect(relay.address).await?;
         // This address is resolved by the remote Xray instance, not the desktop.

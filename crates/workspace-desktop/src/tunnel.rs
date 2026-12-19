@@ -1,5 +1,5 @@
 //! Authenticated Workspace streams over Xray. There is no direct network fallback.
-mod cloud;
+pub(crate) mod cloud;
 #[cfg(test)]
 pub(crate) mod fixture;
 

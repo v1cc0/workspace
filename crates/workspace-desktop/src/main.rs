@@ -15,6 +15,10 @@ const BUNDLED_THEME: &str = include_str!("../theme.json");
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 fn main() -> std::process::ExitCode {
+    #[cfg(target_os = "linux")]
+    if let Some(status) = nsh_app_workspace::run_browser_supervisor() {
+        return status;
+    }
     env_logger::init();
     if let Err(err) = nsh_app_workspace::write_config_example() {
         eprintln!("Workspace: could not create config.toml.example: {err}");

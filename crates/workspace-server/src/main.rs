@@ -22,11 +22,12 @@ use tokio::{net::TcpListener, sync::Mutex};
 use turso::{Builder, Connection, IntoParams, Row, params, transaction::TransactionBehavior};
 
 mod config;
+mod login_tunnel;
 mod model;
 mod notes;
 mod tunnel;
 
-const GATEWAY: &str = "https://dev-oauth.pages.dev/";
+const GATEWAY: &str = workspace_protocol::login::OAUTH_GATEWAY;
 const START: &str = "/v1/auth/github/start";
 const CALLBACK: &str = "/v1/auth/github/callback";
 const FLOW_TTL: i64 = 5 * 60;
@@ -67,6 +68,7 @@ struct App {
     tunnel_accounts: std::collections::HashMap<i64, workspace_protocol::CloudProfile>,
     active: tunnel::Active,
     models: Option<Arc<model::Providers>>,
+    login_tunnel: Option<Arc<login_tunnel::LoginTunnel>>,
 }
 
 impl App {
@@ -79,6 +81,7 @@ impl App {
             tunnel_accounts: Default::default(),
             active: tunnel::Active::default(),
             models: None,
+            login_tunnel: None,
             http: reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .timeout(Duration::from_secs(16))
@@ -179,6 +182,9 @@ async fn main() -> StartupResult<()> {
     } else {
         None
     };
+    if let Some(settings) = settings.login_tunnel {
+        app.login_tunnel = Some(settings.start(&app.origin, &app.gateway).await?);
+    }
     let app = Arc::new(app);
     if let Some((listener, acceptor, pool)) = xray {
         eprintln!(
@@ -306,6 +312,7 @@ fn valid_token(value: &str) -> bool {
 #[derive(Deserialize)]
 struct NewFlow {
     code_challenge: String,
+    login_transport: Option<String>,
 }
 
 async fn create_flow(
@@ -321,30 +328,40 @@ async fn create_flow(
     url.query_pairs_mut().append_pair("flow_id", &id);
 
     let db = app.db.lock().await;
+    let grant = app.login_tunnel.as_ref().filter(|_| {
+        request.login_transport.as_deref() == Some(workspace_protocol::login::CAPABILITY)
+    });
     let now = now();
     db.execute("DELETE FROM login_flows WHERE expires_at <= ?1", [now])
         .await?;
     db.execute("DELETE FROM sessions WHERE expires_at <= ?1", [now])
         .await?;
+    let offer = grant.map(|tunnel| tunnel.issue(&id)).transpose()?;
     let created = db
         .execute(
             "INSERT INTO login_flows (id, challenge, expires_at) SELECT ?1, ?2, ?3
          WHERE (SELECT count(*) FROM login_flows) < 1024",
             params![id.clone(), request.code_challenge, now + FLOW_TTL],
         )
-        .await?;
-    if created == 0 {
+        .await;
+    if !matches!(created, Ok(1))
+        && let Some(tunnel) = grant
+    {
+        tunnel.revoke(&id);
+    }
+    if created? == 0 {
         return Err(ApiError(
             StatusCode::TOO_MANY_REQUESTS,
             "too_many_login_flows",
         ));
     }
-    Ok((
-        StatusCode::CREATED,
-        Json(json!({
-            "flow_id": id, "login_url": url.as_str(), "expires_in": FLOW_TTL, "interval": 2
-        })),
-    ))
+    let mut response = json!({
+        "flow_id": id, "login_url": url.as_str(), "expires_in": FLOW_TTL, "interval": 2
+    });
+    if let Some(offer) = offer {
+        response["login_tunnel"] = json!(offer);
+    }
+    Ok((StatusCode::CREATED, Json(response)))
 }
 
 #[derive(Deserialize)]
@@ -589,6 +606,9 @@ async fn exchange(
     } else if flow.get::<Option<i64>>(3)?.is_some() {
         Err(USED)
     } else if flow.get::<i64>(4)? != 0 {
+        if let Some(tunnel) = &app.login_tunnel {
+            tunnel.revoke(&id);
+        }
         Err(FAILED)
     } else if let Some(user) = flow.get::<Option<i64>>(2)? {
         let token = random_token()?;
@@ -596,7 +616,7 @@ async fn exchange(
             .execute(
                 "UPDATE login_flows SET consumed_at = ?1
             WHERE id = ?2 AND consumed_at IS NULL AND expires_at > ?1",
-                params![now, id],
+                params![now, id.clone()],
             )
             .await?;
         if changed != 1 {
@@ -609,6 +629,9 @@ async fn exchange(
         )
         .await?;
         tx.commit().await?;
+        if let Some(tunnel) = &app.login_tunnel {
+            tunnel.revoke(&id);
+        }
         return Ok(Json(json!({"token": token, "expires_in": SESSION_TTL})).into_response());
     } else {
         Ok((StatusCode::ACCEPTED, Json(json!({"status": "pending"}))).into_response())

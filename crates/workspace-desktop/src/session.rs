@@ -31,6 +31,7 @@ pub enum Error {
     Expired,
     Denied,
     Browser,
+    LoginTunnel,
     NoteConflict,
     NoteTooLarge,
     NoteDirectory,
@@ -48,6 +49,9 @@ impl Error {
             Self::Unauthorized | Self::Expired => "登录已过期，请重新登录。",
             Self::Denied => "GitHub 授权未完成，请重试。",
             Self::Browser => "无法打开系统浏览器，请重试。",
+            Self::LoginTunnel => {
+                "无法使用 GitHub 登录通路。请确认 Zen、Firefox、Chromium 或 Chrome 已安装，并检查网络连接。"
+            }
             Self::NoteConflict => "云端已有新版本，当前草稿仍保留。",
             Self::NoteTooLarge => "标题最多 120 字，正文最多 1 MiB。",
             Self::NoteDirectory => "无法读取所选目录。",
@@ -212,6 +216,7 @@ pub struct Flow {
     pub login_url: String,
     pub expires_in: u64,
     pub interval: u64,
+    pub login_tunnel: Option<workspace_protocol::login::Offer>,
 }
 
 #[derive(Deserialize)]
@@ -279,16 +284,32 @@ impl Api {
             .timeout(Duration::from_secs(300)))
     }
 
+    fn supports_login_tunnel(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            crate::login_tunnel::supported()
+                && workspace_protocol::login::https_host(&self.origin).is_some()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
+
     pub async fn start(&self) -> Result<(Flow, String), Error> {
         let mut bytes = [0_u8; 32];
         getrandom::fill(&mut bytes).map_err(|_| Error::Unavailable)?;
         let verifier = URL_SAFE_NO_PAD.encode(bytes);
         let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+        let supports_tunnel = self.supports_login_tunnel();
+        let request = if supports_tunnel {
+            json!({"code_challenge": challenge, "login_transport": workspace_protocol::login::CAPABILITY})
+        } else {
+            json!({"code_challenge": challenge})
+        };
         let flow: Flow = decode(
             response(
-                self.client
-                    .post(self.url("/v1/auth/flows")?)
-                    .json(&json!({"code_challenge": challenge})),
+                self.client.post(self.url("/v1/auth/flows")?).json(&request),
                 StatusCode::CREATED,
             )
             .await?,
@@ -305,6 +326,15 @@ impl Api {
             .query_pairs_mut()
             .append_pair("flow_id", &flow.flow_id);
         if flow.login_url != expected.as_str() {
+            return Err(Error::InvalidResponse);
+        }
+        if flow.login_tunnel.as_ref().is_some_and(|offer| {
+            !supports_tunnel
+                || !offer.ingress.valid()
+                || !valid_token(&offer.carrier_ticket)
+                || !valid_token(&offer.exit_ticket)
+                || offer.carrier_ticket == offer.exit_ticket
+        }) {
             return Err(Error::InvalidResponse);
         }
         Ok((flow, verifier))

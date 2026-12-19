@@ -48,6 +48,7 @@ rcgen = "0.14"
 tokio = { version = "1.54.1", features = ["macros", "net"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
 secret-service = { version = "6.0.0", features = ["crypto-rust"] }
 
 [target.'cfg(windows)'.dependencies]

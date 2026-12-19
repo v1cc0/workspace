@@ -3,6 +3,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use url::{Host, Url};
 
+pub mod login;
 pub mod model;
 pub mod servo;
 

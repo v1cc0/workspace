@@ -7,6 +7,8 @@ mod atomic_file;
 pub mod browser;
 mod config;
 mod local_db;
+#[cfg(target_os = "linux")]
+mod login_tunnel;
 mod note_file;
 mod note_image;
 mod note_outbox;
@@ -20,6 +22,8 @@ use nsh_base::theme;
 use nsh_core::{element::StyleRefinement, prelude::*};
 
 pub use config::write_example as write_config_example;
+#[cfg(target_os = "linux")]
+pub use login_tunnel::run_browser_supervisor;
 
 #[native_module("workspace/native")]
 fn workspace_module(registry: &mut Registry) {

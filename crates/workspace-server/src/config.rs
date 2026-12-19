@@ -37,6 +37,7 @@ pub(crate) struct Config {
     public_origin: Option<String>,
     pub(crate) tunnel: Option<crate::tunnel::Settings>,
     pub(crate) model: Option<crate::model::Settings>,
+    pub(crate) login_tunnel: Option<crate::login_tunnel::Settings>,
 }
 
 #[derive(Default)]

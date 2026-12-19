@@ -346,14 +346,28 @@ impl Account {
         })
         .await?;
         let deadline = Instant::now() + Duration::from_secs(flow.expires_in);
-        if !open_url(flow.login_url.as_str()).await {
-            return Err(Error::Browser);
-        }
-        let (api, token) = network(async move {
-            let session = api.wait_for_session(&flow, &verifier, deadline).await?;
-            Ok((api, session.token))
-        })
-        .await?;
+        let (api, token) = if flow.login_tunnel.is_some() {
+            #[cfg(target_os = "linux")]
+            {
+                network(async move {
+                    let session =
+                        crate::login_tunnel::login(&api, &flow, &verifier, deadline).await?;
+                    Ok((api, session.token))
+                })
+                .await?
+            }
+            #[cfg(not(target_os = "linux"))]
+            return Err(Error::InvalidResponse);
+        } else {
+            if !open_url(flow.login_url.as_str()).await {
+                return Err(Error::Browser);
+            }
+            network(async move {
+                let session = api.wait_for_session(&flow, &verifier, deadline).await?;
+                Ok((api, session.token))
+            })
+            .await?
+        };
         self.status.set(Status::Busy("正在确认 GitHub 账号…"));
         let (api, token, (profile, transport)) = network(async move {
             let verified = api.verify_user(&token).await?;

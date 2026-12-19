@@ -4893,6 +4893,7 @@ dependencies = [
  "httparse",
  "image",
  "keyring",
+ "libc",
  "log",
  "markdown2pdf",
  "mermaid-rs-renderer",
