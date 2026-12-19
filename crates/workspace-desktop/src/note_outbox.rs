@@ -353,8 +353,14 @@ async fn encrypted_outbox_recovers_latest_draft_and_exact_unacknowledged_request
         .unwrap();
     assert!(Outbox::lock(&path).is_err());
     outbox.save(&draft).await.unwrap();
+    let lock_path = path.with_extension("lock");
     for entry in fs::read_dir(dir.path()).unwrap() {
-        let bytes = fs::read(entry.unwrap().path()).unwrap();
+        let entry_path = entry.unwrap().path();
+        // Windows denies reads of the lock file through a second handle.
+        if entry_path == lock_path {
+            continue;
+        }
+        let bytes = fs::read(entry_path).unwrap();
         assert!(
             !bytes
                 .windows(title.len())
