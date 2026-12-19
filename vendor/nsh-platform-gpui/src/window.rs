@@ -335,18 +335,23 @@ pub(crate) fn part_released(
 }
 
 /// A view standing for a window control was clicked (or a drawn one).
-fn control_pressed(
+pub(crate) fn control_pressed(
     surface: &Rc<Surface>,
     root: Option<NodeId>,
     control: WindowControl,
     window: &mut Window,
-    _cx: &mut App,
+    cx: &mut App,
 ) {
     let own = root.and_then(|id| get(surface, id));
     match control {
         WindowControl::Minimize => window.minimize_window(),
         WindowControl::Maximize => {
             if !window.is_fullscreen() {
+                #[cfg(windows)]
+                if window.is_maximized() {
+                    native::unmaximize(window);
+                    return;
+                }
                 window.zoom_window();
             }
         }
@@ -355,7 +360,7 @@ fn control_pressed(
             None => {
                 if crate::chrome::close_press(surface, CloseReason::CloseButton) {
                     let surface = surface.clone();
-                    window.defer(_cx, move |window, cx| close_main(&surface, window, cx));
+                    window.defer(cx, move |window, cx| close_main(&surface, window, cx));
                 }
             }
         },

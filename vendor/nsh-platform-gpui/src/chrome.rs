@@ -25,7 +25,7 @@
 //!   the hidden one asks for client-side decorations
 //!   (`Window::request_decorations`) and, when the window gets them (X11
 //!   needs a compositor, Wayland a compositor that allows them), draws the
-//!   window buttons over the app and resize edges along the window's
+//!   caption buttons over the app and resize edges along the window's
 //!   border. Without them the system's title bar stays and nothing is
 //!   reported.
 //!
@@ -81,7 +81,7 @@ use nsh_core::{
     EventKind, EventPayload, PayloadValue, ROOT_ID,
     desktop::{
         CloseReason, DesktopCommand, Key, MenuBarMode, MenuItem, MenuLabels, MenuRole, Shortcut,
-        TitleBarStyle, WindowAttributes, WindowEvent, WindowMode,
+        TitleBarStyle, WindowAttributes, WindowControl, WindowEvent, WindowMode,
     },
     geometry::{Edges as Insets, Points},
 };
@@ -122,13 +122,8 @@ const TRAFFIC_LIGHTS_SIZE: (f32, f32) = (14.0, 54.0);
 const WINDOWS_CAPTION_HEIGHT: f32 = 32.0;
 const CAPTION_BUTTON_WIDTH: f32 = 46.0;
 
-/// Linux: the hidden title bar's height when the app gives none (GTK's
-/// header bars), the window buttons' size, the gap between them and their
-/// margin from the window's right edge.
+/// Linux: the hidden title bar's height when the app gives none.
 const LINUX_HEADER_HEIGHT: f32 = 46.0;
-const LINUX_BUTTON: f32 = 24.0;
-const LINUX_BUTTON_GAP: f32 = 8.0;
-const LINUX_BUTTON_MARGIN: f32 = 10.0;
 /// How far in from the border a client-decorated window resizes.
 const RESIZE_EDGE: f32 = 6.0;
 
@@ -928,7 +923,7 @@ fn title_bar_area(
         },
         Platform::Linux if client_decorated => Insets {
             top: Points(height.unwrap_or(LINUX_HEADER_HEIGHT)),
-            right: Points(3.0 * LINUX_BUTTON + 2.0 * LINUX_BUTTON_GAP + LINUX_BUTTON_MARGIN),
+            right: Points(3.0 * CAPTION_BUTTON_WIDTH),
             ..Insets::default()
         },
         Platform::Linux => Insets::default(),
@@ -996,6 +991,7 @@ pub(crate) fn own_window_parts(
                 window.is_maximized(),
                 crate::window::is_active(window, cx),
                 height,
+                window.window_controls(),
                 &theme,
             ))
             .into_any_element(),
@@ -1057,7 +1053,7 @@ pub(crate) fn render(
         .relative()
         .font_family(crate::text::ui_family().to_string());
     if shows_bars && !hide && PLATFORM != Platform::Linux {
-        root = root.child(title_row(surface, &theme));
+        root = root.child(title_row(surface, window, &theme));
     }
     if bar_shown(surface) {
         root = root.child(menus::bar(surface, window, &theme));
@@ -1082,6 +1078,7 @@ pub(crate) fn render(
             c.maximized.get(),
             c.active.get(),
             height.0,
+            window.window_controls(),
             &theme,
         )));
     }
@@ -1237,7 +1234,7 @@ fn title_press(surface: &Rc<Surface>, e: &MouseDownEvent, window: &mut Window) {
 
 /// The title row of the default style on macOS and Windows (whose windows
 /// are opened with a transparent title bar).
-fn title_row(surface: &Rc<Surface>, theme: &Theme) -> AnyElement {
+fn title_row(surface: &Rc<Surface>, window: &Window, theme: &Theme) -> AnyElement {
     let title = surface.chrome.title.borrow().clone();
     let active = surface.chrome.active.get();
     let color = if active {
@@ -1288,6 +1285,7 @@ fn title_row(surface: &Rc<Surface>, theme: &Theme) -> AnyElement {
                 surface.chrome.maximized.get(),
                 surface.chrome.active.get(),
                 WINDOWS_CAPTION_HEIGHT,
+                window.window_controls(),
                 theme,
             ))
             .into_any_element(),
@@ -1302,16 +1300,6 @@ fn title_row(surface: &Rc<Surface>, theme: &Theme) -> AnyElement {
     }
 }
 
-/// A window control.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Control {
-    Minimize,
-    Maximize,
-    Close,
-}
-
-/// The window controls (Windows' caption buttons, GTK-style window
-/// buttons on Linux), `height` points tall.
 /// The window controls drawn over a hidden title bar (Windows; Linux with
 /// client-side decorations): the main window's (`root` `None`, its state
 /// the chrome's) or those of a window of the app's own.
@@ -1321,6 +1309,7 @@ fn controls(
     maximized: bool,
     active: bool,
     height: f32,
+    supported: gpui::WindowControls,
     theme: &Theme,
 ) -> impl IntoElement {
     let mut row = div()
@@ -1329,15 +1318,21 @@ fn controls(
         .items_center()
         .h(px(height))
         .occlude();
-    if PLATFORM == Platform::Linux {
-        row = row.gap(px(LINUX_BUTTON_GAP)).pr(px(LINUX_BUTTON_MARGIN));
-    }
-    for (i, control) in [Control::Minimize, Control::Maximize, Control::Close]
-        .into_iter()
-        .enumerate()
+    for (i, control) in [
+        WindowControl::Minimize,
+        WindowControl::Maximize,
+        WindowControl::Close,
+    ]
+    .into_iter()
+    .enumerate()
     {
+        let enabled = match control {
+            WindowControl::Minimize => supported.minimize,
+            WindowControl::Maximize => supported.maximize,
+            WindowControl::Close => true,
+        };
         row = row.child(control_button(
-            surface, root, control, i, height, maximized, active, theme,
+            surface, root, control, i, height, maximized, active, enabled, theme,
         ));
     }
     row
@@ -1347,69 +1342,73 @@ fn controls(
 fn control_button(
     surface: &Rc<Surface>,
     root: Option<nsh_core::NodeId>,
-    control: Control,
+    control: WindowControl,
     index: usize,
     height: f32,
     maximized: bool,
     active: bool,
+    enabled: bool,
     theme: &Theme,
 ) -> AnyElement {
-    let windows = PLATFORM == Platform::Windows;
-    let color = if active { theme.text } else { theme.disabled };
-    let icon = control_icon(control, maximized, color, if windows { 10.0 } else { 8.0 });
+    use gpui::accesskit::{Action, Role};
+
+    let color = if active && enabled {
+        theme.text
+    } else {
+        theme.disabled
+    };
+    let (hover, press) = if control == WindowControl::Close {
+        (theme.close_hover, theme.close_press)
+    } else {
+        (theme.caption_hover, theme.caption_press)
+    };
+    let (area, label) = match control {
+        WindowControl::Minimize => (WindowControlArea::Min, "Minimize"),
+        WindowControl::Maximize if maximized => (WindowControlArea::Max, "Restore"),
+        WindowControl::Maximize => (WindowControlArea::Max, "Maximize"),
+        WindowControl::Close => (WindowControlArea::Close, "Close"),
+    };
     let button = div()
         .id(("nsh-window-control", index))
+        .role(Role::Button)
+        .aria_label(label)
+        .aria_disabled(!enabled)
+        .w(px(CAPTION_BUTTON_WIDTH))
+        .h(px(height))
         .flex()
         .items_center()
         .justify_center()
-        .child(icon);
-    if windows {
-        let (hover, press) = if control == Control::Close {
-            (theme.close_hover, theme.close_press)
-        } else {
-            (theme.caption_hover, theme.caption_press)
-        };
-        let area = match control {
-            Control::Minimize => WindowControlArea::Min,
-            Control::Maximize => WindowControlArea::Max,
-            Control::Close => WindowControlArea::Close,
-        };
-        // Windows hit-tests the area and clicks the button itself.
-        return button
-            .w(px(CAPTION_BUTTON_WIDTH))
-            .h(px(height))
-            .window_control_area(area)
-            .hover(move |s| s.bg(hover))
-            .active(move |s| s.bg(press))
-            .into_any_element();
+        .child(control_icon(control, maximized, color, 10.0));
+    if !enabled {
+        return button.into_any_element();
     }
     let s = surface.clone();
-    let (hover, press) = (theme.button_hover, theme.button_press);
-    button
-        .size(px(LINUX_BUTTON))
-        .rounded_full()
-        .bg(theme.button)
-        .hover(move |s| s.bg(hover))
-        .active(move |s| s.bg(press))
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_click(move |_, window, cx| {
-            match control {
-                Control::Minimize => window.minimize_window(),
-                Control::Maximize => window.zoom_window(),
-                Control::Close => match root {
-                    Some(id) => crate::window::close_press(&s, id, CloseReason::CloseButton),
-                    None => press_close(&s, CloseReason::CloseButton),
-                },
-            }
+    let activate = move |window: &mut Window, cx: &mut App| {
+        if !crate::window::blocked(&s, root, cx) {
+            crate::window::control_pressed(&s, root, control, window, cx);
             s.invalidate();
             crate::rt::flush(cx);
-        })
-        .into_any_element()
+        }
+    };
+    let invoke = activate.clone();
+    let button = button
+        .on_a11y_action(Action::Click, move |_, window, cx| invoke(window, cx))
+        .hover(move |s| s.bg(hover))
+        .active(move |s| s.bg(press));
+    if PLATFORM == Platform::Windows {
+        // Keep pointer presses on the native non-client path for Snap and WM_CLOSE.
+        button.window_control_area(area).into_any_element()
+    } else {
+        button
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(move |_, window, cx| activate(window, cx))
+            .into_any_element()
+    }
 }
 
 /// A control's glyph: lines one pixel wide in a `size` point square.
 fn control_icon(
-    control: Control,
+    control: WindowControl,
     maximized: bool,
     color: gpui::Rgba,
     size: f32,
@@ -1423,11 +1422,11 @@ fn control_icon(
             let p = |x: f32, y: f32| gpui::point(px(x0 + x), px(y0 + y));
             let mut b = gpui::PathBuilder::stroke(px(line.max(1.0)));
             match control {
-                Control::Minimize => {
+                WindowControl::Minimize => {
                     b.move_to(p(0.0, size / 2.0));
                     b.line_to(p(size, size / 2.0));
                 }
-                Control::Maximize if maximized => {
+                WindowControl::Maximize if maximized => {
                     // Restore: a square with another behind it.
                     let o = size * 0.2;
                     b.move_to(p(0.0, o));
@@ -1441,14 +1440,14 @@ fn control_icon(
                     b.line_to(p(size, size - o));
                     b.line_to(p(size - o, size - o));
                 }
-                Control::Maximize => {
+                WindowControl::Maximize => {
                     b.move_to(p(0.0, 0.0));
                     b.line_to(p(size, 0.0));
                     b.line_to(p(size, size));
                     b.line_to(p(0.0, size));
                     b.close();
                 }
-                Control::Close => {
+                WindowControl::Close => {
                     b.move_to(p(0.0, 0.0));
                     b.line_to(p(size, size));
                     b.move_to(p(size, 0.0));
@@ -1785,15 +1784,11 @@ pub(crate) struct Theme {
     bar: gpui::Rgba,
     bar_border: gpui::Rgba,
     title_text: gpui::Rgba,
-    /// Windows' caption buttons.
+    /// The caption buttons.
     caption_hover: gpui::Rgba,
     caption_press: gpui::Rgba,
     close_hover: gpui::Rgba,
     close_press: gpui::Rgba,
-    /// GTK-style window buttons.
-    button: gpui::Rgba,
-    button_hover: gpui::Rgba,
-    button_press: gpui::Rgba,
 }
 
 impl Theme {
@@ -1815,9 +1810,6 @@ impl Theme {
                 caption_press: rgba(0xffffff0c),
                 close_hover: rgba(0xc42b1cff),
                 close_press: rgba(0xc42b1ce6),
-                button: rgba(0xffffff17),
-                button_hover: rgba(0xffffff26),
-                button_press: rgba(0xffffff33),
             }
         } else {
             Theme {
@@ -1835,9 +1827,6 @@ impl Theme {
                 caption_press: rgba(0x0000001c),
                 close_hover: rgba(0xc42b1cff),
                 close_press: rgba(0xc42b1ce6),
-                button: rgba(0x0000000f),
-                button_hover: rgba(0x0000001a),
-                button_press: rgba(0x00000026),
             }
         }
     }
@@ -1940,8 +1929,8 @@ mod tests {
             title_bar_area(Platform::Linux, true, false, Some(40.0)),
             Insets::default()
         );
-        let linux = title_bar_area(Platform::Linux, true, true, None);
-        assert_eq!((linux.top.0, linux.right.0), (46.0, 98.0));
+        let linux = title_bar_area(Platform::Linux, true, true, Some(40.0));
+        assert_eq!(linux, windows);
     }
 
     #[test]

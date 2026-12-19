@@ -113,6 +113,7 @@ impl Zoom {
         let wheel_active = signal(false);
         let wheel_remainder = stored(0.0_f32);
         view()
+            .window_drag(false)
             .flex_row()
             .items_center()
             .gap_1()

@@ -49,17 +49,40 @@ impl AppProps {
     }
 }
 
+fn workspace_window_attributes() -> nsh_core::desktop::WindowAttributes {
+    let mut attributes = nsh_core::desktop::WindowAttributes::default();
+    attributes.close_on_press = Some(false);
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    {
+        use nsh_core::desktop::{TitleBarOptions, TitleBarStyle};
+
+        let mut title_bar = TitleBarOptions::default();
+        title_bar.style = TitleBarStyle::Hidden;
+        title_bar.height = Some(px(48.0));
+        attributes.title_bar = Some(title_bar);
+    }
+    attributes
+}
+
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+pub fn hosted_window_options() -> nsh_core::desktop::MainWindowOptions {
+    let mut window = nsh_core::desktop::MainWindowOptions::default();
+    window.default_size = Some(size(px(1100.0), px(760.0)));
+    window.attributes = workspace_window_attributes();
+    window.attributes.title = Some("Workspace".to_owned());
+    window
+}
+
 /// The Workspace window hosts notes, the assistant, and the browser on Linux and Windows.
 #[component]
 pub fn App(props: AppProps) -> impl IntoElement {
     let persistence = props.zoom_persistence();
-    let mut attributes = nsh_core::desktop::WindowAttributes::default();
-    attributes.close_on_press = Some(false);
     nsh_core::element::desktop::window()
         .id("main")
         .title("Workspace")
         .default_size(size(px(1100.0), px(760.0)))
-        .attributes(attributes)
+        .attributes(workspace_window_attributes())
         .content(move || workspace(persistence))
 }
 
@@ -106,37 +129,41 @@ fn workspace(persistence: ui::ZoomPersistence) -> impl IntoElement {
         #[cfg(any(target_os = "linux", target_os = "windows"))]
         sites_menu,
     );
+    let tools = view().min_w_0();
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    let tools = tools.flex_auto();
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    let tools = tools.flex_1();
+    let header = view()
+        .flex_row()
+        .items_center()
+        .gap(zoom.size(8.0))
+        .pl(zoom.size(16.0))
+        .py(zoom.size(6.0))
+        .child(left)
+        .child(navigation)
+        .child(
+            tools
+                .flex_row()
+                .flex_wrap()
+                .justify_end()
+                .items_center()
+                .gap(px(6.0))
+                .child(zoom.ruler())
+                .child(ui::appearance_toggle())
+                .child(account),
+        );
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    let header = nsh_base::title_bar().child(header.flex_1().min_w_0().pr(px(6.0)));
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    let header = header.pr(zoom.size(16.0));
     let shell = view()
         .flex_1()
         .min_h_0()
         .bg(move || theme().background)
         .text_color(move || theme().foreground)
         .p_safe_area()
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap(zoom.size(8.0))
-                .px(zoom.size(16.0))
-                .py(zoom.size(6.0))
-                .border_b_1()
-                .border_color(move || theme().border)
-                .child(left)
-                .child(navigation)
-                .child(
-                    view()
-                        .flex_1()
-                        .min_w_0()
-                        .flex_row()
-                        .flex_wrap()
-                        .justify_end()
-                        .items_center()
-                        .gap(px(6.0))
-                        .child(zoom.ruler())
-                        .child(ui::appearance_toggle())
-                        .child(account),
-                ),
-        );
+        .child(header.border_b_1().border_color(move || theme().border));
     let page = |browser| {
         let inactive = move || browser_mode.get() != browser;
         view()

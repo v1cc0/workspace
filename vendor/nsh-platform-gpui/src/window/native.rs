@@ -658,6 +658,13 @@ mod win {
         }
     }
 
+    pub(crate) fn unmaximize(window: &Window) {
+        if let Some(hwnd) = hwnd(window) {
+            // SAFETY: post the restore to the live GPUI window without re-entering its update.
+            unsafe { ShowWindowAsync(hwnd, SW_NORMAL) };
+        }
+    }
+
     pub(crate) fn minimized(window: &Window) -> bool {
         // SAFETY: a plain query on a live window.
         hwnd(window).is_some_and(|hwnd| unsafe { IsIconic(hwnd) } != 0)

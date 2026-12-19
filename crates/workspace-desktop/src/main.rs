@@ -49,16 +49,7 @@ fn workspace_root(theme: &str) -> Result<platform::Root, String> {
     .tokens(tokens);
     // GPUI for Linux shows its host window. Windows uses the window declared by App.
     #[cfg(target_os = "linux")]
-    let root = {
-        let mut window = nsh_core::desktop::MainWindowOptions::default();
-        window.default_size = Some(nsh_core::geometry::size(
-            nsh_core::Points(1100.0),
-            nsh_core::Points(760.0),
-        ));
-        window.attributes.title = Some("Workspace".to_owned());
-        window.attributes.close_on_press = Some(false);
-        root.main_window(window)
-    };
+    let root = root.main_window(nsh_app_workspace::hosted_window_options());
     Ok(root)
 }
 
@@ -84,12 +75,18 @@ fn standalone_root_returns_an_error_for_malformed_theme() {
 
 #[cfg(all(test, target_os = "linux"))]
 #[test]
-fn gpui_root_keeps_the_window_open_until_the_draft_check_finishes() -> Result<(), String> {
+fn gpui_host_integrates_the_title_bar_and_keeps_the_draft_close_guard() -> Result<(), String> {
+    use nsh_core::desktop::TitleBarStyle;
+
     let root = workspace_root(BUNDLED_THEME)?;
     let window = root
         .main_window_ref()
         .expect("GPUI owns the Workspace window");
     assert_eq!(window.attributes.close_on_press, Some(false));
+    assert_eq!(
+        window.attributes.title_bar.map(|bar| bar.style),
+        Some(TitleBarStyle::Hidden),
+    );
     Ok(())
 }
 

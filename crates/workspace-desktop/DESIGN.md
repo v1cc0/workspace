@@ -4,6 +4,8 @@
 
 A single top bar centers the page tabs, with the editable note title on the left and a zoom ruler, appearance button and account actions on the right. Press an inactive tab to switch pages. Press the selected tab to open its actions. Appearance starts at the system setting; the eclipse button switches directly to the opposite appearance. Sign-out remains in the account menu. The bottom bar holds context on the left, workspace search in the center and errors on the right. The browser groups address, history and bookmarks above its page. The embedded page owns its colors.
 
+On Windows and Linux with client-side decorations, this bar replaces the separate title row. The zoom, appearance and account controls sit beside the caption buttons. Empty space moves the window and double click toggles maximization. The window manager still owns resize and window placement, and its supported actions determine which caption buttons are enabled. Closing from the caption uses the existing draft check. macOS retains its native title bar.
+
 ### Workspace tools motion inventory
 
 | State change | Motion and reduced motion |
