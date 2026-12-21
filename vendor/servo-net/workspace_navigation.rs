@@ -7,8 +7,9 @@ use std::collections::HashSet;
 use std::sync::OnceLock;
 use std::sync::atomic::Ordering;
 
-use http::{HeaderMap, Method, StatusCode, header};
+use http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use net_traits::NetworkError;
+use net_traits::fetch::headers::determine_nosniff;
 use net_traits::request::{Destination, Request, RequestMode};
 use net_traits::response::{Response, ResponseBody};
 use servo_base::id::WebViewId;
@@ -97,6 +98,20 @@ impl Navigation {
         .then_some((self, observer.max_source_bytes))
     }
 
+    pub(crate) fn inline_web_head(
+        self,
+        request: &Request,
+        response: &Response,
+    ) -> Option<Response> {
+        let mime = inline_web_mime(&request.method, response)?;
+        let mut head = response.clone();
+        set_inline_web_headers(&mut head.headers, mime);
+        if let Some(actual_response) = head.internal_response.as_deref_mut() {
+            set_inline_web_headers(&mut actual_response.headers, mime);
+        }
+        Some(head)
+    }
+
     pub(crate) fn reject(self, url: Url, reason: Rejection) {
         if let Some(observer) = OBSERVER.get() {
             (observer.notify)(self.0, self.1, Event::Rejected { url, reason });
@@ -112,8 +127,8 @@ impl Navigation {
         {
             return;
         }
-        let response = response.actual_response();
-        if let Some(error) = response.get_network_error() {
+        let actual_response = response.actual_response();
+        if let Some(error) = actual_response.get_network_error() {
             // The size preflight already reports its synthetic ConnectionFailure separately.
             if (error.is_permanent_failure()
                 || matches!(
@@ -138,12 +153,14 @@ impl Navigation {
         let Some((url, filename)) = eligible_response(response) else {
             return;
         };
+        let inferred_web = inline_web_mime(&request.method, response).is_some();
         match response.status.try_code() {
             Some(StatusCode::OK)
-                if matches!(
-                    response_kind(url, &response.headers, filename.as_deref()),
-                    ResponseKind::Html | ResponseKind::Svg
-                ) =>
+                if inferred_web
+                    || matches!(
+                        response_kind(url, &response.headers, filename.as_deref()),
+                        ResponseKind::Html | ResponseKind::Svg
+                    ) =>
             {
                 (observer.notify)(self.0, self.1, Event::WebPage { url: url.clone() });
             },
@@ -160,13 +177,13 @@ impl Navigation {
         }
     }
 
-    pub(crate) fn complete(self, response: &Response) {
+    pub(crate) fn complete(self, method: &Method, response: &Response) {
         let Some(observer) = OBSERVER.get() else {
             return;
         };
         let failed = response.is_network_error() || response.termination_reason.is_some();
         let response = response.actual_response();
-        if response.status != StatusCode::OK {
+        if response.status != StatusCode::OK || inline_web_mime(method, response).is_some() {
             return;
         }
         let Some((url, filename)) = eligible_response(response) else {
@@ -370,6 +387,56 @@ fn response_kind(url: &Url, headers: &HeaderMap, filename: Option<&str>) -> Resp
         Some("text/mdx" | "application/mdx") => ResponseKind::Document(Format::Mdx),
         Some("text/plain" | "application/octet-stream") => fallback(),
         _ => ResponseKind::Other,
+    }
+}
+
+fn set_inline_web_headers(headers: &mut HeaderMap, mime: &'static str) {
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
+    headers.append(
+        header::HeaderName::from_static("content-security-policy"),
+        HeaderValue::from_static("default-src 'none'; style-src 'unsafe-inline'; sandbox"),
+    );
+}
+
+fn inline_web_mime(method: &Method, response: &Response) -> Option<&'static str> {
+    if *method != Method::GET || response.status != StatusCode::OK {
+        return None;
+    }
+    let (url, filename) = eligible_response(response)?;
+    let headers = &response.headers;
+    if determine_nosniff(headers)
+        || url
+            .path()
+            .rsplit('/')
+            .next()
+            .is_some_and(|leaf| leaf.contains('.'))
+    {
+        return None;
+    }
+
+    let mut content_types = headers.get_all(header::CONTENT_TYPE).iter();
+    match content_types.next() {
+        None => (),
+        Some(value) if content_types.next().is_none() => {
+            let content_type = value.to_str().ok()?.parse::<mime::Mime>().ok()?;
+            if !matches!(
+                content_type.essence_str(),
+                "text/plain" | "application/octet-stream"
+            ) {
+                return None;
+            }
+        },
+        Some(_) => return None,
+    }
+
+    let extension = filename.as_deref()?.rsplit_once('.')?.1;
+    if extension.eq_ignore_ascii_case("htm") || extension.eq_ignore_ascii_case("html") {
+        Some("text/html")
+    } else if extension.eq_ignore_ascii_case("svg") {
+        // Servo's SVG image document requests its URL again. Use the in-place XML parser.
+        Some("application/xml")
+    } else {
+        None
     }
 }
 

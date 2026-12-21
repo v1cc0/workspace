@@ -423,14 +423,24 @@ impl ResourceChannelManager {
                         protocols,
                     )
                 },
-                FetchChannels::Prefetch => self.resource_manager.fetch(
-                    request_builder,
-                    None,
-                    DiscardFetch,
-                    http_state,
-                    Arc::new(Default::default()),
-                    protocols,
-                ),
+                FetchChannels::Prefetch => {
+                    // The parser can capture its client before the response CSP is installed.
+                    // Let opaque-origin documents fetch only through their initialized parser.
+                    if !request_builder
+                        .client
+                        .as_ref()
+                        .is_some_and(|client| client.origin.is_opaque())
+                    {
+                        self.resource_manager.fetch(
+                            request_builder,
+                            None,
+                            DiscardFetch,
+                            http_state,
+                            Arc::new(Default::default()),
+                            protocols,
+                        );
+                    }
+                },
             },
             CoreResourceMsg::Cancel(request_ids) => {
                 for cancellation_listener in request_ids
@@ -876,7 +886,7 @@ impl CoreResourceManager {
                     )
                     .await;
                     if let Some(navigation) = navigation.filter(|_| !context.cancellation_listener.cancelled()) {
-                        navigation.complete(&response);
+                        navigation.complete(&fetch_params.request.method, &response);
                     }
                     if transfers_request_body_stream_to_later_manual_redirect(
                         &fetch_params.request,
@@ -887,9 +897,10 @@ impl CoreResourceManager {
                 },
                 None => {
                     let preload_id = request.preload_id.clone();
+                    let method = request.method.clone();
                     let response = fetch_with_navigation(request, &mut sender, &context, navigation).await;
                     if let Some(navigation) = navigation.filter(|_| !context.cancellation_listener.cancelled()) {
-                        navigation.complete(&response);
+                        navigation.complete(&method, &response);
                     }
                     if let Some(preload_id) = preload_id {
                         Self::handle_preloaded_response(preloaded_resources, preload_id, response);

@@ -859,17 +859,20 @@ pub async fn main_fetch(
     };
 
     // Observe the final navigation head after policy checks, before Servo can parse the page.
-    if let Some(navigation) = fetch_params.workspace_navigation
-        && !context.cancellation_listener.cancelled()
-    {
-        navigation.response_head(request, &response);
-    }
+    let inline_web_head = fetch_params
+        .workspace_navigation
+        .filter(|_| !context.cancellation_listener.cancelled())
+        .and_then(|navigation| {
+            navigation.response_head(request, &response);
+            navigation.inline_web_head(request, &response)
+        });
+    let response_head = inline_web_head.as_ref().unwrap_or(&response);
 
     // Step 20.
     if request.synchronous {
         // process_response is not supposed to be used
         // by sync fetch, but we overload it here for simplicity
-        target.process_response(request, &response);
+        target.process_response(request, response_head);
         if !response_loaded {
             wait_for_response(request, &mut response, target, done_chan, context).await;
         }
@@ -888,7 +891,7 @@ pub async fn main_fetch(
     }
 
     // Step 22.
-    target.process_response(request, &response);
+    target.process_response(request, response_head);
     // Send Response to Devtools
     send_response_to_devtools(request, context, &response, None);
     send_security_info_to_devtools(request, context, &response);

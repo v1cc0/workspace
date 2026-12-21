@@ -294,7 +294,13 @@ fn servo_navigation_observes_the_real_final_top_level_response() {
                     Rejection::Failed
                 )
             );
-            true
+            // The network failure can arrive before Servo commits its error page.
+            root.url()
+                .is_some_and(|url| url.as_str() == target || url.as_str() == failed_url)
+                && matches!(
+                    root.load_status(),
+                    LoadStatus::Complete | LoadStatus::Stopped
+                )
         });
     }
     for path in ["/offline.mdx", "/offline.HTML", "/offline-target"] {
@@ -367,7 +373,8 @@ fn servo_navigation_observes_the_real_final_top_level_response() {
     spin(&mut |docs, _| {
         docs.get(4).is_some_and(|document| {
             document.2 == format!("{origin}/at-limit.md") && document.4.len() == LIMIT
-        })
+        }) && root.load_status() == LoadStatus::Complete
+            && root.url().is_some_and(|url| url.path() == "/at-limit.md")
     });
     assert_eq!(count("/at-limit.md"), 1);
 
@@ -395,10 +402,15 @@ fn servo_navigation_observes_the_real_final_top_level_response() {
             "/inline-unsupported",
             Some(Rejected(Rejection::UnsupportedType)),
         ),
+        ("/inline-generic-html", Some(Page)),
+        ("/inline-generic-htm", Some(Page)),
+        ("/inline-generic-svg", Some(Page)),
+        ("/inline-csp-html", Some(Page)),
         (
-            "/inline-generic-html",
+            "/inline-nosniff-html",
             Some(Rejected(Rejection::UnsupportedType)),
         ),
+        ("/url-only.html", Some(Rejected(Rejection::UnsupportedType))),
         ("/inline-attachment", None),
         ("/inline-duplicate", None),
         ("/inline-both", None),
@@ -450,8 +462,53 @@ fn servo_navigation_observes_the_real_final_top_level_response() {
             observed.as_ref() == expected.as_ref()
         });
         assert_eq!(&observed, expected, "{target}");
+        let check = match *target {
+            "/inline-generic-html" => Some("document.title === 'safe' && self.origin === 'null'"),
+            "/inline-csp-html" => {
+                Some("getComputedStyle(document.body).backgroundColor !== 'rgb(255, 0, 0)'")
+            }
+            _ => None,
+        };
+        if let Some(check) = check {
+            let (verified, result) = mpsc::channel();
+            root.evaluate_javascript(check, move |out| {
+                verified
+                    .send(matches!(out, Ok(JSValue::Boolean(true))))
+                    .unwrap();
+            });
+            spin(&mut |_, _| match result.try_recv() {
+                Ok(value) => {
+                    assert!(value, "{target}: {check}");
+                    true
+                }
+                Err(mpsc::TryRecvError::Empty) => false,
+                Err(error) => panic!("{target}: {error}"),
+            });
+        }
         assert_eq!(count(target), 1, "{target}");
     }
+    assert_eq!(count("/inline-subrequest"), 0);
+
+    root.load(format!("{origin}/post-opener").parse().unwrap());
+    spin(&mut |_, _| {
+        count("/post-opener") == 1
+            && root.load_status() == LoadStatus::Complete
+            && root.url().is_some_and(|url| url.path() == "/post-opener")
+    });
+    let pages_before_post = web_pages.borrow().len();
+    let post_url = format!("{origin}/inline-post-html");
+    root.evaluate_javascript("document.forms[0].submit()", |_| {});
+    spin(&mut |_, _| {
+        count("/inline-post-html") == 1
+            && root.load_status() == LoadStatus::Complete
+            && root.url().is_some_and(|url| url.as_str() == post_url)
+    });
+    assert!(
+        !web_pages.borrow()[pages_before_post..]
+            .iter()
+            .any(|(_, _, url)| url == &post_url)
+    );
+
     assert_eq!(count("/inline-plain?entry=1"), 1);
     assert_eq!(count("/guide.mdx"), 0);
     delegate.0.take();
@@ -524,8 +581,8 @@ fn helper_presents_auxiliaries_and_only_goes_back_for_the_current_document() {
     let mut epoch = 0;
     let mut hidden_document = None;
     for (index, (path, expected)) in [
-        ("/aux.html", [255, 0, 0, 255]),
-        ("/aux.svg", [0, 255, 0, 255]),
+        ("/inline-generic-html", [255, 0, 0, 255]),
+        ("/inline-generic-svg", [0, 255, 0, 255]),
         ("/aux.mdx", [0; 4]),
     ]
     .into_iter()
@@ -546,6 +603,7 @@ fn helper_presents_auxiliaries_and_only_goes_back_for_the_current_document() {
         let mut navigation = None;
         let mut location = false;
         let mut web_page = false;
+        let mut page_loaded = false;
         wait(path, &mut |event, color, body| {
             match event {
                 Event::NavigationStarted { navigation: id } if id.view > 1 => navigation = Some(id),
@@ -553,6 +611,7 @@ fn helper_presents_auxiliaries_and_only_goes_back_for_the_current_document() {
                     assert_eq!(Some(id), navigation);
                     web_page = true;
                 }
+                Event::Loaded => page_loaded = true,
                 Event::Location {
                     url, back: true, ..
                 } if url == format!("{origin}{path}") => location = true,
@@ -567,7 +626,7 @@ fn helper_presents_auxiliaries_and_only_goes_back_for_the_current_document() {
                 }
                 _ => {}
             }
-            location && color == expected && (path.ends_with(".mdx") || web_page)
+            location && page_loaded && color == expected && (path.ends_with(".mdx") || web_page)
         });
         if !path.ends_with(".mdx") {
             send(Command::DocumentEpoch {
@@ -795,7 +854,8 @@ fn helper_presents_auxiliaries_and_only_goes_back_for_the_current_document() {
     assert!(child.wait().unwrap().success());
     let counts = counts.lock().unwrap();
     for path in [
-        "/aux.svg",
+        "/inline-generic-html",
+        "/inline-generic-svg",
         "/aux.mdx",
         "/jump.MD?entry=1",
         "/read?q=1",
@@ -808,6 +868,7 @@ fn helper_presents_auxiliaries_and_only_goes_back_for_the_current_document() {
     ] {
         assert_eq!(counts.get(path), Some(&1), "{path}");
     }
+    assert_eq!(counts.get("/inline-subrequest"), None);
 }
 
 fn fixture() -> (
@@ -865,7 +926,7 @@ fn respond(
         "/opener" => {
             cache_control = "max-age=600";
             headers = "Content-Type: text/html\r\n";
-            body = br"<!doctype html><style>body{margin:0;background:blue}a{display:block;height:40px;color:white}</style><a href='/aux.html' target='_blank'>HTML</a><a href='/aux.svg' target='_blank'>SVG</a><a href='/aux.mdx' target='_blank'>MDX</a><a href='/jump.MD?entry=1'>Markdown</a><a href='/same.mdx'>MDX</a>".to_vec();
+            body = br"<!doctype html><style>body{margin:0;background:blue}a{display:block;height:40px;color:white}</style><a href='/inline-generic-html' target='_blank'>HTML</a><a href='/inline-generic-svg' target='_blank'>SVG</a><a href='/aux.mdx' target='_blank'>MDX</a><a href='/jump.MD?entry=1'>Markdown</a><a href='/same.mdx'>MDX</a>".to_vec();
         }
         "/aux.html" | "/new.html" | "/html.md" => {
             headers = "Content-Type: text/html\r\n";
@@ -945,10 +1006,43 @@ fn respond(
             headers = "Content-Type: application/json\r\nContent-Disposition: inline; filename=guide.mdx\r\n";
             body = b"{}".to_vec();
         }
-        "/inline-generic-html" => {
+        "/post-opener" => {
+            headers = "Content-Type: text/html\r\n";
+            body = br"<!doctype html><form method='POST' action='/inline-post-html'><input name='x' value='1'></form>".to_vec();
+        }
+        "/inline-post-html" => {
             headers =
-                "Content-Type: text/plain\r\nContent-Disposition: inline; filename=guide.html\r\n";
-            body = b"<!doctype html><p>Plain text</p>".to_vec();
+                "Content-Type: text/plain\r\nContent-Disposition: inline; filename=page.html\r\n";
+            body = b"<!doctype html><title>POST remains plain text</title>".to_vec();
+        }
+        "/inline-generic-html" => {
+            headers = "Content-Type: text/plain; charset=utf-8\r\nContent-Disposition: inline; filename=page.html\r\nContent-Security-Policy: script-src 'unsafe-inline'; img-src 'self'; style-src 'unsafe-inline'\r\n";
+            body = br"<!doctype html><html><head><title>safe</title><style>body{margin:0;background:red}</style><script>document.title='unsafe';fetch('/inline-subrequest')</script></head><body>Inert page<img src='/inline-subrequest'></body></html>".to_vec();
+        }
+        "/inline-generic-htm" => {
+            headers = "Content-Type: application/octet-stream\r\nContent-Disposition: inline; filename=page.HTM\r\n";
+            body = b"<!doctype html><title>HTM</title>".to_vec();
+        }
+        "/inline-csp-html" => {
+            headers = "Content-Type: text/plain\r\nContent-Disposition: inline; filename=page.html\r\nContent-Security-Policy: style-src 'none'\r\n";
+            body = br"<!doctype html><style>body{background:red}</style><body>Existing CSP</body>"
+                .to_vec();
+        }
+        "/inline-generic-svg" => {
+            headers = "Content-Disposition: inline; filename=page.svg\r\n";
+            body = br"<svg xmlns='http://www.w3.org/2000/svg' width='320' height='200' viewBox='0 0 320 200'><rect width='320' height='200' fill='lime'/><script>fetch('/inline-subrequest')</script></svg>".to_vec();
+        }
+        "/inline-nosniff-html" => {
+            headers = "Content-Type: text/plain\r\nContent-Disposition: inline; filename=page.html\r\nX-Content-Type-Options: nosniff\r\n";
+            body = b"<!doctype html><title>must stay plain text</title>".to_vec();
+        }
+        "/url-only.html" => {
+            headers = "Content-Type: text/plain\r\n";
+            body = b"<!doctype html><title>URL suffix is not a MIME type</title>".to_vec();
+        }
+        "/inline-subrequest" => {
+            headers = "Content-Type: image/png\r\n";
+            body.clear();
         }
         "/inline-attachment" => {
             headers =
