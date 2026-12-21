@@ -1,8 +1,8 @@
 # Intelligent UI, MDX and document navigation — Linux verification
 
-Tested implementation: `a377bd80b1eccac4b8e6fcc8549c29d1d48e054a`. This record and its image do not change the tested implementation. Rust 1.100.1 (20ddd0171), Linux x86_64, 2026-12-21.
+Final implementation: `cc5e5c6fb22433227790f21c65a3aa04d99ab294`. The baseline below covers `a377bd80b1eccac4b8e6fcc8549c29d1d48e054a`; the follow-up records the final build, tests, and isolated focus and motion checks. Rust 1.100.1 (20ddd0171), Linux x86_64, 2026-12-21.
 
-## Locked offline build and tests
+## Baseline locked offline build and tests
 
 The following commands ran locally in a network namespace with only loopback up. HOME and XDG directories were isolated, with no host D-Bus or AT-SPI connection. The Servo build used `MOZJS_FROM_SOURCE=1`.
 
@@ -42,7 +42,7 @@ test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 
 Three additional consecutive locked offline Servo runs on the same implementation before final whitespace formatting each passed 3 unit and 2 integration tests. The integration cases verify actual frames, an opaque HTML origin, original CSP enforcement, no fixture subrequest, and Markdown/MDX handoff and history.
 
-## Isolated native desktop
+## Baseline isolated native desktop
 
 The fixtures used nested Niri, private HOME/XDG and private D-Bus with no service activation. The card fixture also ran a private AT-SPI bus and Orca 51.2. The host D-Bus and AT-SPI socket inodes remained 30 and 121. All test content and HTTP traffic were local synthetic data; no production account or endpoint was used.
 
@@ -74,3 +74,22 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 88 filtered out; fin
 SHA-256 for each of the three original-size Notes captures (before, HTML Back, SVG Back): `f2ec5718a36fa67afad8a60fe2500973e92a0597738b94c55fb3a19a5bb08cd0`. The SVG capture also matched navy and orange at the two fixture sample coordinates.
 
 Earlier isolated milestones exercised the deterministic assistant stream (plain Markdown, both cards, incomplete/invalid/oversized data, Stop/error fallback, and restart restoration), the native UTF-8 MDX picker/save with byte comparison, and the remaining navigation entry points. See the [desktop README](README.md) for that coverage. Linux supplies the required native and screen-reader target. Windows/macOS native pickers, live OAuth and production cloud were not run. Orca generated the spoken text for the field label; synthesized audio and speech for the quantity/error change were not verified.
+
+## Final isolated retest: reply focus and reduced motion
+
+On the final implementation, the same locked offline commands passed again: desktop build in 1m 16s and Workspace tests in 1m 24s (84 + 3 + 10 + 27 passed; 5 ignored); Servo build in 6m 43s and Servo tests in 6.55s (3 unit + 2 integration passed). Both format checks and the Git diff check passed. The Servo source and lockfile did not change after the baseline.
+
+Two fresh loopback-only desktop sessions used private HOME/XDG, D-Bus, AT-SPI, and a synthetic account. The compositor's animations were disabled in both sessions; only the app's private Settings portal changed between runs. The fixture sent a complete comparison card after an explicit release signal. Once streaming finished, the harness opened the HTML link in that reply and clicked Workspace Back. Each run made one credential-free HTML GET. After Back, Orca recorded focus on the original reply and generated its spoken text in both runs:
+
+~~~text
+13:18:29.120851 - object:state-changed:focused for [panel: '助手对话'] (1, 0, 0)
+13:18:29.159922 - SPEECH OUTPUT: '助手对话 Open HTML and Open MDX'
+13:18:37.793931 - object:state-changed:focused for [panel: '助手对话'] (1, 0, 0)
+13:18:37.836855 - SPEECH OUTPUT: '助手对话 Open HTML and Open MDX'
+~~~
+
+The focus target is the original reply's native text view. If the view is no longer mounted, focus falls back to the composer. The native test exercised a pointer-activated link and checked the subsequent focus event, not individual inline-link keyboard navigation or synthesized speech audio.
+
+![Paired frame sequences: card entry, opening HTML, and Back to Notes](assets/intelligent-ui-motion.png)
+
+Each pair of rows shows reduced motion **on** first and **off** second. The three pairs show card entry (sampled frames 9, 12, 16), opening HTML from the reply (18, 22, 29), and Back (19, 23, 30), left to right. Captures sampled native output about every 16–19 ms. In the card background, each RGB channel went directly from 255 to 245 with reduced motion on. With it off, the sequence was 255 → 254 → 252 → 250 → 248 → 247 → 246 → 245. The document chrome and restored Notes similarly show full-opacity text without the intermediate faded frames seen with reduced motion off. The check measures the app's transitions after it changes views; it does not remove or measure the document's network or rendering time.
