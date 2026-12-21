@@ -13,6 +13,7 @@ nsh-platform-gpui = { version = "0.10.1", default-features = false, features = [
 
 [dependencies]
 anyhow = "1"
+cap-primitives = "4.0.3"
 cap-std = "4.0.3"
 httparse = "1"
 log = "0.4"

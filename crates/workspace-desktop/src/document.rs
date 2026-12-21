@@ -1,4 +1,4 @@
-//! Local document reads rooted at an explicit picker approval.
+//! Local documents rooted at explicit picker approval.
 
 use std::{
     io::{self, Read},
@@ -11,7 +11,10 @@ use percent_encoding::percent_decode_str;
 use workspace_protocol::{NOTE_MARKDOWN_LIMIT, NoteFormat};
 
 #[derive(Clone, Debug)]
-pub struct LocalDocumentRoot(Arc<Dir>);
+pub struct LocalDocumentRoot {
+    dir: Arc<Dir>,
+    picker_directory: Arc<Path>,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LocalDocumentKind {
@@ -23,6 +26,7 @@ pub enum LocalDocumentKind {
 pub struct LocalDocument {
     root: LocalDocumentRoot,
     path: PathBuf,
+    save_parent: Option<Dir>,
     pub kind: LocalDocumentKind,
     pub source: String,
     pub query: Option<String>,
@@ -41,10 +45,10 @@ impl LocalDocumentRoot {
         if !directory.is_absolute() {
             return Err(blocked_path());
         }
-        Ok(Self(Arc::new(Dir::open_ambient_dir(
-            directory,
-            ambient_authority(),
-        )?)))
+        Ok(Self {
+            dir: Arc::new(Dir::open_ambient_dir(directory, ambient_authority())?),
+            picker_directory: Arc::from(directory),
+        })
     }
 
     /// Only pass an absolute file returned by an explicit user picker.
@@ -108,7 +112,7 @@ impl LocalDocumentRoot {
             }
         };
         let not_regular = || io::Error::new(io::ErrorKind::InvalidInput, "not a regular document");
-        if !self.0.metadata(&path)?.is_file() {
+        if !self.dir.metadata(&path)?.is_file() {
             return Err(not_regular());
         }
         let mut options = cap_std::fs::OpenOptions::new();
@@ -120,10 +124,16 @@ impl LocalDocumentRoot {
             options.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
         }
         // The open itself is scoped, and only the opened handle controls what is read.
-        let file = self.0.open_with(&path, &options)?;
-        if !file.metadata()?.is_file() {
+        let file = self.dir.open_with(&path, &options)?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() {
             return Err(not_regular());
         }
+        let save_parent = if matches!(kind, LocalDocumentKind::Editable(_)) {
+            self.save_parent(&path, &metadata).ok()
+        } else {
+            None
+        };
         let mut bytes = Vec::new();
         file.take(NOTE_MARKDOWN_LIMIT as u64 + 1)
             .read_to_end(&mut bytes)?;
@@ -139,11 +149,28 @@ impl LocalDocumentRoot {
         Ok(LocalDocument {
             root: self.clone(),
             path,
+            save_parent,
             kind,
             source,
             query: query.map(str::to_owned),
             fragment: fragment.map(str::to_owned),
         })
+    }
+
+    fn save_parent(&self, path: &Path, opened: &cap_std::fs::Metadata) -> io::Result<Dir> {
+        let parent = path.parent().ok_or_else(blocked_path)?;
+        let name = path.file_name().ok_or_else(blocked_path)?;
+        let parent = if parent.as_os_str().is_empty() {
+            self.dir.try_clone()?
+        } else {
+            self.dir.open_dir(parent)?
+        };
+        // The readable document may have been reached through a final symlink or a changed parent.
+        let entry = parent.symlink_metadata(name)?;
+        if !entry.is_file() || !crate::atomic_file::same_file(opened, &entry) {
+            return Err(blocked_path());
+        }
+        Ok(parent)
     }
 }
 
@@ -151,6 +178,42 @@ impl LocalDocument {
     /// A display path relative to the approval; the path itself grants no access.
     pub fn relative_path(&self) -> &Path {
         &self.path
+    }
+
+    /// A picker suggestion only. It is never an ambient write path.
+    pub(crate) fn save_picker_path(&self) -> Option<PathBuf> {
+        self.save_parent.as_ref()?;
+        Some(self.root.picker_directory.join(&self.path))
+    }
+
+    /// Replace only the original entry after a fresh, exact picker confirmation.
+    pub(crate) fn save_picked_source(
+        &self,
+        picked: Option<&Path>,
+        text: &str,
+        previous: &str,
+    ) -> io::Result<bool> {
+        let Some(picked) = picked else {
+            return Ok(false);
+        };
+        let expected = self.save_picker_path().ok_or_else(blocked_path)?;
+        if picked.as_os_str() != expected.as_os_str() {
+            return Err(blocked_path());
+        }
+        let parent = self.save_parent.as_ref().ok_or_else(blocked_path)?;
+        let picked_parent = Dir::open_ambient_dir(
+            picked.parent().ok_or_else(blocked_path)?,
+            ambient_authority(),
+        )?;
+        if !crate::atomic_file::same_file(&parent.dir_metadata()?, &picked_parent.dir_metadata()?) {
+            return Err(blocked_path());
+        }
+        if text.len() > NOTE_MARKDOWN_LIMIT {
+            return Err(io::ErrorKind::FileTooLarge.into());
+        }
+        let name = self.path.file_name().ok_or_else(blocked_path)?;
+        crate::atomic_file::replace_in(parent, name, text, previous)?;
+        Ok(true)
     }
 
     /// Resolve against this document and retain its original directory approval.
@@ -338,6 +401,95 @@ mod tests {
             root.open_link("limit.md").unwrap_err().kind(),
             io::ErrorKind::FileTooLarge
         );
+        Ok(())
+    }
+
+    #[test]
+    fn linked_save_requires_the_exact_picker_path_and_unchanged_bytes() -> io::Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let folder = fixture.path().join("nested");
+        fs::create_dir(&folder)?;
+        let path = folder.join("target.mdx");
+        let other = fixture.path().join("other.mdx");
+        let original = "# 原始内容\r\n<Card />\r\n";
+        let draft = "# 更改\n<Card />\n";
+        fs::write(&path, original)?;
+        fs::write(&other, original)?;
+        let root = LocalDocumentRoot::from_picked_directory(fixture.path())?;
+        let linked = document(root.open_link("nested/target.mdx#section")?);
+        assert_eq!(linked.save_picker_path().as_deref(), Some(path.as_path()));
+        assert!(!linked.save_picked_source(None, draft, original)?);
+        assert_eq!(
+            linked
+                .save_picked_source(Some(&other), draft, original)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied,
+        );
+        assert_eq!(fs::read_to_string(&path)?, original);
+        assert_eq!(fs::read_to_string(&other)?, original);
+        assert!(linked.save_picked_source(Some(&path), draft, original)?);
+        assert_eq!(fs::read_to_string(&path)?, draft);
+        assert!(!linked.save_picked_source(None, "new draft", draft)?);
+        assert_eq!(fs::read_to_string(&path)?, draft);
+        fs::write(&path, "external edit")?;
+        assert_eq!(
+            linked
+                .save_picked_source(Some(&path), "new draft", draft)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::AlreadyExists,
+        );
+        assert_eq!(fs::read_to_string(&path)?, "external edit");
+        assert_eq!(fs::read_dir(folder)?.count(), 1);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_save_rejects_a_replaced_parent_or_final_symlink() -> io::Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let fixture = tempfile::tempdir()?;
+        let folder = fixture.path().join("nested");
+        fs::create_dir(&folder)?;
+        let path = folder.join("target.md");
+        fs::write(&path, "original")?;
+        let outside = fixture.path().join("outside.md");
+        fs::write(&outside, "original")?;
+        let root = LocalDocumentRoot::from_picked_directory(fixture.path())?;
+        let linked = document(root.open_link("nested/target.md")?);
+
+        let moved = fixture.path().join("moved");
+        fs::rename(&folder, &moved)?;
+        let alias = moved.join("target.md");
+        assert!(
+            linked
+                .save_picked_source(Some(&alias), "draft", "original")
+                .is_err()
+        );
+        fs::create_dir(&folder)?;
+        fs::write(&path, "original")?;
+        assert!(
+            linked
+                .save_picked_source(Some(&path), "draft", "original")
+                .is_err()
+        );
+        assert_eq!(fs::read_to_string(&path)?, "original");
+        assert_eq!(fs::read_to_string(alias)?, "original");
+        fs::remove_file(&path)?;
+        fs::remove_dir(&folder)?;
+        fs::rename(&moved, &folder)?;
+
+        fs::remove_file(&path)?;
+        symlink(&outside, &path)?;
+        assert!(
+            linked
+                .save_picked_source(Some(&path), "draft", "original")
+                .is_err()
+        );
+        assert!(path.symlink_metadata()?.is_symlink());
+        assert_eq!(fs::read_to_string(outside)?, "original");
         Ok(())
     }
 

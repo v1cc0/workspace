@@ -370,6 +370,90 @@ fn servo_navigation_observes_the_real_final_top_level_response() {
         })
     });
     assert_eq!(count("/at-limit.md"), 1);
+
+    #[derive(Debug, PartialEq)]
+    enum Route {
+        Document(Format),
+        Page,
+        Rejected(Rejection),
+    }
+    use Route::{Document, Page, Rejected};
+    let cases = [
+        ("/inline-start", Some(Document(Format::Mdx))),
+        ("/inline-octets", Some(Document(Format::Mdx))),
+        ("/inline-no-type", Some(Document(Format::Mdx))),
+        ("/inline-markdown", Some(Document(Format::Markdown))),
+        ("/inline-html", Some(Page)),
+        ("/inline-svg", Some(Page)),
+        ("/inline-invalid", Some(Rejected(Rejection::InvalidUtf8))),
+        ("/inline-oversized", Some(Rejected(Rejection::Oversized))),
+        (
+            "/inline-missing",
+            Some(Rejected(Rejection::HttpStatus(404))),
+        ),
+        (
+            "/inline-unsupported",
+            Some(Rejected(Rejection::UnsupportedType)),
+        ),
+        (
+            "/inline-generic-html",
+            Some(Rejected(Rejection::UnsupportedType)),
+        ),
+        ("/inline-attachment", None),
+        ("/inline-duplicate", None),
+        ("/inline-both", None),
+        ("/inline-multiple", None),
+        ("/inline-combined", None),
+        ("/inline-malformed", None),
+        ("/inline-path", None),
+        ("/inline-encoded-path", None),
+    ];
+    for (target, expected) in &cases {
+        let url = if *target == "/inline-start" {
+            format!("{origin}/inline-plain?entry=1#example")
+        } else {
+            format!("{origin}{target}")
+        };
+        let mut observed = None;
+        let rejected_before = rejected.borrow().len();
+        let pages_before = web_pages.borrow().len();
+        root.load(format!("{origin}{target}").parse().unwrap());
+        spin(&mut |docs, starts| {
+            let pipeline = *starts.last().unwrap();
+            if let Some((view, id, actual, format, body)) = docs.last()
+                && *id == pipeline
+                && actual == &url
+            {
+                assert_eq!(*view, root.id());
+                assert_eq!(body, SOURCE);
+                observed = Some(Document(*format));
+            }
+            if let Some((view, id, actual)) = web_pages.borrow().get(pages_before) {
+                assert_eq!((*view, *id, actual), (root.id(), pipeline, &url));
+                assert!(observed.replace(Page).is_none());
+            }
+            if let Some((view, id, actual, reason)) = rejected.borrow().get(rejected_before) {
+                assert_eq!((*view, *id, actual), (root.id(), pipeline, &url));
+                assert!(observed.replace(Rejected(*reason)).is_none());
+            }
+            let ready = count(target) == 1
+                && root.load_status() == LoadStatus::Complete
+                && root.url().is_some_and(|actual| actual.as_str() == url);
+            if !ready {
+                observed = None;
+                return false;
+            }
+            if expected.is_none() {
+                assert!(observed.is_none(), "{target}: {observed:?}");
+                return true;
+            }
+            observed.as_ref() == expected.as_ref()
+        });
+        assert_eq!(&observed, expected, "{target}");
+        assert_eq!(count(target), 1, "{target}");
+    }
+    assert_eq!(count("/inline-plain?entry=1"), 1);
+    assert_eq!(count("/guide.mdx"), 0);
     delegate.0.take();
     drop(root);
     drop(servo);
@@ -824,6 +908,74 @@ fn respond(
         "/attachment.md" => {
             headers = "Content-Type: text/markdown\r\nContent-Disposition: attachment\r\n"
         }
+        "/inline-start" => {
+            status = "302 Found";
+            headers =
+                "Location: /inline-plain?entry=1#example\r\nContent-Disposition: attachment\r\n";
+        }
+        "/inline-plain?entry=1" => {
+            headers = "Content-Type: text/plain\r\nContent-Disposition: InLiNe ; filename = \"guide; v1.MDX\"\r\n";
+        }
+        "/inline-octets" => {
+            headers = "Content-Type: application/octet-stream\r\nContent-Disposition: inline; filename*=UTF-8'en'%E6%8C%87%E5%8D%97%2Emdx\r\n";
+        }
+        "/inline-no-type" => headers = "Content-Disposition: inline; filename=guide.mdx\r\n",
+        "/inline-markdown" => {
+            headers = "Content-Type: text/markdown\r\nContent-Disposition: inline; filename=guide.mdx\r\n";
+        }
+        "/inline-html" | "/inline-missing" => {
+            headers =
+                "Content-Type: text/html\r\nContent-Disposition: inline; filename=guide.mdx\r\n";
+            body = b"<!doctype html><p>HTML</p>".to_vec();
+            if path == "/inline-missing" {
+                status = "404 Not Found";
+            }
+        }
+        "/inline-svg" => {
+            headers = "Content-Type: image/svg+xml\r\nContent-Disposition: inline; filename=guide.mdx\r\n";
+            cache_control = "max-age=60";
+            body = br"<svg xmlns='http://www.w3.org/2000/svg'/>".to_vec();
+        }
+        "/inline-invalid" => {
+            headers =
+                "Content-Type: text/plain\r\nContent-Disposition: inline; filename=guide.mdx\r\n";
+            body = vec![0xff];
+        }
+        "/inline-unsupported" => {
+            headers = "Content-Type: application/json\r\nContent-Disposition: inline; filename=guide.mdx\r\n";
+            body = b"{}".to_vec();
+        }
+        "/inline-generic-html" => {
+            headers =
+                "Content-Type: text/plain\r\nContent-Disposition: inline; filename=guide.html\r\n";
+            body = b"<!doctype html><p>Plain text</p>".to_vec();
+        }
+        "/inline-attachment" => {
+            headers =
+                "Content-Type: text/mdx\r\nContent-Disposition: attachment; filename=guide.mdx\r\n";
+        }
+        "/inline-duplicate" => {
+            headers = "Content-Type: text/plain\r\nContent-Disposition: inline; filename=one.md; FILENAME=two.mdx\r\n";
+        }
+        "/inline-both" => {
+            headers = "Content-Type: text/plain\r\nContent-Disposition: inline; filename=guide.mdx; filename*=UTF-8''guide.mdx\r\n";
+        }
+        "/inline-multiple" => {
+            headers = "Content-Type: text/plain\r\nContent-Disposition: inline; filename=guide.mdx\r\nContent-Disposition: attachment\r\n";
+        }
+        "/inline-combined" => {
+            headers = "Content-Type: text/plain\r\nContent-Disposition: inline; filename=guide.mdx, attachment\r\n";
+        }
+        "/inline-malformed" => {
+            headers =
+                "Content-Type: text/mdx\r\nContent-Disposition: inline; filename=\"guide.mdx\r\n";
+        }
+        "/inline-path" => {
+            headers = "Content-Type: text/plain\r\nContent-Disposition: inline; filename=\"../guide.mdx\"\r\n";
+        }
+        "/inline-encoded-path" => {
+            headers = "Content-Type: text/plain\r\nContent-Disposition: inline; filename*=UTF-8''..%5Cguide.mdx\r\n";
+        }
         "/unsupported.md" | "/unsupported.svg" | "/unsupported" | "/unsupported-html" => {
             headers = "Content-Type: application/json\r\n";
             body = b"{}".to_vec();
@@ -906,13 +1058,18 @@ fn respond(
     }
     if matches!(
         path.as_str(),
-        "/preflight.md" | "/stream.md" | "/unknown.md" | "/gzip.mdx"
+        "/preflight.md" | "/inline-oversized" | "/stream.md" | "/unknown.md" | "/gzip.mdx"
     ) {
         match path.as_str() {
-            "/preflight.md" => {
+            "/preflight.md" | "/inline-oversized" => {
+                let headers = if path == "/inline-oversized" {
+                    "Content-Type: text/plain\r\nContent-Disposition: inline; filename=guide.mdx\r\n"
+                } else {
+                    headers
+                };
                 write!(
                     socket,
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/markdown\r\nContent-Length: {}\r\n\r\n",
+                    "HTTP/1.1 200 OK\r\n{headers}Content-Length: {}\r\n\r\n",
                     LIMIT + 1
                 )?;
             }

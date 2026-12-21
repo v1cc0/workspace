@@ -180,12 +180,6 @@ impl NoteFiles {
         self.path.with(Option::is_some)
     }
 
-    pub fn requires_save_as(self) -> bool {
-        self.local_only.get()
-            && !self.has_path()
-            && matches!(self.link_base.get(), Some(LinkBase::Local(_)))
-    }
-
     pub fn has_local_back(self) -> bool {
         self.revision.get();
         self.local_back.with(|back| !back.is_empty())
@@ -264,7 +258,16 @@ impl NoteFiles {
             message: if let Some(notice) = self.notice.get() {
                 notice.into()
             } else if self.local_only.get() && !self.has_path() {
-                "本机文档 · 使用「另存源文件」保留修改".into()
+                if matches!(self.link_base.get(), Some(LinkBase::Local(_))) {
+                    if self.dirty() {
+                        "有未保存的修改 · 保存时确认原文件"
+                    } else {
+                        "笔记已保存在本机"
+                    }
+                } else {
+                    "本机文档 · 使用「另存源文件」保留修改"
+                }
+                .into()
             } else {
                 (if self.checkpointed() && (error.is_some() || owner != user) {
                     "笔记已保存在本机 · 待同步"
@@ -623,14 +626,86 @@ impl NoteFiles {
         }
     }
 
+    async fn save_linked_source(self, document: Arc<LocalDocument>) {
+        let Some(expected) = document.save_picker_path() else {
+            return self.report(
+                "无法保存到原文件",
+                "原文件不是可安全替换的普通文件。草稿仍保留。",
+                "选择「另存源文件」保存副本。",
+            );
+        };
+        let (Some(directory), Some(name)) = (
+            expected.parent(),
+            expected.file_name().and_then(|name| name.to_str()),
+        ) else {
+            return;
+        };
+        let dialog = SaveDialog::new()
+            .title("确认保存到原文件")
+            .directory(directory)
+            .file_name(name);
+        let picked = match pick_save_path(dialog).await {
+            Ok(picked) => picked,
+            Err(_) => {
+                return self.report(
+                    "无法打开保存对话框",
+                    "系统保存对话框没有返回结果。草稿仍保留。",
+                    "确认桌面文件选择服务可用后重试。",
+                );
+            }
+        };
+        let previous = self.baseline.get_untracked();
+        let text = self.draft.get_untracked();
+        let format = self.format.get_untracked();
+        match blocking(move || {
+            document
+                .save_picked_source(picked.as_deref(), &text, &previous.markdown)
+                .map(|saved| saved.then_some(text))
+        })
+        .await
+        .unwrap_or_else(|error| Err(io::Error::other(error)))
+        {
+            Ok(Some(text)) => {
+                batch(|| record_source_save(self.saved, self.baseline, text, format));
+                announce_for_accessibility("笔记已保存到本地");
+            }
+            Ok(None) => (),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::AlreadyExists | io::ErrorKind::NotFound
+                ) =>
+            {
+                self.report(
+                    "磁盘上的笔记已修改",
+                    "为保留磁盘版本，已取消覆盖。草稿仍保留。",
+                    "选择「另存源文件」保存副本。",
+                )
+            }
+            Err(error) if error.kind() == io::ErrorKind::FileTooLarge => self.report(
+                "笔记超过大小上限",
+                "笔记源文件不能超过 1 MiB。草稿仍保留。",
+                "缩短或拆分正文后重试。",
+            ),
+            Err(_) => self.report(
+                "无法保存到原文件",
+                "没有确认原文件，或无法安全写入。草稿仍保留。",
+                "确认原文件仍在原位置，或选择「另存源文件」保存副本。",
+            ),
+        }
+    }
+
     pub async fn save(self, mode: SaveMode) {
         use note_file::SaveError;
 
         self.error.set(None);
         self.notice.set(None);
         let save_current = matches!(mode, SaveMode::Current);
-        if save_current && untracked(|| self.requires_save_as()) {
-            return self.report_notice("请使用「另存源文件」保留修改。");
+        if save_current
+            && self.path.get_untracked().is_none()
+            && let Some(LinkBase::Local(document)) = self.link_base.get()
+        {
+            return self.save_linked_source(document).await;
         }
         if save_current && !self.local_only.get_untracked() && self.account.local_user().is_some() {
             self.sync().await;
@@ -809,7 +884,6 @@ fn linked_note_back_restores_the_approved_source_and_conflict_baseline() -> io::
     // Simulate the user's explicit discard; the snapshot must not keep discarded bytes.
     files.open_document(linked, NoteFormat::Markdown, None, scroll);
     assert!(!files.has_path());
-    assert!(files.requires_save_as());
     assert!(files.local_only.get_untracked());
     assert!(files.has_local_back());
 
@@ -837,6 +911,24 @@ fn linked_note_back_restores_the_approved_source_and_conflict_baseline() -> io::
     );
     assert_eq!(std::fs::read_to_string(&source)?, "Changed elsewhere");
 
+    let LocalNavigation::Document(linked) = restored.open_link("sibling.md")? else {
+        panic!("expected a sibling document");
+    };
+    files.open_document(linked, NoteFormat::Markdown, None, scroll);
+    let Some(LinkBase::Local(linked)) = files.link_base.get() else {
+        panic!("expected linked document");
+    };
+    files.change_draft("Linked edit");
+    let previous = files.baseline.get_untracked();
+    let draft = files.draft.get_untracked();
+    assert!(linked.save_picked_source(Some(&target), &draft, &previous.markdown)?);
+    record_source_save(files.saved, files.baseline, draft, NoteFormat::Markdown);
+    assert!(!files.has_path());
+    assert!(!files.dirty());
+    assert_eq!(files.restore_local(), Some(scroll));
+    assert_eq!(files.draft.get_untracked(), original);
+    assert_eq!(files.saved.get_untracked().markdown, original);
+
     for _ in 0..=LOCAL_BACK_LIMIT {
         let LocalNavigation::Document(linked) = restored.open_link("sibling.md")? else {
             panic!("expected a sibling document");
@@ -845,7 +937,6 @@ fn linked_note_back_restores_the_approved_source_and_conflict_baseline() -> io::
     }
     for _ in 0..LOCAL_BACK_LIMIT {
         assert_eq!(files.restore_local(), Some(scroll));
-        assert!(files.requires_save_as());
     }
     assert_eq!(files.restore_local(), None);
     owner.dispose();

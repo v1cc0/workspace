@@ -283,7 +283,7 @@ pub(crate) fn notes(
             "note-save",
             || "保存",
             IconName::Download,
-            move || files.busy.get() || files.requires_save_as() || documents.preview_visible(),
+            move || files.busy.get() || documents.preview_visible(),
             save,
         ),
         menu_action_icon(

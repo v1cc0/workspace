@@ -2,6 +2,8 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use std::borrow::Cow;
+use std::collections::HashSet;
 use std::sync::OnceLock;
 use std::sync::atomic::Ordering;
 
@@ -87,9 +89,9 @@ impl Navigation {
         {
             return None;
         }
-        let url = eligible_response_url(response)?;
+        let (url, filename) = eligible_response(response)?;
         matches!(
-            response_kind(url, &response.headers),
+            response_kind(url, &response.headers, filename.as_deref()),
             ResponseKind::Document(_)
         )
         .then_some((self, observer.max_source_bytes))
@@ -124,7 +126,7 @@ impl Navigation {
                 && request
                     .url_list
                     .iter()
-                    .any(|entry| has_document_extension(entry.as_url()))
+                    .any(|entry| has_document_extension(entry.as_url().path()))
             {
                 let url = request.current_url();
                 if is_document_url(url.as_url()) {
@@ -133,13 +135,13 @@ impl Navigation {
             }
             return;
         }
-        let Some(url) = eligible_response_url(response) else {
+        let Some((url, filename)) = eligible_response(response) else {
             return;
         };
         match response.status.try_code() {
             Some(StatusCode::OK)
                 if matches!(
-                    response_kind(url, &response.headers),
+                    response_kind(url, &response.headers, filename.as_deref()),
                     ResponseKind::Html | ResponseKind::Svg
                 ) =>
             {
@@ -148,9 +150,9 @@ impl Navigation {
             Some(status)
                 if (status.is_client_error() || status.is_server_error())
                     && (matches!(
-                        response_kind(url, &response.headers),
+                        response_kind(url, &response.headers, filename.as_deref()),
                         ResponseKind::Document(_) | ResponseKind::Svg
-                    ) || response_urls(url, response).any(has_document_extension)) =>
+                    ) || has_document_name(url, response, filename.as_deref())) =>
             {
                 self.reject(url.clone(), Rejection::HttpStatus(status.as_u16()));
             },
@@ -167,14 +169,14 @@ impl Navigation {
         if response.status != StatusCode::OK {
             return;
         }
-        let Some(url) = eligible_response_url(response) else {
+        let Some((url, filename)) = eligible_response(response) else {
             return;
         };
-        let format = match response_kind(url, &response.headers) {
+        let format = match response_kind(url, &response.headers, filename.as_deref()) {
             ResponseKind::Html | ResponseKind::Svg => return,
             ResponseKind::Document(format) => format,
             ResponseKind::Other => {
-                if response_urls(url, response).any(has_document_extension) {
+                if has_document_name(url, response, filename.as_deref()) {
                     self.reject(url.clone(), Rejection::UnsupportedType);
                 }
                 return;
@@ -206,16 +208,124 @@ impl Navigation {
     }
 }
 
-fn eligible_response_url(response: &Response) -> Option<&Url> {
+fn eligible_response(response: &Response) -> Option<(&Url, Option<Cow<'_, str>>)> {
     if response.aborted.load(Ordering::Acquire)
         || response.location_url.is_some()
         || response.headers.contains_key(header::CONTENT_RANGE)
-        || response.headers.contains_key(header::CONTENT_DISPOSITION)
     {
         return None;
     }
     let url = response.url()?.as_url();
-    is_document_url(url).then_some(url)
+    if !is_document_url(url) {
+        return None;
+    }
+    Some((url, inline_filename(&response.headers).ok()?))
+}
+
+// A missing name is allowed. An ambiguous, unsafe or unsupported disposition excludes the response.
+fn inline_filename(headers: &HeaderMap) -> Result<Option<Cow<'_, str>>, ()> {
+    let mut values = headers.get_all(header::CONTENT_DISPOSITION).iter();
+    let Some(value) = values.next() else {
+        return Ok(None);
+    };
+    if values.next().is_some() {
+        return Err(());
+    }
+    let value = value.to_str().map_err(|_| ())?;
+    let (kind, mut rest) = value.split_at(value.find(';').unwrap_or(value.len()));
+    if !kind
+        .trim_matches([' ', '\t'])
+        .eq_ignore_ascii_case("inline")
+    {
+        return Err(());
+    }
+
+    let mut names = HashSet::new();
+    let mut filename = None;
+    while let Some(parameter) = rest.strip_prefix(';') {
+        let (name, value) = parameter.split_once('=').ok_or(())?;
+        let name = name.trim_matches([' ', '\t']).to_ascii_lowercase();
+        if !http_token(&name) || (name.starts_with("filename*") && name != "filename*") {
+            return Err(());
+        }
+        let value = value.trim_start_matches([' ', '\t']);
+        let extended = name.ends_with('*');
+        let (value, tail) = if let Some(quoted) = value.strip_prefix('"') {
+            let (value, tail) = quoted.split_once('"').ok_or(())?;
+            // shortcut: do not interpret quoted escapes, expand only if needed for filename hints.
+            if extended || value.contains('\\') {
+                return Err(());
+            }
+            (value, tail.trim_start_matches([' ', '\t']))
+        } else {
+            let (value, tail) = value.split_at(value.find(';').unwrap_or(value.len()));
+            let value = value.trim_end_matches([' ', '\t']);
+            if !http_token(value) {
+                return Err(());
+            }
+            (value, tail)
+        };
+        let value = if extended {
+            Cow::Owned(decode_extended_value(value).ok_or(())?)
+        } else {
+            Cow::Borrowed(value)
+        };
+        if matches!(name.as_str(), "filename" | "filename*") && filename.replace(value).is_some() {
+            return Err(());
+        }
+        if !names.insert(name) {
+            return Err(());
+        }
+        rest = tail;
+    }
+    if !rest.is_empty()
+        || filename.as_deref().is_some_and(|name| {
+            name.is_empty()
+                || name != name.trim()
+                || matches!(name, "." | "..")
+                || name.contains(['/', '\\', ':'])
+                || name.chars().any(char::is_control)
+        })
+    {
+        return Err(());
+    }
+    Ok(filename)
+}
+
+fn http_token(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+}
+
+fn decode_extended_value(value: &str) -> Option<String> {
+    let (charset, rest) = value.split_once('\'')?;
+    let (language, encoded) = rest.split_once('\'')?;
+    // The language tag is not used to classify the filename.
+    if !charset.eq_ignore_ascii_case("utf-8")
+        || (!language.is_empty()
+            && language.split('-').any(|part| {
+                part.is_empty()
+                    || part.len() > 8
+                    || !part.bytes().all(|b| b.is_ascii_alphanumeric())
+            }))
+    {
+        return None;
+    }
+    let mut decoded = Vec::with_capacity(encoded.len());
+    let mut bytes = encoded.bytes();
+    while let Some(byte) = bytes.next() {
+        decoded.push(match byte {
+            b'%' => {
+                ((bytes.next()? as char).to_digit(16)? * 16
+                    + (bytes.next()? as char).to_digit(16)?) as u8
+            },
+            byte if byte.is_ascii_alphanumeric() || b"!#$&+-.^_`|~".contains(&byte) => byte,
+            _ => return None,
+        });
+    }
+    String::from_utf8(decoded).ok()
 }
 
 fn is_document_url(url: &Url) -> bool {
@@ -232,11 +342,21 @@ enum ResponseKind {
     Other,
 }
 
-fn response_kind(url: &Url, headers: &HeaderMap) -> ResponseKind {
-    let extension_format = document_extension_format(url);
+fn response_kind(url: &Url, headers: &HeaderMap, filename: Option<&str>) -> ResponseKind {
+    let fallback = || {
+        document_extension_format(url.path())
+            .or_else(|| {
+                let leaf = url.path().rsplit('/').next()?;
+                if leaf.contains('.') {
+                    return None;
+                }
+                document_extension_format(filename?)
+            })
+            .map_or(ResponseKind::Other, ResponseKind::Document)
+    };
     let mut content_types = headers.get_all(header::CONTENT_TYPE).iter();
     let content_type = match content_types.next() {
-        None => return extension_format.map_or(ResponseKind::Other, ResponseKind::Document),
+        None => return fallback(),
         Some(value) if content_types.next().is_none() => value
             .to_str()
             .ok()
@@ -248,28 +368,30 @@ fn response_kind(url: &Url, headers: &HeaderMap) -> ResponseKind {
         Some("image/svg+xml") => ResponseKind::Svg,
         Some("text/markdown") => ResponseKind::Document(Format::Markdown),
         Some("text/mdx" | "application/mdx") => ResponseKind::Document(Format::Mdx),
-        Some("text/plain" | "application/octet-stream") => {
-            extension_format.map_or(ResponseKind::Other, ResponseKind::Document)
-        },
+        Some("text/plain" | "application/octet-stream") => fallback(),
         _ => ResponseKind::Other,
     }
 }
 
-fn response_urls<'a>(url: &'a Url, response: &'a Response) -> impl Iterator<Item = &'a Url> {
-    std::iter::once(url).chain(response.url_list.iter().map(|url| url.as_url()))
+fn has_document_name(url: &Url, response: &Response, filename: Option<&str>) -> bool {
+    filename
+        .into_iter()
+        .chain(std::iter::once(url.path()))
+        .chain(response.url_list.iter().map(|url| url.as_url().path()))
+        .any(has_document_extension)
 }
 
-fn has_document_extension(url: &Url) -> bool {
-    document_extension_format(url).is_some()
-        || url.path().rsplit_once('.').is_some_and(|(_, extension)| {
+fn has_document_extension(name: &str) -> bool {
+    document_extension_format(name).is_some()
+        || name.rsplit_once('.').is_some_and(|(_, extension)| {
             ["htm", "html", "svg"]
                 .iter()
                 .any(|supported| extension.eq_ignore_ascii_case(supported))
         })
 }
 
-fn document_extension_format(url: &Url) -> Option<Format> {
-    let (_, extension) = url.path().rsplit_once('.')?;
+fn document_extension_format(name: &str) -> Option<Format> {
+    let (_, extension) = name.rsplit_once('.')?;
     if extension.eq_ignore_ascii_case("mdx") {
         Some(Format::Mdx)
     } else if extension.eq_ignore_ascii_case("md") || extension.eq_ignore_ascii_case("markdown") {
