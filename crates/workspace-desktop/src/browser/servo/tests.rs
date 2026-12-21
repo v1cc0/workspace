@@ -93,7 +93,17 @@ fn document_events_reject_old_epochs_pipelines_and_closed_views() {
     assert!(!docs.finish(opener, "document", "stale".into()));
     assert!(docs.finish(latest, "document", "latest".into()));
     assert!(!docs.finish(latest, "documentError", "duplicate".into()));
-    assert_eq!(docs.outcome, Some(("document", "latest".into())));
+    assert!(!docs.take_delivered(latest));
+    assert_eq!(docs.take_outcome(), Some(("document", "latest".into())));
+    assert!(!docs.take_delivered(opener));
+    docs.start(auxiliary);
+    assert!(docs.take_delivered(latest));
+    assert!(!docs.take_delivered(latest));
+
+    assert!(docs.finish(auxiliary, "document", "aux".into()));
+    docs.take_outcome();
+    docs.advance();
+    assert!(!docs.take_delivered(auxiliary));
 }
 
 #[test]

@@ -56,6 +56,7 @@ struct DocumentEvents {
     epoch: u64,
     acknowledged: u64,
     navigation: Option<wire::NavigationId>,
+    delivered: Option<wire::NavigationId>,
     outcome: Option<(&'static str, JsonValue)>,
 }
 
@@ -63,6 +64,7 @@ impl DocumentEvents {
     fn advance(&mut self) -> u64 {
         self.epoch = self.epoch.wrapping_add(1);
         self.navigation = None;
+        self.delivered = None;
         self.outcome = None;
         self.epoch
     }
@@ -76,11 +78,23 @@ impl DocumentEvents {
     fn start(&mut self, navigation: wire::NavigationId) {
         if self.acknowledged == self.epoch {
             self.navigation = Some(navigation);
+            if self
+                .delivered
+                .is_some_and(|delivered| delivered.view == navigation.view)
+            {
+                self.delivered = None;
+            }
             self.outcome = None;
         }
     }
 
     fn close(&mut self, view: u64) {
+        if self
+            .delivered
+            .is_some_and(|navigation| navigation.view == view)
+        {
+            self.delivered = None;
+        }
         if self
             .navigation
             .is_some_and(|navigation| navigation.view == view)
@@ -88,6 +102,19 @@ impl DocumentEvents {
             self.navigation = None;
             self.outcome = None;
         }
+    }
+
+    fn take_outcome(&mut self) -> Option<(&'static str, JsonValue)> {
+        let outcome = self.outcome.take()?;
+        let navigation = self.navigation.take();
+        if outcome.0 == "document" {
+            self.delivered = navigation;
+        }
+        Some(outcome)
+    }
+
+    fn take_delivered(&mut self, navigation: wire::NavigationId) -> bool {
+        self.delivered == Some(navigation) && self.delivered.take().is_some()
     }
 
     fn finish(
@@ -229,7 +256,12 @@ fn read_events(
                     workspace_protocol::NoteFormat::Markdown => "markdown",
                     workspace_protocol::NoteFormat::Mdx => "mdx",
                 };
-                let data = JsonValue::Array(vec![header.url.into(), format.into(), source.into()]);
+                let data = JsonValue::Array(vec![
+                    header.url.into(),
+                    format.into(),
+                    source.into(),
+                    serde_json::json!(header.in_shown_view.then_some(header.navigation)),
+                ]);
                 if lock_events(events)?
                     .documents
                     .finish(header.navigation, "document", data)
@@ -547,6 +579,17 @@ impl NativeComponent for Browser {
                     self.input.send(Command::Zoom { factor: self.zoom });
                 }
             }
+            "documentBack" => {
+                if let Some(navigation) =
+                    value.and_then(|v| wire::NavigationId::deserialize(v).ok())
+                    && let Some(session) = &self.session
+                    && lock_events(&session.pending)
+                        .is_ok_and(|mut events| events.documents.take_delivered(navigation))
+                {
+                    self.input.context_requests.cancel();
+                    self.input.send(Command::DocumentBack { navigation });
+                }
+            }
             "back" | "forward" | "reload"
                 if value
                     .and_then(JsonValue::as_i64)
@@ -649,10 +692,7 @@ impl NativeComponent for Browser {
             return None;
         }
         let pending = lock_events(&session.pending).map(|mut events| {
-            let document = events.documents.outcome.take();
-            if document.is_some() {
-                events.documents.navigation = None;
-            }
+            let document = events.documents.take_outcome();
             (events.frame.take(), events.menu.take(), document)
         });
         let (frame, menu, document) = match pending {

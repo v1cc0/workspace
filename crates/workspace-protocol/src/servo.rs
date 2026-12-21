@@ -83,6 +83,9 @@ pub enum Command {
         dy: f32,
     },
     Back,
+    DocumentBack {
+        navigation: NavigationId,
+    },
     Forward,
     Reload,
     Zoom {
@@ -109,6 +112,8 @@ pub struct NavigationId {
 #[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct DocumentHeader {
     pub navigation: NavigationId,
+    #[serde(default)]
+    pub in_shown_view: bool,
     pub url: String,
     pub format: NoteFormat,
     pub bytes: usize,
@@ -315,6 +320,7 @@ mod tests {
                 view: 2,
                 pipeline: 17,
             },
+            in_shown_view: true,
             url: "https://example.com/read?q=1#title".into(),
             format: NoteFormat::Mdx,
             bytes,

@@ -212,7 +212,7 @@ fn servo_navigation_observes_the_real_final_top_level_response() {
 }
 
 #[test]
-fn helper_presents_actual_auxiliaries_and_back_restores_the_opener() {
+fn helper_presents_auxiliaries_and_only_goes_back_for_the_current_document() {
     use wire::{Command, Event, Viewport};
 
     let (origin, counts, _release) = fixture();
@@ -246,12 +246,14 @@ fn helper_presents_actual_auxiliaries_and_back_restores_the_opener() {
         }
     });
     let mut send = |command| wire::write_line(&mut input, &command).unwrap();
-    let wait = |predicate: &mut dyn FnMut(Event, [u8; 4], String) -> bool| {
+    let wait = |stage: &str, predicate: &mut dyn FnMut(Event, [u8; 4], String) -> bool| {
         let deadline = Instant::now() + Duration::from_secs(12);
         loop {
             let (event, color, body) = events
                 .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                .unwrap();
+                .unwrap_or_else(|error| {
+                    panic!("{stage}: {error}; requests={:?}", counts.lock().unwrap())
+                });
             if predicate(event, color, body) {
                 break;
             }
@@ -265,7 +267,14 @@ fn helper_presents_actual_auxiliaries_and_back_restores_the_opener() {
     send(Command::Navigate {
         url: format!("{origin}/opener"),
     });
+    let click = |send: &mut dyn FnMut(Command), y| {
+        send(Command::MouseMove { x: 20.0, y });
+        for down in [true, false] {
+            send(Command::MouseButton { x: 20.0, y, down });
+        }
+    };
     let mut epoch = 0;
+    let mut hidden_document = None;
     for (index, (path, expected)) in [
         ("/aux.html", [255, 0, 0, 255]),
         ("/aux.svg", [0, 255, 0, 255]),
@@ -276,7 +285,7 @@ fn helper_presents_actual_auxiliaries_and_back_restores_the_opener() {
     {
         let mut location = false;
         let mut loaded = false;
-        wait(&mut |event, color, _| {
+        wait("opener frame", &mut |event, color, _| {
             location |= matches!(&event, Event::Location { url, back: false, .. } if *url == format!("{origin}/opener"));
             if let Event::DocumentEpoch { epoch: matched } = event {
                 epoch = matched;
@@ -285,21 +294,10 @@ fn helper_presents_actual_auxiliaries_and_back_restores_the_opener() {
             loaded |= matches!(event, Event::Loaded);
             location && loaded && color == [0, 0, 255, 255]
         });
-        let y = (index * 40 + 20) as f32;
-        send(Command::MouseMove { x: 20.0, y });
-        send(Command::MouseButton {
-            x: 20.0,
-            y,
-            down: true,
-        });
-        send(Command::MouseButton {
-            x: 20.0,
-            y,
-            down: false,
-        });
+        click(&mut send, (index * 40 + 20) as f32);
         let mut navigation = None;
         let mut location = false;
-        wait(&mut |event, color, body| {
+        wait(path, &mut |event, color, body| {
             match event {
                 Event::NavigationStarted { navigation: id } if id.view > 1 => navigation = Some(id),
                 Event::Location {
@@ -307,9 +305,11 @@ fn helper_presents_actual_auxiliaries_and_back_restores_the_opener() {
                 } if url == format!("{origin}{path}") => location = true,
                 Event::Document(header) if path.ends_with(".mdx") => {
                     assert_eq!(Some(header.navigation), navigation);
+                    assert!(!header.in_shown_view);
                     assert_eq!(header.url, format!("{origin}{path}"));
                     assert_eq!(header.format, NoteFormat::Mdx);
                     assert_eq!(body, SOURCE);
+                    hidden_document = Some(header.navigation);
                     return true;
                 }
                 _ => {}
@@ -323,10 +323,79 @@ fn helper_presents_actual_auxiliaries_and_back_restores_the_opener() {
             send(Command::Back);
         }
     }
+    let hidden_document = hidden_document.unwrap();
+    send(Command::DocumentBack {
+        navigation: hidden_document,
+    });
+    send(Command::Resize(Viewport {
+        width: 321,
+        height: 200,
+    }));
+    wait("hidden auxiliary remains hidden", &mut |event, color, _| {
+        assert!(!matches!(
+            event,
+            Event::Location { .. } | Event::NavigationClosed { .. }
+        ));
+        matches!(event, Event::Frame(Viewport { width: 321, .. })) && color == [0, 0, 255, 255]
+    });
+
+    let document = |path: &str| {
+        let mut id = None;
+        let mut committed = false;
+        let mut loaded = false;
+        wait(path, &mut |event, _, body| {
+            committed |=
+                matches!(&event, Event::Location { url, .. } if url == &format!("{origin}{path}"));
+            loaded |= committed && matches!(&event, Event::Loaded);
+            if let Event::Document(header) = event {
+                assert_eq!(header.navigation.view, 1);
+                assert!(header.in_shown_view);
+                assert_eq!(header.url, format!("{origin}{path}"));
+                assert_eq!(body, SOURCE);
+                id = Some(header.navigation);
+            }
+            id.is_some() && (path != "/same.mdx" || loaded)
+        });
+        id.unwrap()
+    };
+    click(&mut send, 140.0);
+    let id = document("/read?q=1#title");
+    send(Command::DocumentBack { navigation: id });
+    let mut restored = false;
+    wait("restore opener", &mut |event, color, _| {
+        restored |= matches!(event, Event::Location { url, forward: true, .. } if url == format!("{origin}/opener"));
+        restored && color == [0, 0, 255, 255]
+    });
+
+    click(&mut send, 180.0);
+    let stale = document("/same.mdx");
+    send(Command::DocumentEpoch { epoch: 24 });
+    send(Command::Navigate {
+        url: format!("{origin}/new.html"),
+    });
+    wait("red page", &mut |event, color, _| {
+        matches!(event, Event::Frame(_)) && color == [255, 0, 0, 255]
+    });
+    send(Command::DocumentBack { navigation: stale });
+    send(Command::Resize(Viewport {
+        width: 322,
+        height: 200,
+    }));
+    wait("stale Back keeps red page", &mut |event, color, _| {
+        assert!(!matches!(event, Event::Location { .. }));
+        matches!(event, Event::Frame(Viewport { width: 322, .. })) && color == [255, 0, 0, 255]
+    });
+
     drop(input);
     assert!(child.wait().unwrap().success());
     let counts = counts.lock().unwrap();
-    for path in ["/opener", "/aux.html", "/aux.svg", "/aux.mdx"] {
+    for path in [
+        "/aux.svg",
+        "/aux.mdx",
+        "/jump.MD?entry=1",
+        "/read?q=1",
+        "/same.mdx",
+    ] {
         assert_eq!(counts.get(path), Some(&1), "{path}");
     }
 }
@@ -384,10 +453,11 @@ fn respond(
     let mut cache_control = "no-store";
     match path.as_str() {
         "/opener" => {
+            cache_control = "max-age=600";
             headers = "Content-Type: text/html\r\n";
-            body = br"<!doctype html><style>body{margin:0;background:blue}a{display:block;height:40px;color:white}</style><a href='/aux.html' target='_blank'>HTML</a><a href='/aux.svg' target='_blank'>SVG</a><a href='/aux.mdx' target='_blank'>MDX</a>".to_vec();
+            body = br"<!doctype html><style>body{margin:0;background:blue}a{display:block;height:40px;color:white}</style><a href='/aux.html' target='_blank'>HTML</a><a href='/aux.svg' target='_blank'>SVG</a><a href='/aux.mdx' target='_blank'>MDX</a><a href='/jump.MD?entry=1'>Markdown</a><a href='/same.mdx'>MDX</a>".to_vec();
         }
-        "/aux.html" => {
+        "/aux.html" | "/new.html" => {
             headers = "Content-Type: text/html\r\n";
             body = br"<!doctype html><body style='background:red'>Auxiliary HTML</body>".to_vec();
         }
@@ -400,7 +470,9 @@ fn respond(
             headers = "Content-Type: text/html\r\n";
             body = br"<!doctype html><iframe src='/frame'></iframe><img src='/image'><script>fetch('/fetch')</script>".to_vec();
         }
-        "/aux.mdx" | "/direct.MARKDOWN" | "/race.md" => headers = "Content-Type: text/plain\r\n",
+        "/aux.mdx" | "/same.mdx" | "/direct.MARKDOWN" | "/race.md" => {
+            headers = "Content-Type: text/plain\r\n"
+        }
         "/jump.MD?entry=1" => {
             status = "302 Found";
             headers = "Location: /read?q=1#title\r\nContent-Type: text/markdown\r\n";

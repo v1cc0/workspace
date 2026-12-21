@@ -66,6 +66,14 @@ impl NavigationUpdates {
         ))
     }
 
+    fn is_current(&self, view: WebViewId, pipeline: u64) -> bool {
+        self.0
+            .lock()
+            .unwrap()
+            .get(&view)
+            .is_some_and(|update| update.pipeline == pipeline)
+    }
+
     fn clear(&self) {
         self.0.lock().unwrap().clear();
     }
@@ -715,6 +723,8 @@ fn run(
     let mut last_frame = None;
     let mut last_input = None;
     let mut dragging = false;
+    let mut shown_document: Option<(NavigationId, Url)> = None;
+    let mut document_back = None;
     loop {
         let shown = || active_view(&webview, &delegate, &auxiliary);
         let mut processed = 0;
@@ -735,10 +745,21 @@ fn run(
                     }
                     if let Command::DocumentEpoch { epoch } = command {
                         navigation.clear();
+                        shown_document = None;
+                        document_back = None;
                         if let Some(entry) = auxiliary.borrow_mut().as_mut() {
                             entry.eligible_url = None;
                         }
                         wire::write_line(&mut output, &Event::DocumentEpoch { epoch })?;
+                        continue;
+                    }
+                    if let Command::DocumentBack { navigation } = command {
+                        if shown_document
+                            .as_ref()
+                            .is_some_and(|(id, _)| *id == navigation)
+                        {
+                            document_back = shown_document.take();
+                        }
                         continue;
                     }
                     let target = shown();
@@ -750,6 +771,8 @@ fn run(
                             | Command::Reload
                     ) {
                         navigation.invalidate(target.id());
+                        shown_document = None;
+                        document_back = None;
                         if matches!(command, Command::Back) || target.id() == webview.id() {
                             if let Some(entry) = auxiliary.take() {
                                 navigation.invalidate(entry.view.id());
@@ -786,14 +809,40 @@ fn run(
         for event in delegate.events.borrow_mut().drain(..) {
             wire::write_line(&mut output, &event)?;
         }
+        // The response body can arrive before its history entry commits.
+        if let Some((id, url)) = &document_back {
+            let target = shown();
+            let view_id = auxiliary
+                .borrow()
+                .as_ref()
+                .filter(|entry| entry.view.id() == target.id())
+                .map_or(1, |entry| entry.id);
+            if id.view != view_id || !navigation.is_current(target.id(), id.pipeline) {
+                document_back = None;
+            } else if target.url().as_ref() == Some(url) {
+                document_back = None;
+                if target.can_go_back() {
+                    delegate.cancel_context_menu();
+                    navigation.invalidate(target.id());
+                    target.go_back(1);
+                }
+            } else if matches!(
+                target.load_status(),
+                LoadStatus::Complete | LoadStatus::Stopped
+            ) {
+                document_back = None;
+            }
+        }
         let root = navigation.take(webview.id());
         let mut auxiliary = auxiliary.borrow_mut();
         let child = auxiliary.as_mut();
         navigation.0.lock().unwrap().retain(|view, _| {
             *view == webview.id() || child.as_ref().is_some_and(|entry| entry.view.id() == *view)
         });
-        if delegate.shown.get() == Some(webview.id()) {
-            emit_navigation(&mut output, 1, root)?;
+        if delegate.shown.get() == Some(webview.id())
+            && let Some(document) = emit_navigation(&mut output, 1, true, root)?
+        {
+            shown_document = Some(document);
         }
         if let Some(child) = child {
             let update = navigation.take(child.view.id());
@@ -805,7 +854,10 @@ fn run(
                     child.eligible_url = Some(url.clone());
                 }
             }
-            emit_navigation(&mut output, child.id, update)?;
+            let in_shown_view = delegate.shown.get() == Some(child.view.id());
+            if let Some(document) = emit_navigation(&mut output, child.id, in_shown_view, update)? {
+                shown_document = Some(document);
+            }
             if delegate.shown.get() != Some(child.view.id())
                 && child
                     .eligible_url
@@ -867,10 +919,11 @@ fn active_view(
 fn emit_navigation(
     output: &mut impl Write,
     view: u64,
+    in_shown_view: bool,
     update: Option<(u64, bool, Option<NavigationEvent>)>,
-) -> io::Result<()> {
+) -> io::Result<Option<(NavigationId, Url)>> {
     let Some((pipeline, started, result)) = update else {
-        return Ok(());
+        return Ok(None);
     };
     let navigation = NavigationId { view, pipeline };
     if started {
@@ -888,11 +941,13 @@ fn emit_navigation(
             };
             let header = DocumentHeader {
                 navigation,
-                url: url.into(),
+                in_shown_view,
+                url: url.to_string(),
                 format,
                 bytes: source.len(),
             };
-            wire::write_document(output, header, &source)
+            wire::write_document(output, header, &source)?;
+            return Ok(in_shown_view.then_some((navigation, url)));
         }
         Some(NavigationEvent::Rejected { url, reason })
             if url.as_str().len() <= wire::MAX_DOCUMENT_URL_BYTES =>
@@ -909,10 +964,11 @@ fn emit_navigation(
                     url: url.into(),
                     reason,
                 },
-            )
+            )?;
         }
-        _ => Ok(()),
+        _ => (),
     }
+    Ok(None)
 }
 
 fn mouse_button(
@@ -947,7 +1003,10 @@ fn apply(webview: &WebView, delegate: &Delegate, current: &mut Viewport, command
             *current = viewport;
             webview.resize(PhysicalSize::new(viewport.width, viewport.height));
         }
-        Command::Cloud { .. } | Command::Resize(_) | Command::DocumentEpoch { .. } => {}
+        Command::Cloud { .. }
+        | Command::Resize(_)
+        | Command::DocumentEpoch { .. }
+        | Command::DocumentBack { .. } => {}
         Command::Navigate { url } => {
             if let Ok(url) = Url::parse(&url)
                 && wire::is_web_url(&url)

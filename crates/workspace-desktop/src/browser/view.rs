@@ -3,7 +3,7 @@ use nsh_shadcn::{ButtonVariant, IconName};
 use url::Url;
 use workspace_protocol::{
     NoteFormat,
-    servo::{MAX_DOCUMENT_BYTES, MAX_DOCUMENT_URL_BYTES, is_web_url},
+    servo::{MAX_DOCUMENT_BYTES, MAX_DOCUMENT_URL_BYTES, NavigationId, is_web_url},
 };
 
 use super::{
@@ -86,6 +86,7 @@ pub(crate) fn browser_view(
         clear_context();
     });
     let reset = move || {
+        documents.remote_back.set(None);
         history.set((false, false));
         back.set(0);
         forward.set(0);
@@ -342,6 +343,9 @@ pub(crate) fn browser_view(
                         })
                         .prop("zoom", move || JsonValue::from(f64::from(zoom.factor())))
                         .prop("back", move || JsonValue::from(back.get()))
+                        .prop("documentBack", move || {
+                            serde_json::json!(documents.remote_back.get())
+                        })
                         .prop("forward", move || JsonValue::from(forward.get()))
                         .prop("reload", move || JsonValue::from(reload.get()))
                         .on_native_event(move |event: &NativeEvent| {
@@ -386,10 +390,16 @@ pub(crate) fn browser_view(
                                 }
                                 "document" => {
                                     clear_context();
-                                    if let Some((url, format, source)) = document_data(&event.data)
+                                    if let Some((url, format, source, navigation)) =
+                                        document_data(&event.data)
                                     {
                                         page.set(PageStatus::Idle);
-                                        documents.open_remote(url, format, source.to_owned());
+                                        documents.open_remote(
+                                            url,
+                                            format,
+                                            source.to_owned(),
+                                            navigation,
+                                        );
                                     } else {
                                         page.set(PageStatus::Idle);
                                         documents.remote_error("浏览引擎返回了无效的文档。");
@@ -460,8 +470,8 @@ pub(crate) fn browser_view(
     )
 }
 
-fn document_data(data: &JsonValue) -> Option<(Url, NoteFormat, &str)> {
-    let [url, format, source] = data.as_array()?.as_slice() else {
+fn document_data(data: &JsonValue) -> Option<(Url, NoteFormat, &str, Option<NavigationId>)> {
+    let [url, format, source, navigation] = data.as_array()?.as_slice() else {
         return None;
     };
     let url = url.as_str()?;
@@ -476,36 +486,58 @@ fn document_data(data: &JsonValue) -> Option<(Url, NoteFormat, &str)> {
         _ => return None,
     };
     let source = source.as_str()?;
+    let navigation = <Option<NavigationId> as serde::Deserialize>::deserialize(navigation).ok()?;
+    if navigation.is_some_and(|id| id.view == 0 || id.pipeline == 0) {
+        return None;
+    }
     (1..=MAX_DOCUMENT_BYTES)
         .contains(&source.len())
-        .then_some((url, format, source))
+        .then_some((url, format, source, navigation))
 }
 
 #[cfg(test)]
 #[test]
 fn document_data_validates_tuple_and_preserves_source() {
     use serde_json::json;
+    let id = json!({"view": 1, "pipeline": 2});
     let data = json!([
         "https://example.test/redirected?x=1#title",
         "mdx",
-        "<Card />\r\n中文🙂"
+        "<Card />\r\n中文🙂",
+        id
     ]);
-    let (url, format, source) = document_data(&data).unwrap();
+    let (url, format, source, navigation) = document_data(&data).unwrap();
+    assert_eq!(
+        navigation,
+        Some(NavigationId {
+            view: 1,
+            pipeline: 2
+        })
+    );
     assert_eq!(url.fragment(), Some("title"));
     assert_eq!(format, NoteFormat::Mdx);
     assert_eq!(source, "<Card />\r\n中文🙂");
+    let hidden = json!(["https://example.test/aux.mdx", "mdx", "# Aux", null]);
+    assert_eq!(document_data(&hidden).unwrap().3, None);
     for data in [
-        json!(["https://example.test/a", "html", "<script>ignored</script>"]),
-        json!(["file:///tmp/a.md", "markdown", "body"]),
-        json!(["https://user@example.test/a", "markdown", "body"]),
-        json!(["https://example.test/a", "markdown", ""]),
+        json!([
+            "https://example.test/a",
+            "html",
+            "<script>ignored</script>",
+            id
+        ]),
+        json!(["file:///tmp/a.md", "markdown", "body", id]),
+        json!(["https://user@example.test/a", "markdown", "body", id]),
+        json!(["https://example.test/a", "markdown", "", id]),
         json!([
             "https://example.test/a",
             "markdown",
-            "x".repeat(MAX_DOCUMENT_BYTES + 1)
+            "x".repeat(MAX_DOCUMENT_BYTES + 1),
+            id
         ]),
-        json!(["https://example.test/a", "markdown", 4]),
-        json!(["https://example.test/a", "markdown", "body", "extra"]),
+        json!(["https://example.test/a", "markdown", 4, id]),
+        json!(["https://example.test/a", "markdown", "body"]),
+        json!(["https://example.test/a", "markdown", "body", {"view": 0, "pipeline": 2}]),
     ] {
         assert!(document_data(&data).is_none());
     }

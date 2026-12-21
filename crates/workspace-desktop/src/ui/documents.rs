@@ -5,6 +5,8 @@ use nsh_core::{
     prelude::*,
 };
 use url::Url;
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+use workspace_protocol::servo::NavigationId;
 use workspace_protocol::{
     NoteFormat,
     servo::{is_web_url, normalize_url},
@@ -91,6 +93,8 @@ pub(crate) struct ReadOnlyDocument {
     pub source: SharedString,
     pub web: Option<(Url, NoteFormat)>,
     origin: Origin,
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    browser_back: Option<NavigationId>,
 }
 
 #[derive(Clone, Copy)]
@@ -106,6 +110,8 @@ pub(crate) struct Documents {
     pub remote_request: Signal<(u64, Option<Url>)>,
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     remote_origin: Stored<Option<Origin>>,
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    pub remote_back: Signal<Option<NavigationId>>,
 }
 
 impl Documents {
@@ -122,6 +128,8 @@ impl Documents {
             remote_request: signal((0, None)),
             #[cfg(any(target_os = "linux", target_os = "windows"))]
             remote_origin: stored(None),
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            remote_back: signal(None),
         }
     }
 
@@ -163,6 +171,8 @@ impl Documents {
     pub fn back(self) {
         if let Some(current) = self.preview.get_untracked() {
             self.error.set(None);
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            self.remote_back.set(current.browser_back);
             self.restore(&current.origin);
         }
     }
@@ -259,6 +269,8 @@ impl Documents {
                 source: document.source.into(),
                 web: None,
                 origin,
+                #[cfg(any(target_os = "linux", target_os = "windows"))]
+                browser_back: None,
             }),
         }
     }
@@ -291,13 +303,21 @@ impl Documents {
     }
 
     #[cfg(any(target_os = "linux", target_os = "windows"))]
-    pub fn open_remote(self, url: Url, format: NoteFormat, source: String) {
+    pub fn open_remote(
+        self,
+        url: Url,
+        format: NoteFormat,
+        source: String,
+        navigation: Option<NavigationId>,
+    ) {
         let origin = self
             .remote_origin
             .replace(None)
             .unwrap_or_else(|| self.origin(self.browser_field));
         if self.browser.get_untracked() {
+            self.remote_back.set(None);
             self.show_preview(ReadOnlyDocument {
+                browser_back: navigation.filter(|_| origin.browser),
                 title: url.to_string(),
                 source: source.into(),
                 web: Some((url, format)),
