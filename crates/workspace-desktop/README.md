@@ -108,7 +108,7 @@ Linux 原生卡片验收：在隔离桌面运行 `cargo test --locked --offline 
 
 设计见 [Intelligent UI, MDX and in-app document links](DESIGN.md#intelligent-ui-mdx-and-in-app-document-links)。
 
-- Linux 锁定离线构建通过：Workspace 测试 122 项通过、5 项默认跳过，Servo 测试 5 项通过。另在隔离环境单独通过了原生卡片夹具，以及两项默认跳过的浏览器测试：Bubblewrap 代理隔离、合成云端传输断线恢复。
+- [Linux 验收记录](VERIFICATION.md)包含受测提交、锁定离线构建与测试输出、原生截图和 Orca 日志摘录。Workspace 测试 124 项通过、5 项默认跳过；Servo 5 项通过。原生卡片夹具单独通过。此前也单独通过了 Bubblewrap 代理隔离和合成云端传输断线恢复测试。
 - 在隔离原生窗口用合成账户和回环 SSE 验证了普通 Markdown、两类卡片及重启恢复。卡片只在数据块完整且通过校验后出现；无效或超限的数据块不显示卡片；停止或断流后保留文字。原生数量卡的键盘操作和 Orca 播报文本也已验证。
 - 原生文件选择器打开 `.mdx` 后，预览显示 Markdown 和不执行的 JSX；编辑并保存后的源码已按字节核对。测试覆盖旧客户端更新仍保留 MDX 格式。
 - 助手链接、Notes 预览链接、Servo 链接和地址栏均已验收。跨本机笔记的 `sibling.mdx#heading` 会定位到源编辑器的标题；返回后源预览恢复到原滚动位置。Notes → Servo HTML → Markdown → 第二张 Servo 网页，连续返回会依次恢复 Markdown、第一张网页和原笔记。返回第一张网页时恢复地址栏焦点；从另一篇远程预览返回时恢复离开前的阅读位置。最终 HTTP 4xx/5xx 响应若由 URL 链中的文档后缀或 SVG、Markdown、MDX 响应类型识别为文档，就显示状态码并恢复来源；普通无后缀 HTML 错误不走此流程。Notes 和助手打开 SVG 后也能返回来源。Servo 进程测试确认慢速 HTML 在正文结束前已关联到该次导航；桌面测试确认同一历史项通过 `replaceState` 改 URL 时仍能返回。空的远程 Markdown 和 MDX 正常打开为只读文档；超过 1 MiB 则提前停止读取。HTML、SVG、Markdown 和 MDX 链接的最终响应类型不受支持时会显示应用内提示；显式文档链接在连接失败或被浏览器策略阻止时也会提示。夹具中的文档各有一次顶层 GET；助手链接的请求不带 Workspace 凭据，云端不可用时不转为直连。Servo 可依正常缓存规则为独立 SVG 请求图像子资源。
