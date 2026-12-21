@@ -4,15 +4,15 @@ use nsh_base::{text_view, text_view::MarkdownOptions, theme};
 use nsh_core::{
     element::{ImageSrc, ScrollEvent, announce_for_accessibility, blocking},
     file_dialog::{FileFilter, SaveDialog},
-    geometry::Size,
+    geometry::{Bounds, Size},
     prelude::*,
 };
 use nsh_shadcn::{ButtonVariant, IconName, icon};
 
 use super::{Composer, History, request::Requests};
 use crate::{
-    assistant::{Action, GeneratedImage, Tab},
-    ui::{Zoom, action_button, notes::NoteAssistant, selection_menu},
+    assistant::{Action, AssistantUi, GeneratedImage, Tab, format_quantity, scale_quantity},
+    ui::{Zoom, action_button, duration, field, notes::NoteAssistant, selection_menu},
 };
 
 pub(super) fn transcript(
@@ -108,6 +108,13 @@ pub(super) fn transcript(
                     .rounded(move || px(theme().radius.0 * zoom.factor()))
                     .px(zoom.size(12.0))
                     .py(zoom.size(8.0))
+                },
+            ))
+            .child(when(
+                move || turn.with(|turn| turn.as_ref().is_some_and(|t| t.ui.is_some())),
+                move || {
+                    turn.with_untracked(|turn| turn.as_ref().and_then(|t| t.ui.clone()))
+                        .map(|card| native_card(zoom, card))
                 },
             ))
             .child(when(
@@ -257,6 +264,126 @@ pub(super) fn transcript(
         .min_h_0()
         .flex_1()
         .style_when(composer_open, |s| s.invisible().flex_grow(0.0))
+}
+
+fn native_card(zoom: Zoom, card: AssistantUi) -> impl IntoElement {
+    let title = match &card {
+        AssistantUi::Comparison { title, .. } | AssistantUi::Quantity { title, .. } => {
+            title.clone()
+        }
+    };
+    let content = match card {
+        AssistantUi::Comparison { items, .. } => {
+            let wide = signal(false);
+            items.into_iter().fold(
+                view()
+                    .gap(zoom.size(8.0))
+                    .on_layout(move |bounds: &Bounds<Points>| {
+                        wide.set(bounds.size.width.0 >= 480.0 * zoom.factor());
+                    })
+                    .style_when(wide, |s| s.flex_row().flex_wrap()),
+                |row, item| {
+                    row.child(
+                        view()
+                            .min_w_0()
+                            .gap(zoom.size(4.0))
+                            .style_when(wide, |s| s.flex_1())
+                            .child(
+                                text(item.label)
+                                    .text_size(zoom.size(14.0))
+                                    .font_weight(FontWeight::SEMIBOLD),
+                            )
+                            .child(
+                                text(item.detail)
+                                    .text_size(zoom.size(14.0))
+                                    .selectable(true),
+                            ),
+                    )
+                },
+            )
+        }
+        AssistantUi::Quantity {
+            label,
+            base,
+            min,
+            max,
+            items,
+            ..
+        } => {
+            let value = signal(base.to_string());
+            let count = computed(move || {
+                value.with(|value| {
+                    value
+                        .parse::<u32>()
+                        .ok()
+                        .filter(|count| (min..=max).contains(count))
+                })
+            });
+            let results = items
+                .into_iter()
+                .fold(view().gap(zoom.size(4.0)), |rows, item| {
+                    rows.child(
+                        text(move || {
+                            let amount = count
+                                .get()
+                                .and_then(|count| scale_quantity(item.amount, count, base));
+                            match amount {
+                                Some(amount) => format!(
+                                    "{}：{} {}",
+                                    item.label,
+                                    format_quantity(amount),
+                                    item.unit
+                                ),
+                                None => format!("{}：—", item.label),
+                            }
+                        })
+                        .text_size(zoom.size(14.0)),
+                    )
+                });
+            view()
+                .gap(zoom.size(6.0))
+                .child(text(label.clone()).text_size(zoom.size(14.0)))
+                .child(
+                    field(zoom)
+                        .test_id("assistant-quantity")
+                        .label(label)
+                        .value(value)
+                        .on_change(move |next: &str| value.set(next.to_owned()))
+                        .w(zoom.size(100.0))
+                        .h(zoom.size(32.0))
+                        .px(zoom.size(6.0)),
+                )
+                .child(
+                    text(move || {
+                        if count.get().is_some() {
+                            format!("范围：{min}–{max}")
+                        } else {
+                            format!("请输入 {min}–{max} 之间的整数。")
+                        }
+                    })
+                    .text_size(zoom.size(13.0))
+                    .text_color(move || theme().muted_foreground),
+                )
+                .child(results)
+        }
+    };
+    let enter = motion().entering(MotionPreset::FadeIn.spec().timing(|mut timing| {
+        timing.duration_ms = duration();
+        timing
+    }));
+    view()
+        .test_id("assistant-native-card")
+        .bind_motion(&enter)
+        .gap(zoom.size(8.0))
+        .p(zoom.size(12.0))
+        .bg(move || theme().muted)
+        .rounded(move || px(theme().radius.0 * zoom.factor()))
+        .child(
+            text(title)
+                .text_size(zoom.size(14.0))
+                .font_weight(FontWeight::SEMIBOLD),
+        )
+        .child(content)
 }
 
 fn generated_image(

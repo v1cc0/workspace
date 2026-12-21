@@ -260,10 +260,17 @@ async fn send(request: RequestBuilder) -> Result<reqwest::Response, &'static str
     }
 }
 
-async fn respond(permit: Permit, Json(input): Json<Chat>) -> ApiResult<impl IntoResponse> {
+async fn respond(
+    permit: Permit,
+    headers: axum::http::HeaderMap,
+    Json(input): Json<Chat>,
+) -> ApiResult<impl IntoResponse> {
     let providers = &permit.providers;
     let (provider, effort) = providers.assistant.as_ref().ok_or(DISABLED)?;
-    let payload = chat_payload(input, &provider.model, effort.as_deref())?;
+    let native_cards = headers
+        .get("x-workspace-assistant-ui")
+        .is_some_and(|version| version == "1");
+    let payload = chat_payload(input, &provider.model, effort.as_deref(), native_cards)?;
     let request = provider
         .post(&providers.http, "responses")?
         .header("accept", "text/event-stream")
@@ -364,7 +371,18 @@ fn attachment(encoded: &str, magic: &[u8], limit: usize) -> ApiResult<Vec<u8>> {
     Ok(bytes)
 }
 
-fn chat_payload(chat: Chat, model: &str, effort: Option<&str>) -> ApiResult<Value> {
+const NATIVE_CARD_INSTRUCTIONS: &str = r#"
+Give a useful Markdown answer first. Include one optional native card only if it helps compare choices or adjust quantities. Omit the card when using a tool. End with this block without backticks, placing each tag on its own line:
+<workspace-ui version="1">
+Use one JSON object. For comparison, use {"type":"comparison","title":"Comparison","items":[{"label":"Option A","detail":"Why A"},{"label":"Option B","detail":"Why B"}]} (two to four items). For quantities, use {"type":"quantity","title":"Shopping quantities","label":"Servings","base":4,"min":1,"max":12,"items":[{"label":"Flour","amount":200,"unit":"g"}]} (one to 24 items, amounts for the base count, 1 ≤ min ≤ base ≤ max ≤ 1000). Use short plain text and data only.
+</workspace-ui>"#;
+
+fn chat_payload(
+    chat: Chat,
+    model: &str,
+    effort: Option<&str>,
+    native_cards: bool,
+) -> ApiResult<Value> {
     let Some(last) = chat.messages.last() else {
         return Err(INVALID);
     };
@@ -380,6 +398,7 @@ fn chat_payload(chat: Chat, model: &str, effort: Option<&str>) -> ApiResult<Valu
     {
         return Err(INVALID);
     }
+    let allow_card = native_cards && chat.pdf.is_none() && last.png.is_none();
     let (input, instructions, tools) = if let Some(pdf) = chat.pdf {
         if chat.tab != Tab::Notes
             || chat.messages.len() != 1
@@ -418,6 +437,12 @@ fn chat_payload(chat: Chat, model: &str, effort: Option<&str>) -> ApiResult<Valu
         (input, instructions(chat.tab), tools(chat.tab))
     };
     let mut body = json!({"model":model,"instructions":instructions,"input":input,"tools":tools,"parallel_tool_calls":false,"stream":true,"store":false,"max_output_tokens":4096});
+    if allow_card {
+        body["instructions"] = json!(format!(
+            "{instructions}
+{NATIVE_CARD_INSTRUCTIONS}"
+        ));
+    }
     if let Some(effort) = effort {
         body["reasoning"] = json!({"effort":effort});
     }
@@ -496,6 +521,38 @@ mod tests {
     const TOKEN: &str = "workspace_session_fixture_token_aaaaaaaaaaa";
     const OTHER: &str = "workspace_session_fixture_token_bbbbbbbbbbb";
     const EXPIRED: &str = "workspace_session_fixture_token_ccccccccccc";
+
+    #[test]
+    fn native_cards_are_opt_in_and_excluded_from_pdf_requests() {
+        let chat = || {
+            serde_json::from_value::<Chat>(json!({
+                "tab":"notes", "messages":[{"role":"user","text":"compare"}]
+            }))
+            .unwrap()
+        };
+        for enabled in [false, true] {
+            let payload = chat_payload(chat(), "text-model", None, enabled).unwrap();
+            assert_eq!(
+                payload["instructions"]
+                    .as_str()
+                    .unwrap()
+                    .contains("<workspace-ui"),
+                enabled
+            );
+        }
+        let mut pdf = chat();
+        pdf.pdf = Some(wire::Pdf {
+            name: "fixture.pdf".into(),
+            base64: STANDARD.encode(b"%PDF-fixture"),
+        });
+        let payload = chat_payload(pdf, "text-model", None, true).unwrap();
+        assert!(
+            !payload["instructions"]
+                .as_str()
+                .unwrap()
+                .contains("<workspace-ui")
+        );
+    }
 
     #[test]
     fn rejects_invalid_rpm() {

@@ -8,7 +8,7 @@ use nsh_core::{
 use super::{Composer, History};
 use crate::{
     account::Account,
-    assistant::{self, Action, GeneratedImage, ImageRatio, Message, Tab},
+    assistant::{self, Action, AssistantUi, GeneratedImage, ImageRatio, Message, Tab},
     local_db::{self, Conversation},
     session::{Error, network},
     ui::notes::NoteAssistant,
@@ -35,6 +35,7 @@ pub(super) struct TurnContent {
     prompt_image: Option<GeneratedImage>,
     pub(super) image: Option<GeneratedImage>,
     pub(super) applied: Option<&'static str>,
+    pub(super) ui: Option<AssistantUi>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -45,6 +46,8 @@ struct TurnText<T> {
     // Preserve the marker so archived page-sharing turns stay out of model context.
     shared_page: bool,
     pdf_name: Option<T>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ui: Option<AssistantUi>,
 }
 
 impl TurnContent {
@@ -55,6 +58,7 @@ impl TurnContent {
             tab: self.tab,
             shared_page: self.shared_page,
             pdf_name: self.pdf_name.as_deref(),
+            ui: self.ui.clone(),
         };
         Ok(Conversation {
             text: serde_json::to_string(&text).map_err(|_| Error::LocalNotes)?,
@@ -85,6 +89,7 @@ impl Turn {
                 prompt_image: decode(turn.prompt_png)?,
                 image: decode(turn.reply_png)?,
                 applied: None,
+                ui: text.ui.and_then(AssistantUi::validate),
             },
             // Old proposals are not valid for the current note.
             proposal: None,
@@ -95,6 +100,9 @@ impl Turn {
 fn finish_turn(turns: &mut [Turn], status: Option<&'static str>) -> Option<&'static str> {
     if let Some(turn) = turns.last_mut() {
         turn.content.status = status;
+        if status.is_some() {
+            turn.content.ui = None;
+        }
         Some(status.unwrap_or("回复已完成"))
     } else {
         status
@@ -128,6 +136,7 @@ fn restored_turn_keeps_content_without_replaying_actions() {
             prompt_image: Some(image.clone()),
             image: Some(image.clone()),
             applied: None,
+            ui: None,
         },
         proposal: Some((Action::RenderNote {}, (0, 0))),
     };
@@ -154,6 +163,24 @@ fn restored_turn_keeps_content_without_replaying_actions() {
     assert!(restored.content.image.as_ref() == Some(&image));
     assert!(turn.proposal.is_some());
     assert!(restored.proposal.is_none());
+}
+
+#[test]
+fn cards_restore_only_if_valid_and_stop_keeps_the_text() {
+    let mut turn = Turn::from_archive(Conversation {
+        text: r#"{"prompt":"compare","reply":"A or B","tab":"Notes","shared_page":false,"pdf_name":null,"ui":{"type":"comparison","title":"Options","items":[{"label":"A","detail":"Fast"},{"label":"B","detail":"Cheap"}]}}"#.into(),
+        prompt_png: None,
+        reply_png: None,
+    }).unwrap();
+    assert!(turn.content.ui.is_some());
+    let mut invalid = turn.content.archive().unwrap();
+    invalid.text = invalid.text.replace("Options", "");
+    let restored = Turn::from_archive(invalid).unwrap();
+    assert!(restored.content.ui.is_none());
+    assert_eq!(restored.content.reply.as_str(), "A or B");
+    finish_turn(std::slice::from_mut(&mut turn), Some("stopped"));
+    assert!(turn.content.ui.is_none());
+    assert_eq!(turn.content.reply.as_str(), "A or B");
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -194,6 +221,7 @@ fn context_history_keeps_latest_eligible_turns_in_order() {
         prompt_image: None,
         image: None,
         applied: None,
+        ui: None,
     };
     let excluded = TurnContent {
         prompt: "excluded question".into(),
@@ -440,6 +468,7 @@ impl Requests {
                     image: None,
                     prompt_image: prompt_image.clone(),
                     applied: None,
+                    ui: None,
                 },
                 proposal: None,
             })
@@ -518,6 +547,7 @@ impl Requests {
             }
             let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(32);
             let is_pdf = attachment.is_some();
+            let cards = !is_pdf && prompt_image.is_none();
             let network = network(async move {
                 let mut messages = Vec::with_capacity(history.len() * 2 + 1);
                 for (question, reply) in &history {
@@ -551,7 +581,13 @@ impl Requests {
                     }
                     turns.update(|turns| {
                         if let Some(turn) = turns.last_mut() {
-                            turn.content.reply = Arc::<str>::from(reply.as_str()).into();
+                            if cards {
+                                let parsed = assistant::parse_reply(&reply);
+                                turn.content.reply = parsed.markdown.into();
+                                turn.content.ui = parsed.ui;
+                            } else {
+                                turn.content.reply = Arc::<str>::from(reply.as_str()).into();
+                            }
                             turn.content.status = None;
                         }
                     });
@@ -585,7 +621,10 @@ impl Requests {
                             Action::WriteNote { replace, .. } => replace,
                             _ => false,
                         };
-                        turns.update(|turns| turns[index].proposal = Some((action, target)));
+                        turns.update(|turns| {
+                            turns[index].content.ui = None;
+                            turns[index].proposal = Some((action, target));
+                        });
                         if !needs_confirmation && self.active_tab() == tab {
                             self.apply(index);
                         }

@@ -90,6 +90,164 @@ pub(crate) enum Error {
     Rejected,
 }
 
+const UI_BLOCK_START: &str = "<workspace-ui version=\"1\">";
+const UI_BLOCK_END: &str = "</workspace-ui>";
+const UI_BLOCK_LIMIT: usize = 16 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum AssistantUi {
+    Comparison {
+        title: String,
+        items: Vec<ComparisonItem>,
+    },
+    Quantity {
+        title: String,
+        label: String,
+        base: u32,
+        min: u32,
+        max: u32,
+        items: Vec<QuantityItem>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ComparisonItem {
+    pub label: String,
+    pub detail: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct QuantityItem {
+    pub label: String,
+    pub amount: f64,
+    pub unit: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ParsedReply {
+    pub markdown: String,
+    pub ui: Option<AssistantUi>,
+}
+
+impl AssistantUi {
+    fn valid_text(value: &str, max: usize) -> bool {
+        !value.trim().is_empty() && value.chars().count() <= max && !value.contains('\0')
+    }
+
+    pub(crate) fn validate(self) -> Option<Self> {
+        let valid = match &self {
+            Self::Comparison { title, items } => {
+                Self::valid_text(title, 120)
+                    && (2..=4).contains(&items.len())
+                    && items.iter().all(|item| {
+                        Self::valid_text(&item.label, 80) && Self::valid_text(&item.detail, 800)
+                    })
+            }
+            Self::Quantity {
+                title,
+                label,
+                base,
+                min,
+                max,
+                items,
+            } => {
+                Self::valid_text(title, 120)
+                    && Self::valid_text(label, 40)
+                    && (1..=1000).contains(base)
+                    && (1..=*base).contains(min)
+                    && (*base..=1000).contains(max)
+                    && (1..=24).contains(&items.len())
+                    && items.iter().all(|item| {
+                        Self::valid_text(&item.label, 80)
+                            && Self::valid_text(&item.unit, 24)
+                            && item.amount.is_finite()
+                            && (0.0..=1_000_000_000.0).contains(&item.amount)
+                    })
+            }
+        };
+        valid.then_some(self)
+    }
+}
+
+pub(crate) fn parse_reply(input: &str) -> ParsedReply {
+    let mut markdown = String::with_capacity(input.len());
+    let mut fence = None;
+    let mut block = None;
+    let mut found = false;
+    let mut invalid = false;
+    let mut ui = None;
+    let mut offset = 0;
+    for line in input.split_inclusive('\n') {
+        let trimmed = line.trim();
+        let end = offset + line.len();
+        let opening = trimmed.starts_with("<workspace-ui ") && trimmed.ends_with('>');
+        if let Some((start, version_ok)) = block {
+            if trimmed == UI_BLOCK_END {
+                let body = &input[start..offset];
+                if !invalid && version_ok && body.len() <= UI_BLOCK_LIMIT {
+                    ui = serde_json::from_str::<AssistantUi>(body)
+                        .ok()
+                        .and_then(AssistantUi::validate);
+                }
+                block = None;
+            } else if opening {
+                invalid = true;
+            }
+        } else if fence.is_none() && opening {
+            invalid |= found;
+            found = true;
+            block = Some((end, trimmed == UI_BLOCK_START));
+        } else if fence.is_none()
+            && end == input.len()
+            && !line.ends_with('\n')
+            && trimmed.starts_with("<work")
+            && UI_BLOCK_START.starts_with(trimmed)
+        {
+            invalid = true;
+        } else {
+            if let Some(delimiter @ (b'`' | b'~')) = trimmed.as_bytes().first().copied() {
+                let run = trimmed
+                    .bytes()
+                    .take_while(|&byte| byte == delimiter)
+                    .count();
+                match fence {
+                    None if run >= 3 => fence = Some((delimiter, run)),
+                    Some((kind, length))
+                        if kind == delimiter && run >= length && trimmed.len() == run =>
+                    {
+                        fence = None
+                    }
+                    _ => {}
+                }
+            }
+            markdown.push_str(line);
+        }
+        offset = end;
+    }
+    if invalid || block.is_some() {
+        ui = None;
+    }
+    ParsedReply { markdown, ui }
+}
+
+pub(crate) fn scale_quantity(amount: f64, quantity: u32, base: u32) -> Option<f64> {
+    (base > 0 && amount.is_finite() && quantity > 0)
+        .then(|| amount * f64::from(quantity) / f64::from(base))
+        .filter(|value| value.is_finite())
+}
+
+pub(crate) fn format_quantity(value: f64) -> String {
+    if (value - value.round()).abs() < 0.000_001 {
+        format!("{value:.0}")
+    } else {
+        let text = format!("{value:.3}");
+        text.trim_end_matches('0').trim_end_matches('.').to_owned()
+    }
+}
+
 impl Error {
     fn upstream(code: &str) -> Self {
         match code {
@@ -324,13 +482,17 @@ pub(crate) async fn stream(
         page_text: None,
         pdf: pdf.map(Pdf::input),
     };
-    let events = events(
-        api.model_request(wire::RESPOND_PATH, token)
-            .map_err(|_| Error::InvalidResponse)?
-            .json(&request),
-        4 * 1024 * 1024,
-    )
-    .await?;
+    let mut request_builder = api
+        .model_request(wire::RESPOND_PATH, token)
+        .map_err(|_| Error::InvalidResponse)?;
+    if pdf.is_none()
+        && history
+            .last()
+            .is_some_and(|message| message.image.is_none())
+    {
+        request_builder = request_builder.header("x-workspace-assistant-ui", "1");
+    }
+    let events = events(request_builder.json(&request), 4 * 1024 * 1024).await?;
     futures_util::pin_mut!(events);
     let mut has_text = false;
     while let Some(event) = events.next().await {
@@ -460,6 +622,59 @@ async fn events(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_cards_only_after_a_complete_single_block() {
+        let reply = "说明\n<workspace-ui version=\"1\">\n{\"type\":\"quantity\",\"title\":\"配方\",\"label\":\"份数\",\"base\":2,\"min\":1,\"max\":8,\"items\":[{\"label\":\"面粉\",\"amount\":100,\"unit\":\"g\"}]}\n</workspace-ui>\n";
+        let parsed = parse_reply(reply);
+        assert!(matches!(parsed.ui, Some(AssistantUi::Quantity { .. })));
+        assert_eq!(parsed.markdown, "说明\n");
+        assert_eq!(scale_quantity(100.0, 3, 2), Some(150.0));
+        assert_eq!(format_quantity(1.25), "1.25");
+    }
+
+    #[test]
+    fn fenced_markers_and_partial_blocks_stay_readable() {
+        let fenced = "```text\n<workspace-ui version=\"1\">\n{bad}\n</workspace-ui>\n```";
+        assert_eq!(parse_reply(fenced).markdown, fenced);
+        let partial = "前文\n<workspace-ui version=\"1\">\n{\"type\":\"quantity\"}";
+        assert_eq!(parse_reply(partial).markdown, "前文\n");
+        assert!(parse_reply(partial).ui.is_none());
+    }
+
+    #[test]
+    fn invalid_extra_block_is_removed_without_rendering_json() {
+        let reply = "前\n<workspace-ui version=\"1\">\n{}\n</workspace-ui>\n后\n<workspace-ui version=\"1\">\n{\"secret\":true}\n</workspace-ui>\n";
+        let parsed = parse_reply(reply);
+        assert!(parsed.ui.is_none());
+        assert_eq!(parsed.markdown, "前\n后\n");
+    }
+
+    #[test]
+    fn comparison_waits_for_complete_data_and_rejects_unknown_or_oversized_blocks() {
+        let explanation = "## 对比\n两种选择。\n";
+        let json = r#"{"type":"comparison","title":"选择","items":[{"label":"甲","detail":"较便宜"},{"label":"乙","detail":"较轻"}]}"#;
+        let reply = format!("{explanation}{UI_BLOCK_START}\n{json}\n{UI_BLOCK_END}");
+        for (end, _) in reply
+            .char_indices()
+            .filter(|(end, _)| *end >= explanation.len())
+        {
+            assert!(parse_reply(&reply[..end]).ui.is_none());
+        }
+        let parsed = parse_reply(&reply);
+        assert_eq!(parsed.markdown, explanation);
+        assert!(matches!(parsed.ui, Some(AssistantUi::Comparison { .. })));
+        for block in [
+            reply.replace("version=\"1\"", "version=\"2\""),
+            reply.replace(json, &format!("{}{json}", " ".repeat(UI_BLOCK_LIMIT))),
+            reply.replace(json, "{bad}"),
+        ] {
+            let parsed = parse_reply(&block);
+            assert_eq!(parsed.markdown, explanation);
+            assert!(parsed.ui.is_none());
+        }
+        assert_eq!(parse_reply(explanation).markdown, explanation);
+    }
 
     #[test]
     fn image_ratios_match_the_requested_dimensions() {
