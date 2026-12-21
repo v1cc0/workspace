@@ -203,6 +203,57 @@ fn servo_navigation_observes_the_real_final_top_level_response() {
         assert_eq!(count(final_path), 1, "{final_path}");
     }
 
+    for (target, final_path, missing_document) in [
+        ("/missing.mdx", "/missing.mdx", true),
+        ("/gone.md", "/gone.md", true),
+        ("/missing.MARKDOWN", "/missing-redirect-target", true),
+        ("/missing-html", "/missing-html", false),
+        ("/missing-svg", "/missing-svg", false),
+        ("/missing-markdown", "/missing-markdown", false),
+        ("/unavailable.mdx", "/unavailable.mdx", false),
+        ("/missing-attachment.md", "/missing-attachment.md", false),
+    ] {
+        let previous_rejections = rejected.borrow().len();
+        root.load(format!("{origin}{target}").parse().unwrap());
+        spin(&mut |docs, starts| {
+            assert_eq!(docs.len(), 2);
+            if root.load_status() != LoadStatus::Complete
+                || !root
+                    .url()
+                    .is_some_and(|current| current.path() == final_path)
+            {
+                return false;
+            }
+            let rejected = rejected.borrow();
+            if missing_document {
+                assert!(
+                    !web_pages
+                        .borrow()
+                        .iter()
+                        .any(|(_, _, url)| url == &format!("{origin}{final_path}"))
+                );
+                let Some(rejection) = rejected.get(previous_rejections) else {
+                    return false;
+                };
+                assert_eq!(rejected.len(), previous_rejections + 1);
+                assert_eq!(
+                    *rejection,
+                    (
+                        root.id(),
+                        *starts.last().unwrap(),
+                        format!("{origin}{final_path}"),
+                        Rejection::Failed
+                    )
+                );
+            } else {
+                assert_eq!(rejected.len(), previous_rejections, "{target}");
+            }
+            true
+        });
+        assert_eq!(count(target), 1, "{target}");
+        assert_eq!(count(final_path), 1, "{final_path}");
+    }
+
     root.load(format!("{origin}/direct.MARKDOWN#here").parse().unwrap());
     spin(&mut |docs, _| {
         docs.len() == 3
@@ -529,6 +580,59 @@ fn helper_presents_auxiliaries_and_only_goes_back_for_the_current_document() {
         &mut |event, _, _| matches!(event, Event::Location { url, forward: true, .. } if url == format!("{origin}/slow.html")),
     );
 
+    send(Command::DocumentEpoch { epoch: 26 });
+    send(Command::Navigate {
+        url: format!("{origin}/nested-a.html"),
+    });
+    let mut ready = false;
+    wait("nested HTML opener", &mut |event, color, _| {
+        ready |= matches!(event, Event::Location { url, .. } if url == format!("{origin}/nested-a.html"));
+        ready && color == [0, 0, 255, 255]
+    });
+    click(&mut send, 20.0);
+    let nested = document("/nested-b.mdx");
+    // The preview is retained outside Servo while it opens a child page. Its Back must
+    // skip both the child and the retained Markdown entry instead of loading Markdown again.
+    send(Command::DocumentLinkEpoch {
+        epoch: 27,
+        opener: nested,
+    });
+    send(Command::Navigate {
+        url: format!("{origin}/new.html"),
+    });
+    let mut parked = None;
+    wait(
+        "child of retained preview",
+        &mut |event, _, _| match event {
+            Event::DocumentLinkEpoch {
+                epoch: 27,
+                position,
+            } => {
+                parked = position;
+                false
+            }
+            Event::Location { url, position, .. } if url == format!("{origin}/new.html") => {
+                let opener = parked.expect("committed preview position before child navigation");
+                assert_eq!(position.view, opener.view);
+                assert_eq!(position.index, opener.index + 1);
+                true
+            }
+            _ => false,
+        },
+    );
+    send(Command::DocumentBack { navigation: nested });
+    wait(
+        "retained preview Back skips Markdown and restores its exact predecessor",
+        &mut |event, _, _| match event {
+            Event::Document(_) => panic!("Back re-opened a document instead of its predecessor"),
+            Event::Location { url, position, .. } if url == format!("{origin}/nested-a.html") => {
+                assert_eq!(position.index + 1, parked.unwrap().index);
+                true
+            }
+            _ => false,
+        },
+    );
+
     drop(input);
     assert!(child.wait().unwrap().success());
     let counts = counts.lock().unwrap();
@@ -541,6 +645,7 @@ fn helper_presents_auxiliaries_and_only_goes_back_for_the_current_document() {
         "/empty.md",
         "/empty.mdx",
         "/slow.mdx",
+        "/nested-b.mdx",
     ] {
         assert_eq!(counts.get(path), Some(&1), "{path}");
     }
@@ -621,9 +726,13 @@ fn respond(
             body = br"<!doctype html><head><meta charset=utf-8><style>body{margin:0;background:lime}a{display:block;height:40px}</style></head><body><a href='/slow.mdx'>Markdown</a>".to_vec();
             extra = usize::from(hit == 1);
         }
-        "/aux.mdx" | "/same.mdx" | "/direct.MARKDOWN" | "/race.md" | "/slow.mdx" => {
-            headers = "Content-Type: text/plain\r\n"
+        "/nested-a.html" => {
+            cache_control = "max-age=600";
+            headers = "Content-Type: text/html\r\n";
+            body = br"<!doctype html><style>body{margin:0;background:blue}a{display:block;height:40px;color:white}</style><a href='/nested-b.mdx'>Markdown</a>".to_vec();
         }
+        "/aux.mdx" | "/same.mdx" | "/direct.MARKDOWN" | "/race.md" | "/slow.mdx"
+        | "/nested-b.mdx" => headers = "Content-Type: text/plain\r\n",
         "/jump.MD?entry=1" => {
             status = "302 Found";
             headers = "Location: /read?q=1#title\r\nContent-Type: text/markdown\r\n";
@@ -647,6 +756,30 @@ fn respond(
         "/redirect-unsupported.md" => {
             status = "302 Found";
             headers = "Location: /unsupported\r\n";
+        }
+        "/missing.MARKDOWN" => {
+            status = "302 Found";
+            headers = "Location: /missing-redirect-target\r\n";
+        }
+        "/missing.mdx" | "/missing-redirect-target" | "/missing-html" => {
+            status = "404 Not Found";
+            headers = "Content-Type: text/html\r\n";
+            body = b"<!doctype html><p>Not found</p>".to_vec();
+        }
+        "/missing-svg" => {
+            status = "404 Not Found";
+            // Servo renders standalone SVG through its image document. Allow reuse for
+            // that subresource so the count below checks only one network request.
+            headers = "Content-Type: image/svg+xml\r\n";
+            cache_control = "max-age=60";
+            body = br"<svg xmlns='http://www.w3.org/2000/svg'/>".to_vec();
+        }
+        "/missing-markdown" => status = "404 Not Found",
+        "/gone.md" => status = "410 Gone",
+        "/unavailable.mdx" => status = "503 Service Unavailable",
+        "/missing-attachment.md" => {
+            status = "404 Not Found";
+            headers = "Content-Type: text/markdown\r\nContent-Disposition: attachment\r\n";
         }
         "/partial.md" => status = "206 Partial Content",
         "/redirect-data.md" => {

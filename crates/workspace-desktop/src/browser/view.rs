@@ -61,7 +61,13 @@ pub(crate) fn browser_view(
         }
     });
     let address = signal(String::new());
-    let navigation = signal((String::new(), 0_u64, Route::Cloud(0), None::<u64>));
+    let navigation = signal((
+        String::new(),
+        0_u64,
+        Route::Cloud(0),
+        None::<u64>,
+        None::<NavigationId>,
+    ));
     let loaded_url = stored(None::<String>);
     let page = signal(PageStatus::Idle);
     let local = signal(false);
@@ -90,13 +96,13 @@ pub(crate) fn browser_view(
     });
     let reset = move || {
         documents.remote_back.set(None);
-        documents.clear_browser_origin();
+        documents.clear_browser_origins();
         history.set((None, false, false));
         back.set(0);
         forward.set(0);
         reload.set(0);
         loaded_url.replace(None);
-        navigation.set((String::new(), 0, Route::Cloud(0), None));
+        navigation.set((String::new(), 0, Route::Cloud(0), None, None));
         page.set(PageStatus::Idle);
     };
     set_interval(std::time::Duration::from_secs(1), move || {
@@ -151,7 +157,7 @@ pub(crate) fn browser_view(
         }
     });
 
-    let navigate_url = move |url: Url, request: Option<u64>| {
+    let navigate_url = move |url: Url, request: Option<u64>, opener: Option<NavigationId>| {
         let route = if local.get_untracked() {
             Route::Local
         } else {
@@ -168,14 +174,15 @@ pub(crate) fn browser_view(
             loaded_url.replace(None);
             history.update(|state| state.0 = None);
             page.set(PageStatus::Loading);
-            navigation.update(|entry| *entry = (url, entry.1.wrapping_add(1), route, request));
+            navigation
+                .update(|entry| *entry = (url, entry.1.wrapping_add(1), route, request, opener));
         });
     };
     let navigate = move |value: &str| {
         documents.clear_remote_origin();
         documents.error.set(None);
         if let Some(url) = address_url(value) {
-            navigate_url(url, None);
+            navigate_url(url, None, None);
         } else {
             page.set(PageStatus::Failed(Diagnostic::new(
                 "网址格式无效",
@@ -185,9 +192,9 @@ pub(crate) fn browser_view(
         }
     };
     effect(move || {
-        let (request, url) = documents.remote_request.get();
+        let (request, url, opener) = documents.remote_request.get();
         if let Some(url) = url {
-            untracked(|| navigate_url(url, Some(request)));
+            untracked(|| navigate_url(url, Some(request), opener));
         }
     });
 
@@ -345,11 +352,11 @@ pub(crate) fn browser_view(
                             })
                         })
                         .prop("src", move || {
-                            let (url, revision, route, request) = navigation.get();
+                            let (url, revision, route, request, opener) = navigation.get();
                             if url.is_empty() {
                                 return JsonValue::Null;
                             }
-                            serde_json::json!([url, revision, route, request])
+                            serde_json::json!([url, revision, route, request, opener])
                         })
                         .prop("zoom", move || JsonValue::from(f64::from(zoom.factor())))
                         .prop("back", move || JsonValue::from(back.get()))
@@ -412,6 +419,11 @@ pub(crate) fn browser_view(
                                         documents.confirm_browser_origin(request, position);
                                     }
                                 }
+                                "browserViewClosed" => {
+                                    if let Some(view) = event.data.as_u64() {
+                                        documents.close_browser_view(view);
+                                    }
+                                }
                                 "remoteOriginClosed" => {
                                     if let Some(request) = event.data.as_u64() {
                                         documents.close_remote_origin(request);
@@ -445,7 +457,7 @@ pub(crate) fn browser_view(
                                 }
                                 "error" => {
                                     clear_context();
-                                    documents.clear_browser_origin();
+                                    documents.clear_browser_origins();
                                     if documents.has_remote_origin() {
                                         page.set(PageStatus::Idle);
                                         documents.remote_error(

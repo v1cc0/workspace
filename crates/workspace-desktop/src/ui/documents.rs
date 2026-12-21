@@ -7,7 +7,7 @@ use nsh_core::{
 };
 use url::Url;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
-use workspace_protocol::servo::{HistoryPosition, NavigationId};
+use workspace_protocol::servo::{HistoryPosition, MAX_DOCUMENT_HISTORY, NavigationId};
 use workspace_protocol::{
     NoteFormat,
     servo::{is_web_url, normalize_url},
@@ -115,11 +115,11 @@ pub(crate) struct Documents {
     pub preview: Signal<Option<Arc<ReadOnlyDocument>>>,
     pub error: Signal<Option<Diagnostic>>,
     #[cfg(any(target_os = "linux", target_os = "windows"))]
-    pub remote_request: Signal<(u64, Option<Url>)>,
+    pub remote_request: Signal<(u64, Option<Url>, Option<NavigationId>)>,
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     remote_origin: Stored<Option<(u64, Origin)>>,
     #[cfg(any(target_os = "linux", target_os = "windows"))]
-    browser_origin: Signal<Option<(HistoryPosition, Origin)>>,
+    browser_origins: Signal<Vec<(HistoryPosition, Origin)>>,
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     pub remote_back: Signal<Option<NavigationId>>,
 }
@@ -137,11 +137,11 @@ impl Documents {
             preview: signal(None),
             error: signal(None),
             #[cfg(any(target_os = "linux", target_os = "windows"))]
-            remote_request: signal((0, None)),
+            remote_request: signal((0, None, None)),
             #[cfg(any(target_os = "linux", target_os = "windows"))]
             remote_origin: stored(None),
             #[cfg(any(target_os = "linux", target_os = "windows"))]
-            browser_origin: signal(None),
+            browser_origins: signal(Vec::new()),
             #[cfg(any(target_os = "linux", target_os = "windows"))]
             remote_back: signal(None),
         }
@@ -343,10 +343,22 @@ impl Documents {
             let request = self
                 .remote_request
                 .with_untracked(|entry| entry.0.wrapping_add(1));
+            let mut preview = (!origin.browser)
+                .then(|| origin.preview.as_deref())
+                .flatten();
+            let opener = loop {
+                match preview {
+                    Some(document) if document.browser_back.is_none() => {
+                        preview = document.origin.preview.as_deref();
+                    }
+                    Some(document) => break document.browser_back,
+                    None => break None,
+                }
+            };
             self.remote_origin.replace(Some((request, origin)));
             batch(|| {
                 self.browser.set(true);
-                self.remote_request.set((request, Some(url)));
+                self.remote_request.set((request, Some(url), opener));
             });
         }
         #[cfg(not(any(target_os = "linux", target_os = "windows")))]
@@ -385,44 +397,54 @@ impl Documents {
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     pub fn confirm_browser_origin(self, request: u64, position: HistoryPosition) {
         if let Some(origin) = self.take_remote_origin(request) {
-            self.browser_origin.set(Some((position, origin)));
+            self.browser_origins.update(|origins| {
+                origins.retain(|(at, _)| at.view != position.view || at.index < position.index);
+                if origins.len() == MAX_DOCUMENT_HISTORY {
+                    origins.remove(0);
+                }
+                origins.push((position, origin));
+            });
         }
     }
 
     #[cfg(any(target_os = "linux", target_os = "windows"))]
-    pub fn clear_browser_origin(self) {
-        self.browser_origin.set(None);
+    pub fn clear_browser_origins(self) {
+        self.browser_origins.set(Vec::new());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    pub fn close_browser_view(self, view: u64) {
+        self.browser_origins
+            .update(|origins| origins.retain(|(at, _)| at.view != view));
     }
 
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     pub fn visit_browser_history(self, current: HistoryPosition, replaced: bool) {
-        // Moving before or replacing the opener can reuse its history index.
-        if self.browser_origin.with_untracked(|origin| {
-            origin.as_ref().is_some_and(|(position, _)| {
-                position.view == current.view
-                    && (position.index > current.index || (*position == current && replaced))
-            })
-        }) {
-            self.clear_browser_origin();
-        }
+        // Moving before or replacing an opener can reuse its history index.
+        self.browser_origins.update(|origins| {
+            origins.retain(|(at, _)| {
+                at.view != current.view || at.index < current.index || (*at == current && !replaced)
+            });
+        });
     }
 
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     pub fn browser_can_return(self, current: Option<HistoryPosition>) -> bool {
-        self.browser_origin
-            .with(|origin| origin.as_ref().is_some_and(|(at, _)| Some(*at) == current))
+        self.browser_origins
+            .with(|origins| origins.iter().any(|(at, _)| Some(*at) == current))
     }
 
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     pub fn back_from_browser(self, current: Option<HistoryPosition>) -> bool {
-        let Some((_, origin)) = self
-            .browser_origin
-            .get_untracked()
-            .filter(|(at, _)| Some(*at) == current)
-        else {
+        let mut origin = None;
+        self.browser_origins.update(|origins| {
+            if let Some(index) = origins.iter().position(|(at, _)| Some(*at) == current) {
+                origin = Some(origins.remove(index).1);
+            }
+        });
+        let Some(origin) = origin else {
             return false;
         };
-        self.clear_browser_origin();
         self.clear_remote_origin();
         self.error.set(None);
         self.restore(&origin);

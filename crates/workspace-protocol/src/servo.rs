@@ -3,6 +3,8 @@ use std::io::{self, BufRead, Read, Write};
 
 use crate::{NOTE_MARKDOWN_LIMIT, NoteFormat};
 
+pub const MAX_DOCUMENT_HISTORY: usize = 16;
+
 pub const MAX_COMMAND_BYTES: u64 = 64 * 1024;
 pub const MAX_CONTEXT_PNG_BASE64: usize = 60 * 1024;
 pub const MAX_CONTEXT_PNG_EDGE: u32 = 320;
@@ -43,6 +45,10 @@ pub enum Command {
     Resize(Viewport),
     DocumentEpoch {
         epoch: u64,
+    },
+    DocumentLinkEpoch {
+        epoch: u64,
+        opener: NavigationId,
     },
     Navigate {
         url: String,
@@ -159,6 +165,10 @@ pub enum Event {
     Frame(Viewport),
     DocumentEpoch {
         epoch: u64,
+    },
+    DocumentLinkEpoch {
+        epoch: u64,
+        position: Option<HistoryPosition>,
     },
     NavigationStarted {
         navigation: NavigationId,

@@ -77,8 +77,8 @@ fn document_events_reject_old_epochs_pipelines_and_closed_views() {
     docs.start(opener);
     assert!(docs.finish(opener, "document", "old".into()));
 
-    let old_epoch = docs.advance(None);
-    let epoch = docs.advance(None);
+    let old_epoch = docs.advance(None, None);
+    let epoch = docs.advance(None, None);
     docs.acknowledge(old_epoch);
     docs.start(opener);
     assert!(!docs.finish(opener, "document", "old".into()));
@@ -105,7 +105,7 @@ fn document_events_reject_old_epochs_pipelines_and_closed_views() {
 
     assert!(docs.finish(auxiliary, "document", "aux".into()));
     docs.take_outcome();
-    docs.advance(None);
+    docs.advance(None, None);
     assert!(!docs.take_delivered(auxiliary));
 }
 
@@ -120,7 +120,7 @@ fn confirmed_linked_page_keeps_its_request_at_the_committed_history_position() {
     let auxiliary = wire::HistoryPosition { view: 2, index: 0 };
     for location_first in [true, false] {
         let mut docs = DocumentEvents::default();
-        let epoch = docs.advance(Some(21));
+        let epoch = docs.advance(Some(21), None);
         assert_eq!(docs.locate(position, url), None);
         assert_eq!(docs.web_page(opener, url.into()), None);
         docs.acknowledge(epoch);
@@ -150,7 +150,7 @@ fn linked_page_uses_its_history_entry_when_the_same_url_is_pushed_again() {
     let linked = wire::HistoryPosition { view: 1, index: 1 };
     let duplicate = wire::HistoryPosition { view: 1, index: 2 };
     assert_eq!(docs.locate(previous, url), None);
-    let epoch = docs.advance(Some(21));
+    let epoch = docs.advance(Some(21), None);
     docs.acknowledge(epoch);
     assert_eq!(docs.start(navigation), None);
     assert_eq!(docs.locate(linked, url), None);
@@ -169,7 +169,7 @@ fn linked_page_keeps_its_initial_url_when_the_same_entry_is_replaced() {
     let replaced_url = "https://example.test/index.html?ready";
     for (response_url, expected) in [(url, Some((21, position))), (replaced_url, None)] {
         let mut docs = DocumentEvents::default();
-        let epoch = docs.advance(Some(21));
+        let epoch = docs.advance(Some(21), None);
         docs.acknowledge(epoch);
         assert_eq!(docs.start(navigation), None);
         assert_eq!(docs.locate(position, url), None);
@@ -191,7 +191,7 @@ fn unrelated_navigation_does_not_inherit_a_waiting_link_request() {
     let position = wire::HistoryPosition { view: 1, index: 0 };
     let url = "https://example.test/guide";
     let mut docs = DocumentEvents::default();
-    let epoch = docs.advance(Some(21));
+    let epoch = docs.advance(Some(21), None);
     docs.acknowledge(epoch);
     assert_eq!(docs.start(opener), None);
     assert_eq!(docs.web_page(opener, url.into()), None);
@@ -214,7 +214,7 @@ fn directly_linked_document_or_rejection_keeps_its_request() {
     };
     let mut docs = DocumentEvents::default();
     for outcome in ["document", "documentError"] {
-        let epoch = docs.advance(Some(12));
+        let epoch = docs.advance(Some(12), None);
         assert_eq!(docs.start(document), None);
         assert!(!docs.finish(document, outcome, "stale".into()));
         docs.acknowledge(epoch);
@@ -225,6 +225,45 @@ fn directly_linked_document_or_rejection_keeps_its_request() {
             Some((outcome, "result".into(), Some(12)))
         );
     }
+}
+
+#[test]
+fn linked_preview_keeps_its_back_handle_across_a_new_epoch_and_child_page() {
+    let mut docs = DocumentEvents::default();
+    let a = wire::HistoryPosition { view: 1, index: 0 };
+    let b = wire::HistoryPosition { view: 1, index: 1 };
+    let c = wire::HistoryPosition { view: 1, index: 2 };
+    let markdown = wire::NavigationId {
+        view: 1,
+        pipeline: 3,
+    };
+    let child = wire::NavigationId {
+        view: 1,
+        pipeline: 4,
+    };
+    let foreign = wire::NavigationId {
+        view: 2,
+        ..markdown
+    };
+    let url = "https://example.test/";
+    docs.locate(a, url);
+    docs.start(markdown);
+    assert!(docs.finish(markdown, "document", "exact source".into()));
+    assert_eq!(
+        docs.take_outcome(),
+        Some(("document", "exact source".into(), None))
+    );
+    let epoch = docs.advance(Some(21), Some(markdown));
+    docs.start(foreign);
+    assert!(!docs.finish(foreign, "document", "stale epoch".into()));
+    docs.acknowledge_link(epoch, Some(b));
+    docs.start(child);
+    assert!(!docs.finish(markdown, "document", "stale pipeline".into()));
+    assert_eq!(docs.web_page(child, url.into()), None);
+    assert_eq!(docs.locate(c, url), Some((21, c)));
+    assert!(!docs.take_delivered(foreign));
+    assert!(docs.take_delivered(markdown));
+    assert!(!docs.take_delivered(markdown));
 }
 
 #[test]

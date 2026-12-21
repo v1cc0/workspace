@@ -113,13 +113,81 @@ struct ContextRequest {
 struct HistoryCursor {
     index: Option<usize>,
     started: bool,
+    replaced: bool,
+    document_openers: Vec<(NavigationId, usize)>,
 }
 
 impl HistoryCursor {
     fn commit(&mut self, index: usize) -> bool {
         let previous = self.index.replace(index);
-        std::mem::take(&mut self.started) && previous == Some(index)
+        self.replaced = std::mem::take(&mut self.started) && previous == Some(index);
+        self.document_openers
+            .retain(|(_, at)| *at < index || (*at == index && !self.replaced));
+        self.replaced
     }
+
+    fn park_document(&mut self, opener: NavigationId, live: bool) {
+        if let Some(index) = self
+            .document_openers
+            .iter()
+            .position(|(id, _)| *id == opener)
+        {
+            self.document_openers.truncate(index + 1);
+        } else if let Some(index) = self
+            .index
+            .filter(|index| live && *index > 0 && !self.replaced)
+        {
+            if self.document_openers.len() == wire::MAX_DOCUMENT_HISTORY {
+                self.document_openers.remove(0);
+            }
+            self.document_openers.push((opener, index));
+        }
+    }
+
+    fn take_document_back(&mut self, opener: NavigationId) -> Option<usize> {
+        let index = self
+            .document_openers
+            .iter()
+            .position(|(id, _)| *id == opener)?;
+        let (_, at) = self.document_openers[index];
+        self.document_openers.truncate(index);
+        let source = at.checked_sub(1)?;
+        self.index?.checked_sub(source).filter(|steps| *steps > 0)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn document_history_keeps_ancestors_but_rejects_replaced_indexes_and_foreign_ids() {
+    let mut cursor = HistoryCursor::default();
+    let b = NavigationId {
+        view: 1,
+        pipeline: 1,
+    };
+    let d = NavigationId {
+        view: 1,
+        pipeline: 2,
+    };
+    let foreign = NavigationId { view: 2, ..d };
+    cursor.commit(1);
+    cursor.park_document(b, true);
+    cursor.commit(2);
+    cursor.commit(3);
+    cursor.park_document(d, true);
+    cursor.commit(4);
+    assert_eq!(cursor.take_document_back(foreign), None);
+    assert_eq!(cursor.take_document_back(d), Some(2));
+    cursor.commit(2);
+    assert_eq!(cursor.take_document_back(b), Some(2));
+    assert_eq!(cursor.take_document_back(b), None);
+
+    cursor.commit(1);
+    cursor.park_document(b, true);
+    cursor.started = true;
+    assert!(cursor.commit(1));
+    cursor.park_document(foreign, false);
+    assert_eq!(cursor.take_document_back(b), None);
+    assert_eq!(cursor.take_document_back(foreign), None);
 }
 
 #[derive(Default)]
@@ -679,6 +747,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     while let Ok(command) = commands.recv() {
         match command {
+            Command::DocumentLinkEpoch { epoch, .. } => {
+                let mut output = io::stdout().lock();
+                wire::write_line(
+                    &mut output,
+                    &Event::DocumentLinkEpoch {
+                        epoch,
+                        position: None,
+                    },
+                )?;
+                output.flush()?;
+            }
             Command::DocumentEpoch { epoch } => {
                 let mut output = io::stdout().lock();
                 wire::write_line(&mut output, &Event::DocumentEpoch { epoch })?;
@@ -772,12 +851,17 @@ fn run(
     let mut dragging = false;
     let mut shown_document: Option<(NavigationId, Url)> = None;
     let mut document_back = None;
+    let mut deferred_epoch: Option<(Command, Instant)> = None;
     loop {
         let shown = || active_view(&webview, &delegate, &auxiliary);
         let mut processed = 0;
         let mut hover = None;
         for _ in 0..32 {
-            match commands.try_recv() {
+            let (next, deadline) = match deferred_epoch.take() {
+                Some((command, deadline)) => (Ok(command), deadline),
+                None => (commands.try_recv(), Instant::now() + Duration::from_secs(2)),
+            };
+            match next {
                 Ok(command) => {
                     processed += 1;
                     if !dragging && matches!(command, Command::MouseMove { .. }) {
@@ -790,26 +874,75 @@ fn run(
                     if let Command::MouseButton { down, .. } = command {
                         dragging = down;
                     }
-                    if let Command::DocumentEpoch { epoch } = command {
+                    let target = shown();
+                    let view_id = auxiliary
+                        .borrow()
+                        .as_ref()
+                        .filter(|entry| entry.view.id() == target.id())
+                        .map_or(1, |entry| entry.id);
+                    if matches!(
+                        command,
+                        Command::DocumentEpoch { .. } | Command::DocumentLinkEpoch { .. }
+                    ) {
+                        let event = match command {
+                            Command::DocumentLinkEpoch { epoch, opener } => {
+                                let live = opener.view == view_id
+                                    && shown_document.as_ref().is_some_and(|(id, _)| *id == opener)
+                                    && navigation.is_current(target.id(), opener.pipeline);
+                                let committed = live
+                                    && shown_document
+                                        .as_ref()
+                                        .is_some_and(|(_, url)| target.url().as_ref() == Some(url))
+                                    && delegate
+                                        .history
+                                        .borrow()
+                                        .get(&target.id())
+                                        .is_some_and(|cursor| !cursor.started);
+                                // Do not start the new request until the predecessor has a stable history index.
+                                if live && !committed && Instant::now() < deadline {
+                                    deferred_epoch = Some((command, deadline));
+                                    break;
+                                }
+                                let mut history = delegate.history.borrow_mut();
+                                let cursor = history.entry(target.id()).or_default();
+                                cursor.park_document(opener, committed);
+                                Event::DocumentLinkEpoch {
+                                    epoch,
+                                    position: cursor.index.map(|index| HistoryPosition {
+                                        view: view_id,
+                                        index,
+                                    }),
+                                }
+                            }
+                            Command::DocumentEpoch { epoch } => Event::DocumentEpoch { epoch },
+                            _ => unreachable!(),
+                        };
                         navigation.clear();
                         shown_document = None;
                         document_back = None;
                         if let Some(entry) = auxiliary.borrow_mut().as_mut() {
                             entry.eligible_url = None;
                         }
-                        wire::write_line(&mut output, &Event::DocumentEpoch { epoch })?;
+                        wire::write_line(&mut output, &event)?;
                         continue;
                     }
-                    if let Command::DocumentBack { navigation } = command {
-                        if shown_document
-                            .as_ref()
-                            .is_some_and(|(id, _)| *id == navigation)
-                        {
-                            document_back = shown_document.take();
+                    if let Command::DocumentBack { navigation: opener } = command {
+                        if opener.view == view_id {
+                            if shown_document.as_ref().is_some_and(|(id, _)| *id == opener) {
+                                document_back = shown_document.take();
+                            } else if let Some(steps) = delegate
+                                .history
+                                .borrow_mut()
+                                .get_mut(&target.id())
+                                .and_then(|cursor| cursor.take_document_back(opener))
+                            {
+                                delegate.cancel_context_menu();
+                                navigation.invalidate(target.id());
+                                target.go_back(steps);
+                            }
                         }
                         continue;
                     }
-                    let target = shown();
                     if matches!(
                         command,
                         Command::Navigate { .. }
@@ -937,7 +1070,14 @@ fn run(
         if processed < 32
             && !(delegate.context_probe.get().is_none() && delegate.queued_context.get().is_some())
         {
-            if delegate.dirty.get() {
+            if let Some(wake_at) = deferred_epoch.as_ref().map(|(_, deadline)| *deadline) {
+                let wake_at = if delegate.dirty.get() {
+                    wake_at.min(deadline)
+                } else {
+                    wake_at
+                };
+                let _ = events.recv_timeout(wake_at.saturating_duration_since(Instant::now()));
+            } else if delegate.dirty.get() {
                 let _ = events.recv_timeout(deadline.saturating_duration_since(Instant::now()));
             } else {
                 let _ = events.recv();
@@ -1062,6 +1202,7 @@ fn apply(webview: &WebView, delegate: &Delegate, current: &mut Viewport, command
         Command::Cloud { .. }
         | Command::Resize(_)
         | Command::DocumentEpoch { .. }
+        | Command::DocumentLinkEpoch { .. }
         | Command::DocumentBack { .. } => {}
         Command::Navigate { url } => {
             if let Ok(url) = Url::parse(&url)

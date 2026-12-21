@@ -80,7 +80,9 @@ impl Navigation {
         response: &Response,
     ) -> Option<(Self, usize)> {
         let observer = OBSERVER.get()?;
-        if matches!(request.method, Method::HEAD | Method::CONNECT) {
+        if response.status != StatusCode::OK
+            || matches!(request.method, Method::HEAD | Method::CONNECT)
+        {
             return None;
         }
         let url = eligible_response_url(response)?;
@@ -108,10 +110,22 @@ impl Navigation {
             return;
         }
         let response = response.actual_response();
-        if let Some(url) = eligible_response_url(response)
-            && matches!(response_kind(url, &response.headers), ResponseKind::WebPage)
-        {
-            (observer.notify)(self.0, self.1, Event::WebPage { url: url.clone() });
+        let Some(url) = eligible_response_url(response) else {
+            return;
+        };
+        match response.status.try_code() {
+            Some(StatusCode::OK)
+                if matches!(response_kind(url, &response.headers), ResponseKind::WebPage) =>
+            {
+                (observer.notify)(self.0, self.1, Event::WebPage { url: url.clone() });
+            },
+            Some(StatusCode::NOT_FOUND | StatusCode::GONE)
+                if has_document_extension(url, response) =>
+            {
+                // A missing document can have an HTML error body. Its status is enough.
+                self.reject(url.clone(), Rejection::Failed);
+            },
+            _ => (),
         }
     }
 
@@ -121,6 +135,9 @@ impl Navigation {
         };
         let failed = response.is_network_error() || response.termination_reason.is_some();
         let response = response.actual_response();
+        if response.status != StatusCode::OK {
+            return;
+        }
         let Some(url) = eligible_response_url(response) else {
             return;
         };
@@ -128,12 +145,7 @@ impl Navigation {
             ResponseKind::WebPage => return,
             ResponseKind::Document(format) => format,
             ResponseKind::Other => {
-                if document_extension_format(url).is_some()
-                    || response
-                        .url_list
-                        .iter()
-                        .any(|url| document_extension_format(url.as_url()).is_some())
-                {
+                if has_document_extension(url, response) {
                     self.reject(url.clone(), Rejection::UnsupportedType);
                 }
                 return;
@@ -167,7 +179,6 @@ impl Navigation {
 
 fn eligible_response_url(response: &Response) -> Option<&Url> {
     if response.aborted.load(Ordering::Acquire)
-        || response.status != StatusCode::OK
         || response.location_url.is_some()
         || response.headers.contains_key(header::CONTENT_RANGE)
         || response.headers.contains_key(header::CONTENT_DISPOSITION)
@@ -208,6 +219,14 @@ fn response_kind(url: &Url, headers: &HeaderMap) -> ResponseKind {
         },
         _ => ResponseKind::Other,
     }
+}
+
+fn has_document_extension(url: &Url, response: &Response) -> bool {
+    document_extension_format(url).is_some()
+        || response
+            .url_list
+            .iter()
+            .any(|url| document_extension_format(url.as_url()).is_some())
 }
 
 fn document_extension_format(url: &Url) -> Option<Format> {

@@ -64,11 +64,12 @@ struct DocumentEvents {
     link_location: Option<(wire::HistoryPosition, String)>,
     link_page: Option<String>,
     delivered: Option<wire::NavigationId>,
+    parked: Vec<wire::NavigationId>,
     outcome: Option<(&'static str, JsonValue)>,
 }
 
 impl DocumentEvents {
-    fn advance(&mut self, link_request: Option<u64>) -> u64 {
+    fn advance(&mut self, link_request: Option<u64>, opener: Option<wire::NavigationId>) -> u64 {
         self.epoch = self.epoch.wrapping_add(1);
         self.navigation = None;
         self.link_request = link_request;
@@ -78,6 +79,14 @@ impl DocumentEvents {
         });
         self.link_location = None;
         self.link_page = None;
+        if let Some(opener) = opener.filter(|opener| Some(*opener) == self.delivered) {
+            if self.parked.len() == wire::MAX_DOCUMENT_HISTORY {
+                self.parked.remove(0);
+            }
+            self.parked.push(opener);
+        } else if let Some(index) = self.parked.iter().position(|id| Some(*id) == opener) {
+            self.parked.truncate(index + 1);
+        }
         self.delivered = None;
         self.outcome = None;
         self.epoch
@@ -86,6 +95,16 @@ impl DocumentEvents {
     fn acknowledge(&mut self, epoch: u64) {
         if epoch == self.epoch {
             self.acknowledged = epoch;
+        }
+    }
+
+    fn acknowledge_link(&mut self, epoch: u64, position: Option<wire::HistoryPosition>) {
+        if epoch == self.epoch {
+            self.link_position = position.map(|at| wire::HistoryPosition {
+                index: at.index + 1,
+                ..at
+            });
+            self.acknowledge(epoch);
         }
     }
 
@@ -162,6 +181,7 @@ impl DocumentEvents {
     }
 
     fn close(&mut self, view: u64) -> Option<u64> {
+        self.parked.retain(|id| id.view != view);
         if self
             .delivered
             .is_some_and(|navigation| navigation.view == view)
@@ -189,7 +209,16 @@ impl DocumentEvents {
     }
 
     fn take_delivered(&mut self, navigation: wire::NavigationId) -> bool {
-        self.delivered == Some(navigation) && self.delivered.take().is_some()
+        if self.delivered == Some(navigation) {
+            self.delivered = None;
+            return true;
+        }
+        if let Some(index) = self.parked.iter().position(|id| *id == navigation) {
+            self.delivered = None;
+            self.parked.truncate(index);
+            return true;
+        }
+        false
     }
 
     fn finish(
@@ -321,6 +350,11 @@ fn read_events(
                 }
             }
             Event::DocumentEpoch { epoch } => lock_events(events)?.documents.acknowledge(epoch),
+            Event::DocumentLinkEpoch { epoch, position } => {
+                lock_events(events)?
+                    .documents
+                    .acknowledge_link(epoch, position);
+            }
             Event::NavigationStarted { navigation } => {
                 let request = lock_events(events)?.documents.start(navigation);
                 close_remote_origin(context, request);
@@ -332,6 +366,7 @@ fn read_events(
             Event::NavigationClosed { view } => {
                 let request = lock_events(events)?.documents.close(view);
                 close_remote_origin(context, request);
+                context.emit("browserViewClosed", view.into());
             }
             Event::Document(header) => {
                 let source = wire::read_document(&mut output, &header)?;
@@ -553,12 +588,14 @@ impl Input {
     }
 }
 
+type LinkedOrigin = (u64, Option<wire::NavigationId>);
+
 struct Browser {
     context: ComponentContext,
     input: Rc<Input>,
     session: Option<Session>,
     route: Option<Route>,
-    pending_url: Option<(String, Option<u64>)>,
+    pending_url: Option<(String, Option<LinkedOrigin>)>,
     viewport: Option<Viewport>,
     painted: Option<(Viewport, Arc<gpui::RenderImage>)>,
     window: Option<gpui::AsyncWindowContext>,
@@ -597,7 +634,7 @@ impl Browser {
         self.discard_image(window, app);
     }
 
-    fn send_navigation(&self, command: Command, link_request: Option<u64>) {
+    fn send_navigation(&self, command: Command, link: Option<LinkedOrigin>) {
         let Some(session) = &self.session else {
             return;
         };
@@ -605,9 +642,16 @@ impl Browser {
             self.input.online.set(false);
             return;
         };
-        let epoch = events.documents.advance(link_request);
+        let opener = link.and_then(|(_, opener)| opener);
+        let epoch = events
+            .documents
+            .advance(link.map(|(request, _)| request), opener);
         drop(events);
-        if self.input.send(Command::DocumentEpoch { epoch }) {
+        let barrier = match opener {
+            Some(opener) => Command::DocumentLinkEpoch { epoch, opener },
+            None => Command::DocumentEpoch { epoch },
+        };
+        if self.input.send(barrier) {
             self.input.send(command);
         }
     }
@@ -654,10 +698,14 @@ impl NativeComponent for Browser {
             }
             "src" => {
                 self.input.context_requests.cancel();
-                let source =
-                    value.and_then(|v| <(String, u64, Route, Option<u64>)>::deserialize(v).ok());
+                let source = value.and_then(|v| {
+                    <(String, u64, Route, Option<u64>, Option<wire::NavigationId>)>::deserialize(v)
+                        .ok()
+                });
                 let route = source.as_ref().map(|entry| entry.2);
-                self.pending_url = source.map(|(url, _, _, request)| (url, request));
+                self.pending_url = source.map(|(url, _, _, request, opener)| {
+                    (url, request.map(|request| (request, opener)))
+                });
                 if self.route != route
                     || self
                         .session
