@@ -402,6 +402,53 @@ fn native_card(zoom: Zoom, card: AssistantUi) -> impl IntoElement {
         .child(content)
 }
 
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+#[ignore = "interactive GPUI window; use the isolated desktop from TESTING.local.md"]
+fn native_card_preview() {
+    use nsh_platform_gpui::{AppOptions, AppSource, Root, run_app};
+
+    #[component]
+    fn Cards() -> impl IntoElement {
+        let zoom = Zoom::install(crate::ui::ZoomPersistence::WindowOnly);
+        let comparison = serde_json::json!({
+            "type": "comparison", "title": "Travel options", "items": [
+                {"label": "Train", "detail": "Direct service"},
+                {"label": "Bus", "detail": "One transfer"}
+            ]
+        });
+        let quantity = serde_json::json!({
+            "type": "quantity", "title": "Recipe", "label": "Servings", "base": 2,
+            "min": 1, "max": 8, "items": [{"label": "Flour", "amount": 100, "unit": "g"}]
+        });
+        [comparison, quantity].into_iter().fold(
+            view()
+                .flex_1()
+                .p(px(16.0))
+                .gap(px(12.0))
+                .bg(|| theme().background),
+            |column, data| {
+                let card = serde_json::from_value::<AssistantUi>(data)
+                    .unwrap()
+                    .validate()
+                    .unwrap();
+                column.child(native_card(zoom, card))
+            },
+        )
+    }
+
+    let options = AppOptions {
+        app_id: "com.v1cc0.workspace.cards-test".to_owned(),
+        ..Default::default()
+    };
+    let tokens = nsh_base::tokens_of(Some(include_str!("../../../theme.json"))).unwrap();
+    let root = Root::new::<Cards>(|| ()).tokens(tokens);
+    assert_eq!(
+        run_app(AppSource::Rust(root), options),
+        std::process::ExitCode::SUCCESS
+    );
+}
+
 fn generated_image(
     result: GeneratedImage,
     zoom: Zoom,

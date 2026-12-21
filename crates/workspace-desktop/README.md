@@ -102,6 +102,8 @@ cargo build --release --locked --manifest-path crates/workspace-servo/Cargo.toml
 
 完成的对话（含图片）按服务器和账户保存在本机，重开后可继续。未发送的草稿、中断的回复、PDF 原件和待确认操作不保存。每次发送会附带当前标签页最近 12 轮普通成功对话。附加过 PDF 或图片、生成过图片的对话不会随之后的请求重发，已有笔记和浏览历史也不会自动发送。请求关闭 Responses 对象存储。API 用量由配置的服务商计费。
 
+Linux 原生卡片验收：在隔离桌面运行 `cargo test --locked --offline -p nsh-app-workspace --lib native_card_preview -- --ignored`。夹具不登录；它使用真实卡片组件。缩窄窗口，检查对比项纵向排列。用 Tab 进入份数输入，填 `3` 应显示 `150 g`；填 `9` 应显示输入提示。关闭窗口结束测试。
+
 ### GPUI 笔记性能与复测
 
 桌面使用 NSH Rust。入口在 `src/main.rs` 的 `AppSource::Rust`，`App.test.tsx` 用于测试。GPUI 负责编辑和 Markdown 预览。
