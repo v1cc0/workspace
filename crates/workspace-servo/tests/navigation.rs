@@ -188,7 +188,9 @@ fn servo_navigation_observes_the_real_final_top_level_response() {
     });
     for (target, final_path) in [
         ("/unsupported.md", "/unsupported.md"),
+        ("/unsupported.svg", "/unsupported.svg"),
         ("/redirect-unsupported.md", "/unsupported"),
+        ("/redirect-unsupported.HTML", "/unsupported-html"),
     ] {
         root.load(format!("{origin}{target}").parse().unwrap());
         spin(&mut |docs, _| {
@@ -211,7 +213,7 @@ fn servo_navigation_observes_the_real_final_top_level_response() {
         ("/missing.html", "/missing.html", Some(404)),
         ("/missing.svg", "/missing.svg", Some(404)),
         ("/missing-html", "/missing-html", None),
-        ("/missing-svg", "/missing-svg", None),
+        ("/missing-svg", "/missing-svg", Some(404)),
         ("/missing-markdown", "/missing-markdown", Some(404)),
         ("/limited-mdx", "/limited-mdx", Some(429)),
         ("/unavailable.mdx", "/unavailable.mdx", Some(503)),
@@ -258,6 +260,45 @@ fn servo_navigation_observes_the_real_final_top_level_response() {
         });
         assert_eq!(count(target), 1, "{target}");
         assert_eq!(count(final_path), 1, "{final_path}");
+    }
+
+    for (target, failed_url) in [
+        (
+            format!("{origin}/offline.mdx"),
+            format!("{origin}/offline.mdx"),
+        ),
+        (
+            format!("{origin}/offline.HTML"),
+            format!("{origin}/offline-target"),
+        ),
+        (
+            "http://127.0.0.1:25/blocked.svg".into(),
+            "http://127.0.0.1:25/blocked.svg".into(),
+        ),
+    ] {
+        let previous_rejections = rejected.borrow().len();
+        root.load(target.parse().unwrap());
+        spin(&mut |docs, starts| {
+            assert_eq!(docs.len(), 2);
+            let entries = rejected.borrow();
+            let Some(rejection) = entries.get(previous_rejections) else {
+                return false;
+            };
+            assert_eq!(entries.len(), previous_rejections + 1);
+            assert_eq!(
+                *rejection,
+                (
+                    root.id(),
+                    *starts.last().unwrap(),
+                    failed_url.clone(),
+                    Rejection::Failed
+                )
+            );
+            true
+        });
+    }
+    for path in ["/offline.mdx", "/offline.HTML", "/offline-target"] {
+        assert_eq!(count(path), 1, "{path}");
     }
 
     root.load(format!("{origin}/direct.MARKDOWN#here").parse().unwrap());
@@ -783,13 +824,22 @@ fn respond(
         "/attachment.md" => {
             headers = "Content-Type: text/markdown\r\nContent-Disposition: attachment\r\n"
         }
-        "/unsupported.md" | "/unsupported" => {
+        "/unsupported.md" | "/unsupported.svg" | "/unsupported" | "/unsupported-html" => {
             headers = "Content-Type: application/json\r\n";
             body = b"{}".to_vec();
         }
         "/redirect-unsupported.md" => {
             status = "302 Found";
             headers = "Location: /unsupported\r\n";
+        }
+        "/redirect-unsupported.HTML" => {
+            status = "302 Found";
+            headers = "Location: /unsupported-html\r\n";
+        }
+        "/offline.mdx" | "/offline-target" => return Ok(()),
+        "/offline.HTML" => {
+            status = "302 Found";
+            headers = "Location: /offline-target\r\n";
         }
         "/missing.MARKDOWN" => {
             status = "302 Found";

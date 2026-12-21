@@ -6,6 +6,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::Ordering;
 
 use http::{HeaderMap, Method, StatusCode, header};
+use net_traits::NetworkError;
 use net_traits::request::{Destination, Request, RequestMode};
 use net_traits::response::{Response, ResponseBody};
 use servo_base::id::WebViewId;
@@ -104,19 +105,43 @@ impl Navigation {
         let Some(observer) = OBSERVER.get() else {
             return;
         };
-        if response.is_network_error()
-            || response.termination_reason.is_some()
+        if response.termination_reason.is_some()
             || matches!(request.method, Method::HEAD | Method::CONNECT)
         {
             return;
         }
         let response = response.actual_response();
+        if let Some(error) = response.get_network_error() {
+            // The size preflight already reports its synthetic ConnectionFailure separately.
+            if (error.is_permanent_failure()
+                || matches!(
+                    error,
+                    NetworkError::HttpError(_)
+                        | NetworkError::SslValidation(..)
+                        | NetworkError::RedirectError
+                        | NetworkError::TooManyRedirects
+                ))
+                && request
+                    .url_list
+                    .iter()
+                    .any(|entry| has_document_extension(entry.as_url()))
+            {
+                let url = request.current_url();
+                if is_document_url(url.as_url()) {
+                    self.reject(url.into_url(), Rejection::Failed);
+                }
+            }
+            return;
+        }
         let Some(url) = eligible_response_url(response) else {
             return;
         };
         match response.status.try_code() {
             Some(StatusCode::OK)
-                if matches!(response_kind(url, &response.headers), ResponseKind::WebPage) =>
+                if matches!(
+                    response_kind(url, &response.headers),
+                    ResponseKind::Html | ResponseKind::Svg
+                ) =>
             {
                 (observer.notify)(self.0, self.1, Event::WebPage { url: url.clone() });
             },
@@ -124,8 +149,8 @@ impl Navigation {
                 if (status.is_client_error() || status.is_server_error())
                     && (matches!(
                         response_kind(url, &response.headers),
-                        ResponseKind::Document(_)
-                    ) || response_urls(url, response).any(has_document_failure_extension)) =>
+                        ResponseKind::Document(_) | ResponseKind::Svg
+                    ) || response_urls(url, response).any(has_document_extension)) =>
             {
                 self.reject(url.clone(), Rejection::HttpStatus(status.as_u16()));
             },
@@ -146,11 +171,10 @@ impl Navigation {
             return;
         };
         let format = match response_kind(url, &response.headers) {
-            ResponseKind::WebPage => return,
+            ResponseKind::Html | ResponseKind::Svg => return,
             ResponseKind::Document(format) => format,
             ResponseKind::Other => {
-                if response_urls(url, response).any(|url| document_extension_format(url).is_some())
-                {
+                if response_urls(url, response).any(has_document_extension) {
                     self.reject(url.clone(), Rejection::UnsupportedType);
                 }
                 return;
@@ -191,16 +215,20 @@ fn eligible_response_url(response: &Response) -> Option<&Url> {
         return None;
     }
     let url = response.url()?.as_url();
-    (matches!(url.scheme(), "http" | "https")
+    is_document_url(url).then_some(url)
+}
+
+fn is_document_url(url: &Url) -> bool {
+    matches!(url.scheme(), "http" | "https")
         && url.host().is_some()
         && url.username().is_empty()
-        && url.password().is_none())
-    .then_some(url)
+        && url.password().is_none()
 }
 
 enum ResponseKind {
     Document(Format),
-    WebPage,
+    Html,
+    Svg,
     Other,
 }
 
@@ -216,7 +244,8 @@ fn response_kind(url: &Url, headers: &HeaderMap) -> ResponseKind {
         Some(_) => None,
     };
     match content_type.as_ref().map(mime::Mime::essence_str) {
-        Some("text/html" | "image/svg+xml") => ResponseKind::WebPage,
+        Some("text/html") => ResponseKind::Html,
+        Some("image/svg+xml") => ResponseKind::Svg,
         Some("text/markdown") => ResponseKind::Document(Format::Markdown),
         Some("text/mdx" | "application/mdx") => ResponseKind::Document(Format::Mdx),
         Some("text/plain" | "application/octet-stream") => {
@@ -230,11 +259,12 @@ fn response_urls<'a>(url: &'a Url, response: &'a Response) -> impl Iterator<Item
     std::iter::once(url).chain(response.url_list.iter().map(|url| url.as_url()))
 }
 
-fn has_document_failure_extension(url: &Url) -> bool {
-    // HTML and SVG can also be ordinary error bodies; only a URL suffix identifies them here.
+fn has_document_extension(url: &Url) -> bool {
     document_extension_format(url).is_some()
         || url.path().rsplit_once('.').is_some_and(|(_, extension)| {
-            extension.eq_ignore_ascii_case("html") || extension.eq_ignore_ascii_case("svg")
+            ["htm", "html", "svg"]
+                .iter()
+                .any(|supported| extension.eq_ignore_ascii_case(supported))
         })
 }
 
