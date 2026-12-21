@@ -139,6 +139,67 @@ fn confirmed_linked_page_keeps_its_request_at_the_committed_history_position() {
 }
 
 #[test]
+fn linked_document_focus_requires_a_matching_current_commit_and_is_one_shot() {
+    let navigation = wire::NavigationId {
+        view: 1,
+        pipeline: 7,
+    };
+    let position = wire::HistoryPosition { view: 1, index: 0 };
+    let auxiliary = wire::HistoryPosition { view: 2, index: 0 };
+    let url = "https://example.test/redirected.svg";
+    let linked = (21, position);
+    let mut docs = DocumentEvents::default();
+    let epoch = docs.advance(Some(linked.0), None);
+    docs.acknowledge(epoch);
+    docs.start(navigation);
+    assert!(!docs.take_link_focus(linked));
+    assert_eq!(docs.web_page(navigation, url.into()), None);
+    assert_eq!(docs.locate(auxiliary, url), None);
+    assert!(!docs.take_link_focus(linked));
+    assert_eq!(docs.locate(position, url), Some(linked));
+    assert!(!docs.take_link_focus((20, position)));
+    assert!(!docs.take_link_focus((linked.0, auxiliary)));
+    assert!(docs.take_link_focus(linked));
+    assert!(!docs.take_link_focus(linked));
+
+    // A matching commit must still be current when the native view receives focus.
+    for supersede in ["location", "navigation", "epoch", "close"] {
+        let mut docs = DocumentEvents::default();
+        let epoch = docs.advance(Some(linked.0), None);
+        docs.acknowledge(epoch);
+        docs.start(navigation);
+        assert_eq!(docs.locate(position, url), None);
+        assert_eq!(docs.web_page(navigation, url.into()), Some(linked));
+        match supersede {
+            "location" => {
+                docs.locate(auxiliary, url);
+                docs.locate(position, url);
+            }
+            "navigation" => {
+                docs.start(wire::NavigationId {
+                    pipeline: 8,
+                    ..navigation
+                });
+            }
+            "epoch" => {
+                docs.advance(None, None);
+            }
+            "close" => {
+                docs.close(position.view);
+            }
+            _ => unreachable!(),
+        }
+        assert!(!docs.take_link_focus(linked), "after {supersede}");
+    }
+
+    let mut ordinary = DocumentEvents::default();
+    ordinary.start(navigation);
+    assert_eq!(ordinary.web_page(navigation, url.into()), None);
+    assert_eq!(ordinary.locate(position, url), None);
+    assert!(!ordinary.take_link_focus(linked));
+}
+
+#[test]
 fn linked_page_uses_its_history_entry_when_the_same_url_is_pushed_again() {
     let mut docs = DocumentEvents::default();
     let navigation = wire::NavigationId {

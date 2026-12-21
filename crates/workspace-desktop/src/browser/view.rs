@@ -79,6 +79,7 @@ pub(crate) fn browser_view(
     let reload = signal(0_i64);
     let context = signal(None::<MenuAt>);
     let context_image = signal(None::<(u64, Signal<String>, String)>);
+    let document_focus = signal(None::<(u64, HistoryPosition)>);
     let clear_context = move || {
         context.set(None);
         context_image.set(None);
@@ -90,8 +91,12 @@ pub(crate) fn browser_view(
             back.get(),
             forward.get(),
             reload.get(),
-            zoom.factor(),
         );
+        document_focus.set(None);
+        clear_context();
+    });
+    effect(move || {
+        let _ = zoom.factor();
         clear_context();
     });
     let reset = move || {
@@ -340,7 +345,11 @@ pub(crate) fn browser_view(
                     native(BROWSER)
                         .flex_1()
                         .min_h_0()
-                        .label("网页")
+                        .prop("documentFocus", move || {
+                            serde_json::json!(document_focus.get().filter(|&(_, position)| {
+                                selected.get() && history.get().0 == Some(position)
+                            }))
+                        })
                         .prop("contextMenuOpen", move || {
                             JsonValue::from(context.with(Option::is_some))
                         })
@@ -415,8 +424,24 @@ pub(crate) fn browser_view(
                                         <(u64, HistoryPosition) as serde::Deserialize>::deserialize(
                                             &event.data,
                                         )
+                                        && documents.confirm_browser_origin(request, position)
+                                        && selected.get_untracked()
+                                        && history.get_untracked().0 == Some(position)
                                     {
-                                        documents.confirm_browser_origin(request, position);
+                                        document_focus.set(Some((request, position)));
+                                    }
+                                }
+                                "documentFocused" => {
+                                    if let Ok(ticket) =
+                                        <(u64, HistoryPosition) as serde::Deserialize>::deserialize(
+                                            &event.data,
+                                        )
+                                        && document_focus.get_untracked() == Some(ticket)
+                                        && selected.get_untracked()
+                                        && history.get_untracked().0 == Some(ticket.1)
+                                    {
+                                        document_focus.set(None);
+                                        nsh_core::element::dismiss_keyboard();
                                     }
                                 }
                                 "browserViewClosed" => {

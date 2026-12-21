@@ -1,6 +1,6 @@
 # Intelligent UI, MDX and document navigation — Linux verification
 
-Final implementation: `cc5e5c6fb22433227790f21c65a3aa04d99ab294`. The baseline below covers `a377bd80b1eccac4b8e6fcc8549c29d1d48e054a`; the follow-up records the final build, tests, and isolated focus and motion checks. Rust 1.100.1 (20ddd0171), Linux x86_64, 2026-12-21.
+Baseline implementation: `cc5e5c6fb22433227790f21c65a3aa04d99ab294`. This commit records the final audit follow-up. Rust 1.100.1 (20ddd0171), Linux x86_64, 2026-12-21.
 
 ## Baseline locked offline build and tests
 
@@ -92,4 +92,10 @@ The focus target is the original reply's native text view. If the view is no lon
 
 ![Paired frame sequences: card entry, opening HTML, and Back to Notes](assets/intelligent-ui-motion.png)
 
-Each pair of rows shows reduced motion **on** first and **off** second. The three pairs show card entry (sampled frames 9, 12, 16), opening HTML from the reply (18, 22, 29), and Back (19, 23, 30), left to right. Captures sampled native output about every 16–19 ms. In the card background, each RGB channel went directly from 255 to 245 with reduced motion on. With it off, the sequence was 255 → 254 → 252 → 250 → 248 → 247 → 246 → 245. The document chrome and restored Notes similarly show full-opacity text without the intermediate faded frames seen with reduced motion off. The check measures the app's transitions after it changes views; it does not remove or measure the document's network or rendering time.
+The documentation focus panel now has a stable, named AccessKit document node (`网页`) and the native component moves to it only after the matching real main-frame history commit. It does not focus on stale, auxiliary or unrelated commits. On a fresh isolated native HTML session, Orca logged `object:state-changed:focused for [document frame: '网页']`. Sending `k` without clicking inside the page changed the fixture from “Waiting for keyboard” to “Keyboard reached page”. Workspace Back then moved focus to the originating assistant reply; Orca logged its spoken label. The link came from a synthetic SSE reply. The fixture recorded one credential-free top-level HTML GET. A second run verified focus and visible rendering for SVG. Its loopback log had one top-level request (`Accept: text/html`) and a second same-URL request (`Accept: image/png,image/svg+xml,...`, with the SVG URL as Referer), followed by `/favicon.ico`; these response headers identify the second request as an image resource, not a second top-level document navigation. The SVG request carried no Workspace credential.
+
+![HTML keyboard delivery and SVG render after native focus transfer](assets/intelligent-ui-navigation-focus.png)
+
+A separate isolated Notes run opened extensionless explicit-HTML fixtures returning 404 and 503. The app stayed in Workspace, showed HTTP status details, and retained the original source note. The local fixture recorded one GET for each URL. The same run checked an extensionless Markdown 404 and an SVG 404. See `~/.cache/workspace-html-final.QdIg5yqB/failed-types-{http.log,html-details.txt,unavailable-details.txt}` for the private raw evidence. It used a private HOME/XDG tree, session bus, and nested loopback-only Niri. Native focus runs used private D-Bus and AT-SPI; host session and AT-SPI socket inodes remained `30` and `121`.
+
+The final locked offline desktop build and Workspace tests passed: 85 + 3 + 10 + 27 tests (125 passed, 5 ignored). The locked offline Servo build and tests passed: 3 unit and 2 process tests. Both Rust format checks and `git diff --check` passed. No production credentials, deployment or network service was used. Windows/macOS picker and screen-reader checks, live OAuth/cloud, and synthesized Orca audio remain unverified. Individual inline-link keyboard activation remains unverified; the native pointer opened the test link and the page itself received `k` through keyboard focus.

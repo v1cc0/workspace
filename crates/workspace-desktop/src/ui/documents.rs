@@ -429,16 +429,18 @@ impl Documents {
     }
 
     #[cfg(any(target_os = "linux", target_os = "windows"))]
-    pub fn confirm_browser_origin(self, request: u64, position: HistoryPosition) {
-        if let Some(origin) = self.take_remote_origin(request) {
-            self.browser_origins.update(|origins| {
-                origins.retain(|(at, _)| at.view != position.view || at.index < position.index);
-                if origins.len() == MAX_DOCUMENT_HISTORY {
-                    origins.remove(0);
-                }
-                origins.push((position, origin));
-            });
-        }
+    pub fn confirm_browser_origin(self, request: u64, position: HistoryPosition) -> bool {
+        let Some(origin) = self.take_remote_origin(request) else {
+            return false;
+        };
+        self.browser_origins.update(|origins| {
+            origins.retain(|(at, _)| at.view != position.view || at.index < position.index);
+            if origins.len() == MAX_DOCUMENT_HISTORY {
+                origins.remove(0);
+            }
+            origins.push((position, origin));
+        });
+        true
     }
 
     #[cfg(any(target_os = "linux", target_os = "windows"))]

@@ -13,7 +13,10 @@ use std::{
 use nsh_core::JsonValue;
 use nsh_platform_gpui::{
     ComponentContext, Components, NativeComponent,
-    gpui::{self, InteractiveElement, IntoElement, ParentElement, Styled, StyledImage},
+    gpui::{
+        self, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement, Styled,
+        StyledImage,
+    },
 };
 use serde::Deserialize;
 use workspace_protocol::servo::{self as wire, Command, Event, Viewport, frame_len};
@@ -52,6 +55,7 @@ struct PendingEvents {
 }
 
 type DocumentOutcome = (&'static str, JsonValue, Option<u64>);
+pub(super) type LinkedPage = (u64, wire::HistoryPosition);
 
 #[derive(Default)]
 struct DocumentEvents {
@@ -63,6 +67,7 @@ struct DocumentEvents {
     link_position: Option<wire::HistoryPosition>,
     link_location: Option<(wire::HistoryPosition, String)>,
     link_page: Option<String>,
+    link_commit: Option<LinkedPage>,
     delivered: Option<wire::NavigationId>,
     parked: Vec<wire::NavigationId>,
     outcome: Option<(&'static str, JsonValue)>,
@@ -79,6 +84,7 @@ impl DocumentEvents {
         });
         self.link_location = None;
         self.link_page = None;
+        self.link_commit = None;
         if let Some(opener) = opener.filter(|opener| Some(*opener) == self.delivered) {
             if self.parked.len() == wire::MAX_DOCUMENT_HISTORY {
                 self.parked.remove(0);
@@ -125,15 +131,17 @@ impl DocumentEvents {
             self.delivered = None;
         }
         self.link_page = None;
+        if self
+            .link_commit
+            .is_some_and(|(_, at)| at.view == navigation.view)
+        {
+            self.link_commit = None;
+        }
         self.outcome = None;
         superseded
     }
 
-    fn web_page(
-        &mut self,
-        navigation: wire::NavigationId,
-        url: String,
-    ) -> Option<(u64, wire::HistoryPosition)> {
+    fn web_page(&mut self, navigation: wire::NavigationId, url: String) -> Option<LinkedPage> {
         if self.navigation == Some(navigation) && self.outcome.is_none() {
             if self.link_request.is_none() {
                 self.navigation = None;
@@ -145,12 +153,11 @@ impl DocumentEvents {
         None
     }
 
-    fn locate(
-        &mut self,
-        position: wire::HistoryPosition,
-        url: &str,
-    ) -> Option<(u64, wire::HistoryPosition)> {
+    fn locate(&mut self, position: wire::HistoryPosition, url: &str) -> Option<LinkedPage> {
         self.current_position = Some(position);
+        if self.link_commit.is_some_and(|(_, at)| at != position) {
+            self.link_commit = None;
+        }
         // Keep the first location at the expected entry: replaceState can change its URL
         // before the response and location are paired.
         if self.acknowledged == self.epoch
@@ -167,7 +174,7 @@ impl DocumentEvents {
         None
     }
 
-    fn take_link_page(&mut self) -> Option<(u64, wire::HistoryPosition)> {
+    fn take_link_page(&mut self) -> Option<LinkedPage> {
         // The response and the committed history location can arrive in either order.
         let (position, url) = self.link_location.as_ref()?;
         if self.navigation?.view != position.view || self.link_page.as_ref()? != url {
@@ -177,10 +184,20 @@ impl DocumentEvents {
         self.navigation = None;
         self.link_location = None;
         self.link_page = None;
-        Some((self.link_request.take()?, position))
+        let opened = (self.link_request.take()?, position);
+        self.link_commit = (self.current_position == Some(position)).then_some(opened);
+        Some(opened)
+    }
+
+    fn take_link_focus(&mut self, opened: LinkedPage) -> bool {
+        // Focus can reach the native view a frame after the commit event.
+        self.link_commit == Some(opened) && self.link_commit.take().is_some()
     }
 
     fn close(&mut self, view: u64) -> Option<u64> {
+        if self.link_commit.is_some_and(|(_, at)| at.view == view) {
+            self.link_commit = None;
+        }
         self.parked.retain(|id| id.view != view);
         if self
             .delivered
@@ -443,7 +460,7 @@ fn read_events(
     Ok(())
 }
 
-fn emit_link_page(context: &ComponentContext, opened: Option<(u64, wire::HistoryPosition)>) {
+fn emit_link_page(context: &ComponentContext, opened: Option<LinkedPage>) {
     if let Some(opened) = opened {
         context.emit("remotePageOpened", serde_json::json!(opened));
     }
@@ -605,6 +622,7 @@ struct Browser {
     painted: Option<(Viewport, Arc<gpui::RenderImage>)>,
     window: Option<gpui::AsyncWindowContext>,
     focus: Option<gpui::FocusHandle>,
+    document_focus: Option<LinkedPage>,
     focused: bool,
     scale: f32,
     zoom: f32,
@@ -622,6 +640,7 @@ impl Browser {
             painted: None,
             window: None,
             focus: None,
+            document_focus: None,
             focused: false,
             scale: 1.0,
             zoom: 1.0,
@@ -733,6 +752,9 @@ impl NativeComponent for Browser {
                     self.zoom = factor as f32;
                     self.input.send(Command::Zoom { factor: self.zoom });
                 }
+            }
+            "documentFocus" => {
+                self.document_focus = value.and_then(|v| LinkedPage::deserialize(v).ok());
             }
             "documentBack" => {
                 if let Some(navigation) =
@@ -879,6 +901,19 @@ impl NativeComponent for Browser {
         }
         let (size, image) = self.painted.as_ref()?;
         let focus = self.focus.get_or_insert_with(|| app.focus_handle()).clone();
+        if let Some(opened) = self.document_focus.take()
+            && window.is_window_active()
+            && self.session.as_ref().is_some_and(|session| {
+                lock_events(&session.pending)
+                    .is_ok_and(|mut events| events.documents.take_link_focus(opened))
+            })
+        {
+            focus.focus(window, app);
+            if focus.is_focused(window) {
+                self.context
+                    .emit("documentFocused", serde_json::json!(opened));
+            }
+        }
         let focused = focus.is_focused(window) && window.is_window_active();
         if !focused {
             self.input.context_requests.cancel();
@@ -899,6 +934,9 @@ impl NativeComponent for Browser {
         }
         Some(
             gpui::div()
+                .id("workspace-servo-page")
+                .role(gpui::Role::Document)
+                .aria_label("网页")
                 .size_full()
                 .overflow_hidden()
                 .track_focus(&focus)

@@ -120,6 +120,11 @@ fn servo_navigation_observes_the_real_final_top_level_response() {
             && root.load_status() == LoadStatus::Complete
     });
 
+    assert!(
+        rejected.borrow().is_empty(),
+        "the iframe error is not a document error"
+    );
+
     // Open an actual auxiliary via script on the opener. Its initial URL must not be loaded again.
     root.evaluate_javascript("window.open('/aux.mdx', '_blank') !== null", |out| {
         assert!(matches!(out, Ok(JSValue::Boolean(true))));
@@ -212,14 +217,15 @@ fn servo_navigation_observes_the_real_final_top_level_response() {
         ("/forbidden.HTML", "/forbidden-target", Some(403)),
         ("/missing.html", "/missing.html", Some(404)),
         ("/missing.svg", "/missing.svg", Some(404)),
-        ("/missing-html", "/missing-html", None),
+        ("/missing-html", "/missing-html", Some(404)),
+        ("/unavailable", "/unavailable-html", Some(503)),
         ("/missing-svg", "/missing-svg", Some(404)),
         ("/missing-markdown", "/missing-markdown", Some(404)),
         ("/limited-mdx", "/limited-mdx", Some(429)),
         ("/unavailable.mdx", "/unavailable.mdx", Some(503)),
         ("/ambiguous-type", "/ambiguous-type", None),
-        ("/missing-attachment.md", "/missing-attachment.md", None),
-        ("/missing-range.md", "/missing-range.md", None),
+        ("/missing-attachment", "/missing-attachment", None),
+        ("/missing-range", "/missing-range", None),
     ] {
         let previous_rejections = rejected.borrow().len();
         root.load(format!("{origin}{target}").parse().unwrap());
@@ -823,14 +829,19 @@ fn helper_presents_auxiliaries_and_only_goes_back_for_the_current_document() {
         },
     );
 
-    let unavailable = format!("{origin}/unavailable.mdx");
-    send(Command::Navigate {
-        url: unavailable.clone(),
-    });
-    let mut started = None;
-    wait(
-        "HTTP failure reaches the desktop protocol",
-        &mut |event, _, _| {
+    for (target, final_path, status) in [
+        ("/missing-html", "/missing-html", 404),
+        ("/unavailable", "/unavailable-html", 503),
+    ] {
+        send(Command::Navigate {
+            url: format!("{origin}{target}"),
+        });
+        let mut started = None;
+        let mut rejected = false;
+        let mut committed = false;
+        let mut loaded = false;
+        let final_url = format!("{origin}{final_path}");
+        wait(target, &mut |event, _, _| {
             match event {
                 Event::NavigationStarted { navigation } => started = Some(navigation),
                 Event::DocumentRejected {
@@ -839,16 +850,22 @@ fn helper_presents_auxiliaries_and_only_goes_back_for_the_current_document() {
                     reason,
                 } => {
                     assert_eq!(Some(navigation), started);
-                    assert_eq!(url, unavailable);
-                    assert_eq!(reason, wire::DocumentRejection::HttpStatus(503));
-                    return true;
+                    assert_eq!(url, final_url);
+                    assert_eq!(reason, wire::DocumentRejection::HttpStatus(status));
+                    assert!(!rejected);
+                    rejected = true;
+                }
+                Event::Location { url, .. } if url == final_url => committed = true,
+                Event::Loaded if committed => loaded = true,
+                Event::WebPage { navigation, .. } if Some(navigation) == started => {
+                    panic!("the HTTP error was reported as an opened web page");
                 }
                 Event::Document(_) => panic!("the HTTP error body opened as a document"),
                 _ => {}
             }
-            false
-        },
-    );
+            rejected && loaded
+        });
+    }
 
     drop(input);
     assert!(child.wait().unwrap().success());
@@ -864,7 +881,9 @@ fn helper_presents_auxiliaries_and_only_goes_back_for_the_current_document() {
         "/empty.mdx",
         "/slow.mdx",
         "/nested-b.mdx",
-        "/unavailable.mdx",
+        "/missing-html",
+        "/unavailable",
+        "/unavailable-html",
     ] {
         assert_eq!(counts.get(path), Some(&1), "{path}");
     }
@@ -1101,6 +1120,7 @@ fn respond(
             body = b"<!doctype html><p>Forbidden</p>".to_vec();
         }
         "/missing.mdx"
+        | "/frame"
         | "/missing-redirect-target"
         | "/missing-html"
         | "/missing.html"
@@ -1124,20 +1144,29 @@ fn respond(
         }
         "/ambiguous-type" => {
             status = "404 Not Found";
-            headers = "Content-Type: text/markdown\r\nContent-Type: text/plain\r\n";
+            headers = "Content-Type: text/html\r\nContent-Type: text/markdown\r\nContent-Type: text/plain\r\n";
         }
         "/gone.md" => status = "410 Gone",
         "/unavailable.mdx" => {
             status = "503 Service Unavailable";
             headers = "Content-Type: text/plain\r\n";
         }
-        "/missing-attachment.md" => {
-            status = "404 Not Found";
-            headers = "Content-Type: text/markdown\r\nContent-Disposition: attachment\r\n";
+        "/unavailable" => {
+            status = "302 Found";
+            headers = "Location: /unavailable-html\r\nContent-Type: text/html\r\n";
         }
-        "/missing-range.md" => {
+        "/unavailable-html" => {
+            status = "503 Service Unavailable";
+            headers = "Content-Type: text/html; charset=utf-8\r\n";
+            body = b"<!doctype html><p>Unavailable</p>".to_vec();
+        }
+        "/missing-attachment" => {
             status = "404 Not Found";
-            headers = "Content-Type: text/markdown\r\nContent-Range: bytes 0-3/6\r\n";
+            headers = "Content-Type: text/html\r\nContent-Disposition: attachment\r\n";
+        }
+        "/missing-range" => {
+            status = "404 Not Found";
+            headers = "Content-Type: text/html\r\nContent-Range: bytes 0-3/6\r\n";
             body = b"part".to_vec();
         }
         "/partial.md" => status = "206 Partial Content",

@@ -168,7 +168,7 @@ impl Navigation {
                 if (status.is_client_error() || status.is_server_error())
                     && (matches!(
                         response_kind(url, &response.headers, filename.as_deref()),
-                        ResponseKind::Document(_) | ResponseKind::Svg
+                        ResponseKind::Document(_) | ResponseKind::Html | ResponseKind::Svg
                     ) || has_document_name(url, response, filename.as_deref())) =>
             {
                 self.reject(url.clone(), Rejection::HttpStatus(status.as_u16()));
