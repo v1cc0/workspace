@@ -6,22 +6,24 @@ use nsh_base::{
     text_view,
     text_view::{
         Block, CodeBlock, CustomNode, Document, Image, Inline, MarkdownExtension, MarkdownOptions,
-        MarkdownPlugin, MarkdownPlugins, ParseContext, Parser, PartStyle, TextViewImageContext,
-        TextViewStyles, mdast::Node,
+        MarkdownPlugin, MarkdownPlugins, ParseContext, Parser, PartStyle, TextView, TextViewApi,
+        TextViewImageContext, TextViewLinkPressEvent, TextViewRange, TextViewStyles, mdast::Node,
     },
     theme,
 };
 use nsh_core::{
-    element::{ImageSrc, InContext, Selection, StyleRefinement, blocking},
+    element::{ImageSrc, InContext, Selection, StyleRefinement, after_render, blocking},
     geometry::{Points, Size},
     keymap::When,
     prelude::*,
 };
-use nsh_shadcn::IconName;
+use nsh_shadcn::{ButtonVariant, IconName};
 use workspace_protocol::NoteFormat;
 
 use super::{
-    Feedback, Zoom, input_selection_menu, menu_action_icon, note_field,
+    Feedback, Zoom, action_button,
+    documents::{Documents, LinkBase, ReadOnlyDocument},
+    input_selection_menu, menu_action_icon, note_field,
     note_files::{NoteFiles, RecoveryMode, SaveMode},
     note_picker, selection_menu, status_text, title_field, vim,
 };
@@ -33,6 +35,7 @@ const NOTE_TEXT_SIZE: f32 = 15.0;
 pub(crate) struct NoteAssistant {
     pub(super) files: NoteFiles,
     rendered: Signal<bool>,
+    pub(super) documents: Documents,
 }
 
 impl NoteAssistant {
@@ -62,7 +65,10 @@ impl NoteAssistant {
     }
 
     pub fn apply(self, target: (u64, u64), action: Action) -> &'static str {
-        if self.target() != target || self.files.busy.get_untracked() {
+        if self.target() != target
+            || self.files.busy.get_untracked()
+            || untracked(|| self.documents.preview_visible())
+        {
             return "笔记已更改或仍在处理。请在当前笔记中重新请求。";
         }
         match action {
@@ -135,6 +141,7 @@ pub(crate) fn notes(
     draft: Signal<String>,
     browser: Signal<bool>,
     account: Account,
+    documents: Documents,
 ) -> (
     impl IntoElement,
     impl IntoIterator<Item = impl IntoElement>,
@@ -165,7 +172,7 @@ pub(crate) fn notes(
     });
     let save = move || files.run(files.save(SaveMode::Current));
     effect(move || {
-        if !browser.get() {
+        if !browser.get() && !documents.preview_visible() {
             on_key_with(
                 "mod+s",
                 KeyOptions {
@@ -190,9 +197,14 @@ pub(crate) fn notes(
         }
     });
     let rendered = signal(false);
-    let assistant = NoteAssistant { files, rendered };
+    let note_preview = element_ref();
+    let assistant = NoteAssistant {
+        files,
+        rendered,
+        documents,
+    };
     let mode = signal(vim::Mode::Off);
-    let editor = element_ref();
+    let editor = documents.editor;
     effect(move || {
         files.revision.get();
         rendered.set(false);
@@ -209,7 +221,7 @@ pub(crate) fn notes(
                 }
             },
             IconName::Eye,
-            || false,
+            move || documents.preview_visible(),
             move || rendered.update(|current| *current = !*current),
         ),
         menu_action_icon(
@@ -217,7 +229,7 @@ pub(crate) fn notes(
             "note-new",
             || "新建笔记",
             IconName::Plus,
-            move || files.busy.get(),
+            move || files.busy.get() || documents.preview_visible(),
             move || files.run(files.create()),
         ),
         menu_action_icon(
@@ -225,7 +237,9 @@ pub(crate) fn notes(
             "note-open-cloud",
             || "打开云端笔记",
             IconName::Cloud,
-            move || files.busy.get() || account.notes_user().is_none(),
+            move || {
+                files.busy.get() || account.notes_user().is_none() || documents.preview_visible()
+            },
             move || picker.set(account.notes_user().map(|user| (user, false))),
         ),
         menu_action_icon(
@@ -233,7 +247,9 @@ pub(crate) fn notes(
             "note-open-local",
             || "打开本机笔记",
             IconName::Folder,
-            move || files.busy.get() || account.local_user().is_none(),
+            move || {
+                files.busy.get() || account.local_user().is_none() || documents.preview_visible()
+            },
             move || picker.set(account.local_user().map(|user| (user, true))),
         ),
         menu_action_icon(
@@ -241,35 +257,35 @@ pub(crate) fn notes(
             "note-recover",
             || "恢复待同步笔记",
             IconName::RotateCcw,
-            move || files.busy.get() || account.local_user().is_none(),
+            move || {
+                files.busy.get() || account.local_user().is_none() || documents.preview_visible()
+            },
             move || files.run(files.recover(RecoveryMode::Manual)),
         ),
         menu_action_icon(
             zoom,
             "note-open",
-            move || {
-                if account.local_user().is_some() {
-                    "导入笔记源文件目录"
-                } else {
-                    "打开笔记源文件"
-                }
-            },
+            || "打开本机文档",
+            IconName::FileCode,
+            move || files.busy.get() || documents.preview_visible(),
+            move || files.run(files.open(documents)),
+        ),
+        menu_action_icon(
+            zoom,
+            "note-import-directory",
+            || "导入笔记源文件目录",
             IconName::FolderCode,
-            move || files.busy.get(),
             move || {
-                if account.local_user().is_some() {
-                    files.run(files.import_directory());
-                } else {
-                    files.run(files.open());
-                }
+                files.busy.get() || account.local_user().is_none() || documents.preview_visible()
             },
+            move || files.run(files.import_directory()),
         ),
         menu_action_icon(
             zoom,
             "note-save",
             || "保存",
             IconName::Download,
-            move || files.busy.get(),
+            move || files.busy.get() || documents.preview_visible(),
             save,
         ),
         menu_action_icon(
@@ -277,7 +293,7 @@ pub(crate) fn notes(
             "note-save-as",
             || "另存源文件",
             IconName::FileCode,
-            move || files.busy.get() || !files.can_export(),
+            move || files.busy.get() || !files.can_export() || documents.preview_visible(),
             move || files.run(files.save(SaveMode::Copy)),
         ),
         menu_action_icon(
@@ -285,7 +301,7 @@ pub(crate) fn notes(
             "note-save-pdf",
             || "另存为 PDF",
             IconName::FileText,
-            move || files.busy.get(),
+            move || files.busy.get() || documents.preview_visible(),
             move || files.run(files.save_pdf()),
         ),
         menu_action_icon(
@@ -299,7 +315,7 @@ pub(crate) fn notes(
                 }
             },
             IconName::Keyboard,
-            move || rendered.get(),
+            move || rendered.get() || documents.preview_visible(),
             move || {
                 mode.set(if mode.get_untracked() == vim::Mode::Off {
                     vim::Mode::Normal
@@ -314,7 +330,7 @@ pub(crate) fn notes(
             "note-delete",
             || "删除笔记",
             IconName::Trash2,
-            move || !files.can_delete(),
+            move || !files.can_delete() || documents.preview_visible(),
             move || files.run(files.delete()),
         ),
     ];
@@ -338,6 +354,10 @@ pub(crate) fn notes(
     );
 
     let page = view()
+        .style_when(
+            move || documents.preview_visible(),
+            |s| s.hidden().pointer_events(PointerEvents::None),
+        )
         .flex_1()
         .min_h_0()
         .gap(zoom.size(8.0))
@@ -366,7 +386,11 @@ pub(crate) fn notes(
                 vim::bind(
                     mode,
                     move || {
-                        focused.get() && !rendered.get() && !browser.get() && !files.deleting.get()
+                        focused.get()
+                            && !rendered.get()
+                            && !browser.get()
+                            && !files.deleting.get()
+                            && !documents.preview_visible()
                     },
                     selection,
                     draft,
@@ -418,6 +442,7 @@ pub(crate) fn notes(
                     generation.set(tunnel::generation());
                 });
                 scroll()
+                    .element_ref(&note_preview)
                     .test_id("markdown-document")
                     .label("笔记预览")
                     .focusable(true)
@@ -426,10 +451,26 @@ pub(crate) fn notes(
                     .min_h_0()
                     .p(zoom.size(8.0))
                     .child(dynamic(move || {
-                        preview(zoom, draft.get(), files.format.get(), assistant, generation)
+                        preview(
+                            zoom,
+                            draft.get(),
+                            files.format.get(),
+                            assistant,
+                            generation,
+                            documents,
+                            note_preview,
+                        )
                     }))
             },
         ));
+    let page = view()
+        .flex_1()
+        .min_h_0()
+        .child(page)
+        .child(dynamic(move || {
+            let linked = documents.preview.get()?;
+            Some(linked_document(zoom, documents, files, linked))
+        }));
     (page, actions, title, move || files.feedback(), assistant)
 }
 
@@ -554,54 +595,46 @@ fn preview(
     format: NoteFormat,
     notes: NoteAssistant,
     generation: Signal<Option<u64>>,
+    documents: Documents,
+    focus: ElementRef,
 ) -> impl IntoElement {
     let selection = signal(SharedString::default());
+    let from_web = matches!(notes.files.link_base.get(), Some(LinkBase::Web(_)));
     let parser = || {
+        if from_web {
+            return inert_preview_parser(format);
+        }
         note_preview_parser(
             format,
             &use_context::<MarkdownPlugins>().unwrap_or_default(),
         )
     };
-    let document = match inline_png_document(&markdown, parser) {
-        Some(parsed) => text_view().document(parsed),
-        None if format == NoteFormat::Mdx => text_view().document(parser().markdown(&markdown)),
-        None => text_view()
-            .markdown(markdown)
-            .extensions(vec![MarkdownExtension::language("mermaid", "mermaid")]),
-    };
-    let document = document
+    let parsed =
+        inline_png_document(&markdown, parser).unwrap_or_else(|| parser().markdown(&markdown));
+    let anchors = document_anchors(&parsed);
+    let text_ref = component_ref::<TextView>();
+    let document = text_view()
+        .document(parsed)
+        .component_ref(&text_ref)
         .selectable(true)
+        .on_link_press(move |event: &TextViewLinkPressEvent| {
+            let base = notes.files.link_base.get();
+            documents.follow(event.url.as_str(), base, focus, notes.files, |fragment| {
+                reveal_anchor(documents, &anchors, text_ref, fragment);
+            });
+        })
         .on_selection_change(move |event: &nsh_base::text_view::TextViewSelectionEvent| {
             selection.set(event.text.clone())
         })
-        .styles(move || {
-            let part = |size: f32, leading: f32| {
-                let scaled = size * zoom.factor();
-                Some(PartStyle(
-                    StyleRefinement::default()
-                        .text_size(px(scaled))
-                        .line_height(nsh_core::LineHeight::from(px(scaled * leading)))
-                        .into(),
-                ))
-            };
-            TextViewStyles {
-                root: part(NOTE_TEXT_SIZE, 1.7),
-                heading1: part(27.0, 1.25),
-                heading2: part(20.0, 1.35),
-                heading3: part(17.0, 1.35),
-                heading4: part(NOTE_TEXT_SIZE, 1.35),
-                heading5: part(NOTE_TEXT_SIZE, 1.35),
-                heading6: part(NOTE_TEXT_SIZE, 1.35),
-                code_block_code: part(NOTE_TEXT_SIZE, 1.6),
-                code: part(NOTE_TEXT_SIZE, 1.6),
-                table: part(NOTE_TEXT_SIZE, 1.55),
-                ..Default::default()
-            }
-        })
+        .styles(move || preview_styles(zoom))
         .render_custom(move |node: &CustomNode| mermaid_preview(zoom, &node.text))
         .render_image(
             move |InContext(source, _): &InContext<Image, TextViewImageContext>| {
-                render_note_image(zoom, source, generation)
+                if from_web {
+                    image_status("[图片未加载]")
+                } else {
+                    render_note_image(zoom, source, generation)
+                }
             },
         )
         .w_full()
@@ -612,6 +645,243 @@ fn preview(
         move || selection.get_untracked().to_string(),
         notes,
     )
+}
+
+fn linked_document(
+    zoom: Zoom,
+    documents: Documents,
+    files: NoteFiles,
+    linked: Arc<ReadOnlyDocument>,
+) -> impl IntoElement {
+    let show_source = signal(linked.web.is_none());
+    let title = linked.title.clone();
+    let source = linked.source.clone();
+    let content = Arc::clone(&linked);
+    let copy = Arc::clone(&linked);
+    let web = linked.web.is_some();
+    view()
+        .style_when(
+            move || !documents.preview_visible(),
+            |s| s.hidden().pointer_events(PointerEvents::None),
+        )
+        .flex_1()
+        .min_h_0()
+        .gap(zoom.size(8.0))
+        .child(
+            text(title)
+                .element_ref(&documents.preview_heading)
+                .role(AccessibilityRole::Header)
+                .focusable(true)
+                .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
+                .test_id("linked-document-title")
+                .truncate()
+                .text_size(zoom.size(16.0)),
+        )
+        .child(
+            view()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(zoom.size(6.0))
+                .child(
+                    action_button(
+                        zoom,
+                        "linked-document-back",
+                        || "返回来源",
+                        ButtonVariant::Secondary,
+                        || false,
+                        move || documents.back(),
+                    )
+                    .icon(Some(IconName::ArrowLeft)),
+                )
+                .child(when(
+                    move || web,
+                    move || {
+                        action_button(
+                            zoom,
+                            "linked-document-source",
+                            move || {
+                                if show_source.get() {
+                                    "阅读预览"
+                                } else {
+                                    "查看原文"
+                                }
+                            },
+                            ButtonVariant::Secondary,
+                            || false,
+                            move || show_source.update(|value| *value = !*value),
+                        )
+                    },
+                ))
+                .child(when(
+                    move || web,
+                    move || {
+                        let copy = Arc::clone(&copy);
+                        action_button(
+                            zoom,
+                            "linked-document-edit-copy",
+                            || "编辑副本",
+                            ButtonVariant::Secondary,
+                            move || files.busy.get(),
+                            move || {
+                                let copy = Arc::clone(&copy);
+                                files.run(async move {
+                                    if let Some((url, format)) = &copy.web
+                                        && files.confirm_discard().await
+                                        && untracked(|| documents.preview_visible())
+                                        && documents.preview.with_untracked(|current| {
+                                            current
+                                                .as_ref()
+                                                .is_some_and(|current| Arc::ptr_eq(current, &copy))
+                                        })
+                                    {
+                                        files.open_remote_copy(url, *format, copy.source.as_str());
+                                        documents.show_editor();
+                                    }
+                                });
+                            },
+                        )
+                    },
+                )),
+        )
+        .child(
+            scroll()
+                .flex_1()
+                .min_h_0()
+                .p(zoom.size(8.0))
+                .test_id("linked-document-body")
+                .child(dynamic(move || {
+                    if show_source.get() {
+                        return text(source.clone())
+                            .selectable(true)
+                            .font_family(nsh_core::element::FONT_MONO)
+                            .text_size(zoom.size(NOTE_TEXT_SIZE))
+                            .into_element();
+                    }
+                    let Some((url, format)) = &content.web else {
+                        return text("").into_element();
+                    };
+                    let base = LinkBase::Web(url.clone());
+                    let parsed = inert_preview_parser(*format).markdown(content.source.as_str());
+                    let anchors = document_anchors(&parsed);
+                    let text_ref = component_ref::<TextView>();
+                    if let Some(fragment) = url.fragment() {
+                        let range = anchor_range(&anchors, fragment);
+                        after_render(move || {
+                            if let (Some(range), Some(api)) = (range, text_ref.api::<TextViewApi>())
+                            {
+                                api.reveal_range(range);
+                            }
+                        });
+                    }
+                    text_view()
+                        .document(parsed)
+                        .component_ref(&text_ref)
+                        .selectable(true)
+                        .styles(move || preview_styles(zoom))
+                        .render_image(|_: &_| text("[图片未加载]"))
+                        .on_link_press(move |event: &TextViewLinkPressEvent| {
+                            documents.follow(
+                                event.url.as_str(),
+                                Some(base.clone()),
+                                documents.preview_heading,
+                                files,
+                                |fragment| {
+                                    reveal_anchor(documents, &anchors, text_ref, fragment);
+                                },
+                            );
+                        })
+                        .into_element()
+                })),
+        )
+}
+
+fn inert_preview_parser(format: NoteFormat) -> Parser {
+    let parser = Parser::new().options(MarkdownOptions {
+        html: false,
+        mdx: format == NoteFormat::Mdx,
+        ..Default::default()
+    });
+    if format == NoteFormat::Mdx {
+        parser.plugin(InertMdx)
+    } else {
+        parser
+    }
+}
+
+fn document_anchors(document: &Document) -> Vec<(String, u32)> {
+    let mut offset = 0;
+    let mut anchors = Vec::new();
+    for block in &document.blocks {
+        if offset > 0 {
+            offset += 2;
+        }
+        if let Block::Heading {
+            anchor: Some(anchor),
+            ..
+        } = block
+        {
+            anchors.push((anchor.clone(), offset));
+        }
+        offset += block.plain_text().encode_utf16().count() as u32;
+    }
+    anchors
+}
+
+fn anchor_range(anchors: &[(String, u32)], fragment: &str) -> Option<TextViewRange> {
+    let name = percent_encoding::percent_decode_str(fragment)
+        .decode_utf8()
+        .ok()?;
+    let start = if name.is_empty() {
+        0
+    } else {
+        anchors
+            .iter()
+            .find(|(anchor, _)| anchor == name.as_ref())?
+            .1
+    };
+    Some(TextViewRange::new(start, start + 1))
+}
+
+fn reveal_anchor(
+    documents: Documents,
+    anchors: &[(String, u32)],
+    text_ref: ComponentRef<TextView>,
+    fragment: &str,
+) {
+    if let (Some(range), Some(api)) = (
+        anchor_range(anchors, fragment),
+        text_ref.api::<TextViewApi>(),
+    ) {
+        api.reveal_range(range);
+    } else {
+        documents.report("没有找到链接指向的标题。");
+    }
+}
+
+fn preview_styles(zoom: Zoom) -> TextViewStyles {
+    let part = |size: f32, leading: f32| {
+        let scaled = size * zoom.factor();
+        Some(PartStyle(
+            StyleRefinement::default()
+                .text_size(px(scaled))
+                .line_height(nsh_core::LineHeight::from(px(scaled * leading)))
+                .into(),
+        ))
+    };
+    TextViewStyles {
+        root: part(NOTE_TEXT_SIZE, 1.7),
+        heading1: part(27.0, 1.25),
+        heading2: part(20.0, 1.35),
+        heading3: part(17.0, 1.35),
+        heading4: part(NOTE_TEXT_SIZE, 1.35),
+        heading5: part(NOTE_TEXT_SIZE, 1.35),
+        heading6: part(NOTE_TEXT_SIZE, 1.35),
+        code_block_code: part(NOTE_TEXT_SIZE, 1.6),
+        code: part(NOTE_TEXT_SIZE, 1.6),
+        table: part(NOTE_TEXT_SIZE, 1.55),
+        ..Default::default()
+    }
 }
 
 fn render_note_image(zoom: Zoom, source: &Image, generation: Signal<Option<u64>>) -> AnyElement {
@@ -826,4 +1096,40 @@ mod selection_tests {
         assert!(selection_markdown(&"x".repeat(12_001)).is_none());
         assert!(selection_markdown("not\0text").is_none());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn document_anchors_use_text_view_utf16_offsets() {
+    let document = inert_preview_parser(NoteFormat::Markdown)
+        .markdown("🙂\n\n# 标题\n\n# 标题\n\n[跳转](#标题-1)");
+    let anchors = document_anchors(&document);
+    assert_eq!(
+        anchor_range(&anchors, "%E6%A0%87%E9%A2%98"),
+        Some(TextViewRange::new(4, 5))
+    );
+    assert_eq!(
+        anchor_range(&anchors, "标题-1"),
+        Some(TextViewRange::new(8, 9))
+    );
+    assert_eq!(anchor_range(&anchors, "missing"), None);
+}
+
+#[cfg(test)]
+#[test]
+fn inert_preview_disables_html_links_but_keeps_markdown_links() {
+    let document = inert_preview_parser(NoteFormat::Markdown).markdown(
+        "[normal](https://example.test/guide.md) <a href=\"https://example.test/html\">html</a>",
+    );
+    let [Block::Paragraph { content, .. }] = document.blocks.as_slice() else {
+        panic!("expected a paragraph");
+    };
+    let links: Vec<_> = content
+        .iter()
+        .filter_map(|inline| match inline {
+            Inline::Link { url, .. } => Some(url.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(links, ["https://example.test/guide.md"]);
 }

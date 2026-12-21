@@ -1,6 +1,10 @@
 use std::{io::Write, sync::Arc};
 
-use nsh_base::{text_view, text_view::MarkdownOptions, theme};
+use nsh_base::{
+    text_view,
+    text_view::{MarkdownOptions, TextViewLinkPressEvent},
+    theme,
+};
 use nsh_core::{
     element::{ImageSrc, ScrollEvent, announce_for_accessibility, blocking},
     file_dialog::{FileFilter, SaveDialog},
@@ -97,6 +101,18 @@ pub(super) fn transcript(
                                 },
                             )
                             .render_image(|_: &_| text("[图片未加载]"))
+                            .on_link_press(move |event: &TextViewLinkPressEvent| {
+                                let documents = notes.documents;
+                                documents.follow(
+                                    event.url.as_str(),
+                                    None,
+                                    input,
+                                    notes.files,
+                                    |_| {
+                                        documents.report("此链接没有可跳转的文档预览。");
+                                    },
+                                );
+                            })
                             .text_size(zoom.size(14.0))
                             .text_color(move || theme().foreground),
                         move || response_selection.get_untracked().to_string(),

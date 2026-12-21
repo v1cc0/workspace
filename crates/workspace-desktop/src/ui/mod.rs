@@ -1,4 +1,5 @@
 pub(crate) mod assistant;
+pub(crate) mod documents;
 mod menus;
 mod note_files;
 mod note_picker;
@@ -326,15 +327,21 @@ pub(crate) fn status_bar(
     account: impl Fn() -> Feedback + Copy + 'static,
     remote: impl Fn() -> Feedback + Copy + 'static,
     notes: impl Fn() -> Feedback + Copy + 'static,
+    document_error: Signal<Option<Diagnostic>>,
     search: impl IntoElement,
 ) -> impl IntoElement {
     let side = || view().flex_1().min_w_0();
     let errors = move || {
         let page = if browser.get() { remote() } else { notes() };
-        [account().error, page.error, zoom.save_failed.get()]
-            .into_iter()
-            .flatten()
-            .collect::<Vec<_>>()
+        [
+            account().error,
+            page.error,
+            document_error.get(),
+            zoom.save_failed.get(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
     };
     view()
         .test_id("workspace-status")

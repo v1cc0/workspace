@@ -6,6 +6,7 @@ mod atomic_file;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub mod browser;
 mod config;
+pub mod document;
 mod local_db;
 #[cfg(target_os = "linux")]
 mod login_tunnel;
@@ -97,13 +98,19 @@ fn workspace(persistence: ui::ZoomPersistence) -> impl IntoElement {
     let zoom = ui::Zoom::install(persistence);
     let draft = signal(SAMPLE.to_owned());
     let browser_mode = signal(false);
+    let documents = ui::documents::Documents::new(browser_mode);
     let (account, account_status, account_state) = account::account_control(zoom);
     let assistant_panel = ui::assistant::AssistantPanel::new();
     let (editor, note_actions, title, notes_status, note_assistant) =
-        ui::notes(zoom, draft, browser_mode, account_state);
+        ui::notes(zoom, draft, browser_mode, account_state, documents);
     #[cfg(any(target_os = "linux", target_os = "windows"))]
-    let (browser, sites_menu, browser_status) =
-        browser::browser_view(zoom, browser_mode, note_assistant, assistant_panel);
+    let (browser, sites_menu, browser_status) = browser::browser_view(
+        zoom,
+        browser_mode,
+        note_assistant,
+        assistant_panel,
+        documents,
+    );
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     let browser_status = ui::Feedback::default;
     #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -119,7 +126,10 @@ fn workspace(persistence: ui::ZoomPersistence) -> impl IntoElement {
     let hide = |style: StyleRefinement| style.hidden().pointer_events(PointerEvents::None);
     let left = view().flex_1().min_w_0().child(
         view()
-            .style_when(move || browser_mode.get(), hide)
+            .style_when(
+                move || browser_mode.get() || documents.preview_visible(),
+                hide,
+            )
             .child(title),
     );
     let navigation = ui::navigation_tabs(
@@ -198,7 +208,8 @@ fn workspace(persistence: ui::ZoomPersistence) -> impl IntoElement {
             browser_mode,
             account_status,
             browser_status,
-            notes_status,
+            move || documents.notes_feedback(notes_status()),
+            documents.error,
             ui::search::workspace_search(
                 zoom,
                 browser_mode,

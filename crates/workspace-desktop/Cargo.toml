@@ -13,6 +13,7 @@ nsh-platform-gpui = { version = "0.10.1", default-features = false, features = [
 
 [dependencies]
 anyhow = "1"
+cap-std = "4.0.3"
 httparse = "1"
 log = "0.4"
 rustls-platform-verifier = "0.7.1"
@@ -23,6 +24,7 @@ nsh-shadcn = "0.1.3"
 markdown = "1.0.0"
 markdown2pdf = { version = "1.6.2", default-features = false }
 mermaid-rs-renderer = { version = "0.3.1", default-features = false }
+percent-encoding = "2.3.2"
 env_logger = "0.11"
 base64 = "0.23.1"
 eventsource-stream2 = "0.4.0"
@@ -51,8 +53,10 @@ axum = "0.8.9"
 rcgen = "0.14"
 tokio = { version = "1.54.1", features = ["macros", "net"] }
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
 secret-service = { version = "6.0.0", features = ["crypto-rust"] }
 
 [target.'cfg(windows)'.dependencies]

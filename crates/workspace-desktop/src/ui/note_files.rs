@@ -10,9 +10,18 @@ use nsh_core::{
 
 mod cloud;
 
-use super::{Diagnostic, Feedback};
+use super::{
+    Diagnostic, Feedback,
+    documents::{Documents, LinkBase},
+};
 use crate::{
-    account::Account, atomic_file, note_file, note_outbox::Outbox, note_pdf, session::Error,
+    account::Account,
+    atomic_file,
+    document::{LocalDocument, LocalDocumentRoot},
+    note_file,
+    note_outbox::Outbox,
+    note_pdf,
+    session::Error,
 };
 use cloud::CloudNote;
 
@@ -36,6 +45,8 @@ pub(super) struct NoteFiles {
     pub busy: Signal<bool>,
     pub deleting: Signal<bool>,
     path: Signal<Option<PathBuf>>,
+    pub(super) local_only: Signal<bool>,
+    pub(super) link_base: Stored<Option<LinkBase>>,
     saved: Signal<Arc<NoteText>>,
     baseline: Signal<Arc<NoteText>>,
     error: Signal<Option<Diagnostic>>,
@@ -63,6 +74,8 @@ impl NoteFiles {
             busy: signal(false),
             deleting: signal(false),
             path: signal(None),
+            local_only: signal(false),
+            link_base: stored(None),
             saved: signal(Arc::default()),
             baseline: signal(Arc::new(NoteText {
                 title: String::new(),
@@ -91,6 +104,7 @@ impl NoteFiles {
         effect(move || {
             let user = files.account.notes_user();
             if user.is_some()
+                && !files.local_only.get()
                 && files.checked_outbox.get() != user
                 && !files.busy.get()
                 && files
@@ -143,7 +157,10 @@ impl NoteFiles {
     }
 
     pub fn can_export(self) -> bool {
-        self.has_path() || self.account.notes_user().is_some() || self.note_owner.get().is_some()
+        self.local_only.get()
+            || self.has_path()
+            || self.account.notes_user().is_some()
+            || self.note_owner.get().is_some()
     }
 
     pub fn change_title(self, title: &str) {
@@ -164,7 +181,7 @@ impl NoteFiles {
     fn edited(self) {
         self.edit_revision.update(|revision| *revision += 1);
         self.notice.set(None);
-        if self.note_owner.get_untracked().is_none() {
+        if !self.local_only.get_untracked() && self.note_owner.get_untracked().is_none() {
             self.note_owner.set(self.account.local_user());
         }
         if self.cloud_error.get_untracked() == Some(Error::NoteTooLarge) {
@@ -211,6 +228,8 @@ impl NoteFiles {
         Feedback {
             message: if let Some(notice) = self.notice.get() {
                 notice.into()
+            } else if self.local_only.get() && !self.has_path() {
+                "本机文档 · 使用「另存源文件」保留修改".into()
             } else {
                 (if self.checkpointed() && (error.is_some() || owner != user) {
                     "笔记已保存在本机 · 待同步"
@@ -264,37 +283,72 @@ impl NoteFiles {
                 .is_ok_and(|result| result.action.as_deref() == Some("discard"))
     }
 
-    pub async fn open(self) {
+    pub async fn open(self, documents: Documents) {
         self.error.set(None);
         let dialog = OpenDialog::files()
-            .title("打开笔记源文件")
-            .filter(FileFilter::new("Markdown / MDX", ["md", "markdown", "mdx"]));
+            .title("打开本机文档")
+            .filter(FileFilter::new(
+                "文档",
+                ["md", "markdown", "mdx", "htm", "html", "svg"],
+            ));
         let Some(path) = self.pick_file(dialog).await else {
             return;
         };
-        if note_file::format(&path).is_none() {
-            return self.report(
-                "文件格式无效",
-                "所选文件不是 Markdown 或 MDX 文件。",
-                "选择扩展名为 .md、.markdown 或 .mdx 的文件。",
-            );
+        match blocking(move || {
+            LocalDocumentRoot::from_picked_file(&path).map(|document| (path, document))
+        })
+        .await
+        {
+            Ok(Ok((path, document))) => documents.open_picked(self, path, document).await,
+            Ok(Err(error)) => documents.local_error(&error),
+            Err(_) => documents.report("无法读取本机文件。"),
         }
-        let opened = blocking(move || note_file::read_source(&path).map(|text| (path, text)))
-            .await
-            .unwrap_or_else(|error| Err(io::Error::other(error)));
-        let (path, text) = match opened {
-            Ok(opened) => opened,
-            Err(error) => {
-                return self.report(
-                    "无法读取笔记",
-                    format!("读取文件失败（{:?}）", error.kind()),
-                    "确认文件可访问、使用 UTF-8 编码，且不超过 1 MiB。",
-                );
-            }
-        };
-        if self.confirm_discard().await && self.account.local_user().is_none() {
-            self.replace(Arc::new(text), Some(path), None, None);
-        }
+    }
+
+    pub(super) fn open_document(
+        self,
+        mut document: LocalDocument,
+        format: NoteFormat,
+        path: Option<PathBuf>,
+    ) {
+        let text = Arc::new(NoteText {
+            title: source_title(
+                document
+                    .relative_path()
+                    .file_stem()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or_default(),
+            ),
+            markdown: std::mem::take(&mut document.source),
+            format,
+        });
+        self.replace_local(text, path, Some(LinkBase::Local(Arc::new(document))));
+    }
+
+    pub(super) fn open_remote_copy(self, url: &url::Url, format: NoteFormat, source: &str) {
+        self.replace_local(
+            Arc::new(NoteText {
+                title: source_title(
+                    url.path_segments()
+                        .and_then(Iterator::last)
+                        .filter(|name| !name.is_empty())
+                        .unwrap_or("文档副本"),
+                ),
+                markdown: source.to_owned(),
+                format,
+            }),
+            None,
+            Some(LinkBase::Web(url.clone())),
+        );
+        self.baseline.set(Arc::default());
+    }
+
+    fn replace_local(self, text: Arc<NoteText>, path: Option<PathBuf>, base: Option<LinkBase>) {
+        batch(|| {
+            self.replace(text, path, None, None);
+            self.link_base.replace(base);
+            self.local_only.set(true);
+        });
     }
 
     async fn pick_file(self, dialog: OpenDialog) -> Option<PathBuf> {
@@ -318,6 +372,8 @@ impl NoteFiles {
         owner: Option<i64>,
         cloud: Option<CloudNote>,
     ) {
+        self.link_base.replace(None);
+        self.local_only.set(false);
         self.saved.set(if path.is_some() {
             Arc::clone(&text)
         } else {
@@ -493,7 +549,7 @@ impl NoteFiles {
         self.error.set(None);
         self.notice.set(None);
         let save_current = matches!(mode, SaveMode::Current);
-        if save_current && self.account.local_user().is_some() {
+        if save_current && !self.local_only.get_untracked() && self.account.local_user().is_some() {
             self.sync().await;
             if !self.has_path() {
                 return;
@@ -560,6 +616,9 @@ impl NoteFiles {
                 batch(|| {
                     record_source_save(self.saved, self.baseline, text, format);
                     self.path.set(Some(path));
+                    if matches!(self.link_base.get(), Some(LinkBase::Local(_))) && !replacing {
+                        self.link_base.replace(None);
+                    }
                 });
                 announce_for_accessibility("笔记已保存到本地");
             }
@@ -606,6 +665,13 @@ impl NoteFiles {
             .set(Some(Diagnostic::new(summary, detail, suggestion)));
         announce_for_accessibility(summary);
     }
+}
+
+fn source_title(name: &str) -> String {
+    name.chars()
+        .filter(|c| !c.is_control())
+        .take(workspace_protocol::NOTE_TITLE_LIMIT as usize)
+        .collect()
 }
 
 fn record_source_save(

@@ -166,7 +166,10 @@ mod tests {
         let original = dir.path().join("输入.MDX");
         let copy = dir.path().join("输出.mdx");
         fs::write(&original, source).unwrap();
-        assert_eq!(import_paths(dir.path()).unwrap(), [original.clone()]);
+        assert_eq!(
+            import_paths(dir.path()).unwrap(),
+            std::slice::from_ref(&original)
+        );
         let (_, note) = import_text(&original).unwrap();
         assert_eq!(note.format, NoteFormat::Mdx);
         assert_eq!(note.markdown, source);

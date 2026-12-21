@@ -30,7 +30,7 @@ impl NoteFiles {
     pub(super) fn needs_sync(self) -> bool {
         let owner = self.note_owner.get();
         let user = self.account.notes_user();
-        if user.is_none() || (owner.is_some() && owner != user) {
+        if self.local_only.get() || user.is_none() || (owner.is_some() && owner != user) {
             return false;
         }
         self.cloud.with(|state| match state {
@@ -42,7 +42,8 @@ impl NoteFiles {
     }
 
     pub(super) fn needs_checkpoint(self) -> bool {
-        self.note_owner.get().is_some()
+        !self.local_only.get()
+            && self.note_owner.get().is_some()
             && (self.dirty() || self.local_text.with(Option::is_some))
             && !self.checkpointed()
     }

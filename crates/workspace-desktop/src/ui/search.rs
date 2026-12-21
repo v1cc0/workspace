@@ -128,7 +128,8 @@ fn search_panel(
     });
     let current = computed(move || {
         let needle = submitted.get().to_lowercase();
-        !needle.is_empty()
+        !files.local_only.get()
+            && !needle.is_empty()
             && page.get() == 0
             && (files
                 .title
@@ -245,7 +246,7 @@ fn search_panel(
                                         || false,
                                         move || {
                                             open.set(false);
-                                            browser.set(false);
+                                            notes.documents.show_editor();
                                         },
                                     )
                                     .icon(Some(IconName::FileText))
@@ -280,10 +281,14 @@ fn search_panel(
                                             open.set(false);
                                             browser.set(false);
                                             files.run(async move {
+                                                let revision = files.revision.get_untracked();
                                                 if is_local {
                                                     files.open_local(owner, note.id).await;
                                                 } else {
                                                     files.open_cloud(owner, note.id).await;
+                                                }
+                                                if files.revision.get_untracked() != revision {
+                                                    notes.documents.show_editor();
                                                 }
                                             });
                                         },

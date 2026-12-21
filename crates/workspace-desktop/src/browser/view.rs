@@ -1,14 +1,21 @@
 use nsh_core::{JsonValue, prelude::*};
 use nsh_shadcn::{ButtonVariant, IconName};
-use workspace_protocol::servo::normalize_url;
+use url::Url;
+use workspace_protocol::{
+    NoteFormat,
+    servo::{MAX_DOCUMENT_BYTES, MAX_DOCUMENT_URL_BYTES, is_web_url},
+};
 
 use super::{
     menu::{MenuAt, browser_context_menu},
     servo::{BROWSER, Route},
 };
 use crate::ui::{
-    Diagnostic, Feedback, NoteAssistant, Zoom, action_button, assistant::AssistantPanel,
-    browser_address, browser_network_action, external_browser_error, menu_action_icon,
+    Diagnostic, Feedback, NoteAssistant, Zoom, action_button,
+    assistant::AssistantPanel,
+    browser_address, browser_network_action,
+    documents::{Documents, address_url},
+    external_browser_error, menu_action_icon,
 };
 
 #[derive(Clone, PartialEq)]
@@ -31,12 +38,13 @@ pub(crate) fn browser_view(
     selected: Signal<bool>,
     notes: NoteAssistant,
     assistant: AssistantPanel,
+    documents: Documents,
 ) -> (
     impl IntoElement,
     impl IntoIterator<Item = impl IntoElement>,
     impl Fn() -> Feedback + Copy,
 ) {
-    let field = element_ref();
+    let field = documents.browser_field;
     effect(move || {
         if selected.get() {
             on_key_with(
@@ -93,6 +101,9 @@ pub(crate) fn browser_view(
             batch(|| {
                 if current.0 != previous.0 && !local.get_untracked() {
                     reset();
+                    if documents.has_remote_origin() {
+                        documents.remote_error("云端网络已切换。请重试。");
+                    }
                     address.set(String::new());
                 }
                 cloud.set(current);
@@ -135,21 +146,30 @@ pub(crate) fn browser_view(
         }
     });
 
-    let navigate = move |value: &str| {
+    let navigate_url = move |url: Url| {
         let route = if local.get_untracked() {
             Route::Local
         } else {
             let status = cloud_status();
             if !status.1 || status.0 != cloud.get_untracked().0 {
+                documents.remote_error("云端网络暂不可用。可在「浏览」菜单切换到本机网络后重试。");
                 return;
             }
             Route::Cloud(status.0)
         };
-        if let Some(url) = normalize_url(value) {
+        let url = url.to_string();
+        batch(|| {
             address.set(url.clone());
             loaded_url.replace(None);
-            navigation.update(|entry| *entry = (url, entry.1.wrapping_add(1), route));
             page.set(PageStatus::Loading);
+            navigation.update(|entry| *entry = (url, entry.1.wrapping_add(1), route));
+        });
+    };
+    let navigate = move |value: &str| {
+        documents.clear_remote_origin();
+        documents.error.set(None);
+        if let Some(url) = address_url(value) {
+            navigate_url(url);
         } else {
             page.set(PageStatus::Failed(Diagnostic::new(
                 "网址格式无效",
@@ -158,8 +178,15 @@ pub(crate) fn browser_view(
             )));
         }
     };
+    effect(move || {
+        let (_, request) = documents.remote_request.get();
+        if let Some(url) = request {
+            untracked(|| navigate_url(url));
+        }
+    });
 
     let network_action = browser_network_action(zoom, local, move || {
+        documents.clear_remote_origin();
         let use_local = !local.get_untracked();
         let reopen = loaded_url.get().filter(|_| !use_local && cloud_status().1);
         batch(|| {
@@ -176,15 +203,15 @@ pub(crate) fn browser_view(
         "browser-open-external",
         || "在默认浏览器打开",
         IconName::ExternalLink,
-        move || !local.get() || address.with(|value| normalize_url(value).is_none()),
+        move || !local.get() || address.with(|value| address_url(value).is_none()),
         move || {
             if !local.get_untracked() {
                 return;
             }
-            let Some(url) = normalize_url(&address.get_untracked()) else {
+            let Some(url) = address_url(&address.get_untracked()) else {
                 return;
             };
-            let opened = open_url(url);
+            let opened = open_url(url.as_str());
             owner.run(|| {
                 spawn(async move {
                     if !opened.await {
@@ -228,7 +255,10 @@ pub(crate) fn browser_view(
                         || "后退",
                         ButtonVariant::Secondary,
                         move || !available() || !history.get().0,
-                        move || back.update(|value| *value += 1),
+                        move || {
+                            documents.clear_remote_origin();
+                            back.update(|value| *value += 1);
+                        },
                     )
                     .icon(Some(IconName::ArrowLeft)),
                 )
@@ -239,7 +269,10 @@ pub(crate) fn browser_view(
                         || "前进",
                         ButtonVariant::Secondary,
                         move || !available() || !history.get().1,
-                        move || forward.update(|value| *value += 1),
+                        move || {
+                            documents.clear_remote_origin();
+                            forward.update(|value| *value += 1);
+                        },
                     )
                     .icon(Some(IconName::ArrowRight)),
                 )
@@ -250,7 +283,10 @@ pub(crate) fn browser_view(
                         || "刷新",
                         ButtonVariant::Secondary,
                         move || !available() || navigation.get().0.is_empty(),
-                        move || reload.update(|value| *value += 1),
+                        move || {
+                            documents.clear_remote_origin();
+                            reload.update(|value| *value += 1);
+                        },
                     )
                     .icon(Some(IconName::RefreshCw)),
                 )
@@ -348,6 +384,27 @@ pub(crate) fn browser_view(
                                         address.set(uri.to_owned());
                                     }
                                 }
+                                "document" => {
+                                    clear_context();
+                                    if let Some((url, format, source)) = document_data(&event.data)
+                                    {
+                                        page.set(PageStatus::Idle);
+                                        documents.open_remote(url, format, source.to_owned());
+                                    } else {
+                                        page.set(PageStatus::Idle);
+                                        documents.remote_error("浏览引擎返回了无效的文档。");
+                                    }
+                                }
+                                "documentError" => {
+                                    clear_context();
+                                    page.set(PageStatus::Idle);
+                                    documents.remote_error(
+                                        event
+                                            .data
+                                            .as_str()
+                                            .unwrap_or("浏览引擎未提供文档错误信息。"),
+                                    );
+                                }
                                 "loaded" => page.set(PageStatus::Idle),
                                 "loading" => {
                                     clear_context();
@@ -355,6 +412,16 @@ pub(crate) fn browser_view(
                                 }
                                 "error" => {
                                     clear_context();
+                                    if documents.has_remote_origin() {
+                                        page.set(PageStatus::Idle);
+                                        documents.remote_error(
+                                            event
+                                                .data
+                                                .as_str()
+                                                .unwrap_or("浏览引擎未提供错误信息。"),
+                                        );
+                                        return;
+                                    }
                                     page.set(PageStatus::Failed(Diagnostic::new(
                                         "网页加载失败",
                                         event
@@ -391,4 +458,55 @@ pub(crate) fn browser_view(
         [network_action, open_external].into_iter().chain(sites),
         feedback,
     )
+}
+
+fn document_data(data: &JsonValue) -> Option<(Url, NoteFormat, &str)> {
+    let [url, format, source] = data.as_array()?.as_slice() else {
+        return None;
+    };
+    let url = url.as_str()?;
+    if url.len() > MAX_DOCUMENT_URL_BYTES || url.contains('\\') || url.chars().any(char::is_control)
+    {
+        return None;
+    }
+    let url = Url::parse(url).ok().filter(is_web_url)?;
+    let format = match format.as_str()? {
+        "markdown" => NoteFormat::Markdown,
+        "mdx" => NoteFormat::Mdx,
+        _ => return None,
+    };
+    let source = source.as_str()?;
+    (1..=MAX_DOCUMENT_BYTES)
+        .contains(&source.len())
+        .then_some((url, format, source))
+}
+
+#[cfg(test)]
+#[test]
+fn document_data_validates_tuple_and_preserves_source() {
+    use serde_json::json;
+    let data = json!([
+        "https://example.test/redirected?x=1#title",
+        "mdx",
+        "<Card />\r\n中文🙂"
+    ]);
+    let (url, format, source) = document_data(&data).unwrap();
+    assert_eq!(url.fragment(), Some("title"));
+    assert_eq!(format, NoteFormat::Mdx);
+    assert_eq!(source, "<Card />\r\n中文🙂");
+    for data in [
+        json!(["https://example.test/a", "html", "<script>ignored</script>"]),
+        json!(["file:///tmp/a.md", "markdown", "body"]),
+        json!(["https://user@example.test/a", "markdown", "body"]),
+        json!(["https://example.test/a", "markdown", ""]),
+        json!([
+            "https://example.test/a",
+            "markdown",
+            "x".repeat(MAX_DOCUMENT_BYTES + 1)
+        ]),
+        json!(["https://example.test/a", "markdown", 4]),
+        json!(["https://example.test/a", "markdown", "body", "extra"]),
+    ] {
+        assert!(document_data(&data).is_none());
+    }
 }
