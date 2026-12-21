@@ -5143,7 +5143,9 @@ dependencies = [
 
 [[package]]
 name = "nsh-shadcn"
-version = "0.1.2"
+version = "0.1.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c2d270cd02e883039ef6199b9e7c3aa7c89333ce6f81105f4e6b3f7dc9c00fa6"
 dependencies = [
  "chrono",
  "nsh-base",

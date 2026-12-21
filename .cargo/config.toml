@@ -1,5 +1,4 @@
 # NSH generates a separate Cargo workspace for its headless runner.
 [patch.crates-io]
 nsh-platform-gpui = { path = "vendor/nsh-platform-gpui" }
-nsh-shadcn = { path = "vendor/nsh-shadcn" }
 gpui-fast-windows = { path = "vendor/gpui-fast-windows" }
