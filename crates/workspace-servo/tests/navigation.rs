@@ -203,15 +203,21 @@ fn servo_navigation_observes_the_real_final_top_level_response() {
         assert_eq!(count(final_path), 1, "{final_path}");
     }
 
-    for (target, final_path, missing_document) in [
-        ("/missing.mdx", "/missing.mdx", true),
-        ("/gone.md", "/gone.md", true),
-        ("/missing.MARKDOWN", "/missing-redirect-target", true),
-        ("/missing-html", "/missing-html", false),
-        ("/missing-svg", "/missing-svg", false),
-        ("/missing-markdown", "/missing-markdown", false),
-        ("/unavailable.mdx", "/unavailable.mdx", false),
-        ("/missing-attachment.md", "/missing-attachment.md", false),
+    for (target, final_path, expected_status) in [
+        ("/missing.mdx", "/missing.mdx", Some(404)),
+        ("/gone.md", "/gone.md", Some(410)),
+        ("/missing.MARKDOWN", "/missing-redirect-target", Some(404)),
+        ("/forbidden.HTML", "/forbidden-target", Some(403)),
+        ("/missing.html", "/missing.html", Some(404)),
+        ("/missing.svg", "/missing.svg", Some(404)),
+        ("/missing-html", "/missing-html", None),
+        ("/missing-svg", "/missing-svg", None),
+        ("/missing-markdown", "/missing-markdown", Some(404)),
+        ("/limited-mdx", "/limited-mdx", Some(429)),
+        ("/unavailable.mdx", "/unavailable.mdx", Some(503)),
+        ("/ambiguous-type", "/ambiguous-type", None),
+        ("/missing-attachment.md", "/missing-attachment.md", None),
+        ("/missing-range.md", "/missing-range.md", None),
     ] {
         let previous_rejections = rejected.borrow().len();
         root.load(format!("{origin}{target}").parse().unwrap());
@@ -225,7 +231,7 @@ fn servo_navigation_observes_the_real_final_top_level_response() {
                 return false;
             }
             let rejected = rejected.borrow();
-            if missing_document {
+            if let Some(status) = expected_status {
                 assert!(
                     !web_pages
                         .borrow()
@@ -242,7 +248,7 @@ fn servo_navigation_observes_the_real_final_top_level_response() {
                         root.id(),
                         *starts.last().unwrap(),
                         format!("{origin}{final_path}"),
-                        Rejection::Failed
+                        Rejection::HttpStatus(status)
                     )
                 );
             } else {
@@ -633,6 +639,33 @@ fn helper_presents_auxiliaries_and_only_goes_back_for_the_current_document() {
         },
     );
 
+    let unavailable = format!("{origin}/unavailable.mdx");
+    send(Command::Navigate {
+        url: unavailable.clone(),
+    });
+    let mut started = None;
+    wait(
+        "HTTP failure reaches the desktop protocol",
+        &mut |event, _, _| {
+            match event {
+                Event::NavigationStarted { navigation } => started = Some(navigation),
+                Event::DocumentRejected {
+                    navigation,
+                    url,
+                    reason,
+                } => {
+                    assert_eq!(Some(navigation), started);
+                    assert_eq!(url, unavailable);
+                    assert_eq!(reason, wire::DocumentRejection::HttpStatus(503));
+                    return true;
+                }
+                Event::Document(_) => panic!("the HTTP error body opened as a document"),
+                _ => {}
+            }
+            false
+        },
+    );
+
     drop(input);
     assert!(child.wait().unwrap().success());
     let counts = counts.lock().unwrap();
@@ -646,6 +679,7 @@ fn helper_presents_auxiliaries_and_only_goes_back_for_the_current_document() {
         "/empty.mdx",
         "/slow.mdx",
         "/nested-b.mdx",
+        "/unavailable.mdx",
     ] {
         assert_eq!(counts.get(path), Some(&1), "{path}");
     }
@@ -761,7 +795,20 @@ fn respond(
             status = "302 Found";
             headers = "Location: /missing-redirect-target\r\n";
         }
-        "/missing.mdx" | "/missing-redirect-target" | "/missing-html" => {
+        "/forbidden.HTML" => {
+            status = "302 Found";
+            headers = "Location: /forbidden-target\r\n";
+        }
+        "/forbidden-target" => {
+            status = "403 Forbidden";
+            headers = "Content-Type: text/html\r\n";
+            body = b"<!doctype html><p>Forbidden</p>".to_vec();
+        }
+        "/missing.mdx"
+        | "/missing-redirect-target"
+        | "/missing-html"
+        | "/missing.html"
+        | "/missing.svg" => {
             status = "404 Not Found";
             headers = "Content-Type: text/html\r\n";
             body = b"<!doctype html><p>Not found</p>".to_vec();
@@ -775,11 +822,27 @@ fn respond(
             body = br"<svg xmlns='http://www.w3.org/2000/svg'/>".to_vec();
         }
         "/missing-markdown" => status = "404 Not Found",
+        "/limited-mdx" => {
+            status = "429 Too Many Requests";
+            headers = "Content-Type: application/mdx; charset=utf-8\r\n";
+        }
+        "/ambiguous-type" => {
+            status = "404 Not Found";
+            headers = "Content-Type: text/markdown\r\nContent-Type: text/plain\r\n";
+        }
         "/gone.md" => status = "410 Gone",
-        "/unavailable.mdx" => status = "503 Service Unavailable",
+        "/unavailable.mdx" => {
+            status = "503 Service Unavailable";
+            headers = "Content-Type: text/plain\r\n";
+        }
         "/missing-attachment.md" => {
             status = "404 Not Found";
             headers = "Content-Type: text/markdown\r\nContent-Disposition: attachment\r\n";
+        }
+        "/missing-range.md" => {
+            status = "404 Not Found";
+            headers = "Content-Type: text/markdown\r\nContent-Range: bytes 0-3/6\r\n";
+            body = b"part".to_vec();
         }
         "/partial.md" => status = "206 Partial Content",
         "/redirect-data.md" => {

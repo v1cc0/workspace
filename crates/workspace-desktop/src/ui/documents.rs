@@ -1,4 +1,4 @@
-use std::{io, path::PathBuf, sync::Arc};
+use std::{cell::Cell, io, path::PathBuf, rc::Rc, sync::Arc};
 
 use nsh_core::{
     element::{after_render, blocking},
@@ -84,18 +84,25 @@ pub(crate) fn address_url(value: &str) -> Option<Url> {
 #[derive(Clone, PartialEq)]
 struct Origin {
     browser: bool,
-    preview: Option<Arc<ReadOnlyDocument>>,
+    preview: Option<Rc<ReadOnlyDocument>>,
     focus: ElementRef,
 }
 
-#[derive(PartialEq)]
 pub(crate) struct ReadOnlyDocument {
     pub title: String,
     pub source: SharedString,
     pub web: Option<(Url, NoteFormat)>,
+    pub(super) preview_scroll: Cell<Option<Point<Points>>>,
     origin: Origin,
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     browser_back: Option<NavigationId>,
+}
+
+impl PartialEq for ReadOnlyDocument {
+    fn eq(&self, other: &Self) -> bool {
+        // Reopening the same URL starts a new preview; Back reuses its original entry.
+        std::ptr::eq(self, other)
+    }
 }
 
 pub(super) enum NoteLanding {
@@ -112,7 +119,7 @@ pub(crate) struct Documents {
     pub preview_heading: ElementRef,
     pub(super) note_scroll: Stored<Point<Points>>,
     pub(super) note_landing: Stored<Option<NoteLanding>>,
-    pub preview: Signal<Option<Arc<ReadOnlyDocument>>>,
+    pub preview: Signal<Option<Rc<ReadOnlyDocument>>>,
     pub error: Signal<Option<Diagnostic>>,
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     pub remote_request: Signal<(u64, Option<Url>, Option<NavigationId>)>,
@@ -238,7 +245,7 @@ impl Documents {
     fn show_preview(self, preview: ReadOnlyDocument) {
         batch(|| {
             self.error.set(None);
-            self.preview.set(Some(Arc::new(preview)));
+            self.preview.set(Some(Rc::new(preview)));
             self.browser.set(false);
         });
         after_render(move || {
@@ -330,6 +337,7 @@ impl Documents {
                 title: document.relative_path().to_string_lossy().into_owned(),
                 source: document.source.into(),
                 web: None,
+                preview_scroll: Cell::default(),
                 origin,
                 #[cfg(any(target_os = "linux", target_os = "windows"))]
                 browser_back: None,
@@ -476,6 +484,7 @@ impl Documents {
                 title: url.to_string(),
                 source: Arc::<str>::from(source).into(),
                 web: Some((url, format)),
+                preview_scroll: Cell::default(),
                 origin,
             });
         }

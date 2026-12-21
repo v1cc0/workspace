@@ -23,6 +23,7 @@ pub enum Rejection {
     InvalidUtf8,
     UnsupportedType,
     Failed,
+    HttpStatus(u16),
 }
 
 pub enum Event {
@@ -119,11 +120,14 @@ impl Navigation {
             {
                 (observer.notify)(self.0, self.1, Event::WebPage { url: url.clone() });
             },
-            Some(StatusCode::NOT_FOUND | StatusCode::GONE)
-                if has_document_extension(url, response) =>
+            Some(status)
+                if (status.is_client_error() || status.is_server_error())
+                    && (matches!(
+                        response_kind(url, &response.headers),
+                        ResponseKind::Document(_)
+                    ) || response_urls(url, response).any(has_document_failure_extension)) =>
             {
-                // A missing document can have an HTML error body. Its status is enough.
-                self.reject(url.clone(), Rejection::Failed);
+                self.reject(url.clone(), Rejection::HttpStatus(status.as_u16()));
             },
             _ => (),
         }
@@ -145,7 +149,8 @@ impl Navigation {
             ResponseKind::WebPage => return,
             ResponseKind::Document(format) => format,
             ResponseKind::Other => {
-                if has_document_extension(url, response) {
+                if response_urls(url, response).any(|url| document_extension_format(url).is_some())
+                {
                     self.reject(url.clone(), Rejection::UnsupportedType);
                 }
                 return;
@@ -221,12 +226,16 @@ fn response_kind(url: &Url, headers: &HeaderMap) -> ResponseKind {
     }
 }
 
-fn has_document_extension(url: &Url, response: &Response) -> bool {
+fn response_urls<'a>(url: &'a Url, response: &'a Response) -> impl Iterator<Item = &'a Url> {
+    std::iter::once(url).chain(response.url_list.iter().map(|url| url.as_url()))
+}
+
+fn has_document_failure_extension(url: &Url) -> bool {
+    // HTML and SVG can also be ordinary error bodies; only a URL suffix identifies them here.
     document_extension_format(url).is_some()
-        || response
-            .url_list
-            .iter()
-            .any(|url| document_extension_format(url.as_url()).is_some())
+        || url.path().rsplit_once('.').is_some_and(|(_, extension)| {
+            extension.eq_ignore_ascii_case("html") || extension.eq_ignore_ascii_case("svg")
+        })
 }
 
 fn document_extension_format(url: &Url) -> Option<Format> {

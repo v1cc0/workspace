@@ -1152,6 +1152,9 @@ fn emit_navigation(
                     DocumentRejection::UnsupportedType
                 }
                 workspace_navigation::Rejection::Failed => DocumentRejection::Failed,
+                workspace_navigation::Rejection::HttpStatus(status) => {
+                    DocumentRejection::HttpStatus(status)
+                }
             };
             wire::write_line(
                 output,

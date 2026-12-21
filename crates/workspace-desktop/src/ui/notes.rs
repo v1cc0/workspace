@@ -1,4 +1,4 @@
-use std::{sync::Arc, time::Duration};
+use std::{rc::Rc, sync::Arc, time::Duration};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use mermaid_rs_renderer::{RenderOptions, Theme};
@@ -775,13 +775,16 @@ fn linked_document(
     zoom: Zoom,
     documents: Documents,
     files: NoteFiles,
-    linked: Arc<ReadOnlyDocument>,
+    linked: Rc<ReadOnlyDocument>,
 ) -> impl IntoElement {
     let show_source = signal(linked.web.is_none());
+    let preview = element_ref();
+    let landing = stored(linked.preview_scroll.get());
     let title = linked.title.clone();
     let source = linked.source.clone();
-    let content = Arc::clone(&linked);
-    let copy = Arc::clone(&linked);
+    let content = Rc::clone(&linked);
+    let position = Rc::clone(&linked);
+    let copy = Rc::clone(&linked);
     let web = linked.web.is_some();
     view()
         .style_when(
@@ -840,7 +843,7 @@ fn linked_document(
                 .child(when(
                     move || web,
                     move || {
-                        let copy = Arc::clone(&copy);
+                        let copy = Rc::clone(&copy);
                         action_button(
                             zoom,
                             "linked-document-edit-copy",
@@ -848,7 +851,7 @@ fn linked_document(
                             ButtonVariant::Secondary,
                             move || files.busy.get(),
                             move || {
-                                let copy = Arc::clone(&copy);
+                                let copy = Rc::clone(&copy);
                                 files.run(async move {
                                     if let Some((url, format)) = &copy.web
                                         && files.confirm_discard().await
@@ -856,7 +859,7 @@ fn linked_document(
                                         && documents.preview.with_untracked(|current| {
                                             current
                                                 .as_ref()
-                                                .is_some_and(|current| Arc::ptr_eq(current, &copy))
+                                                .is_some_and(|current| Rc::ptr_eq(current, &copy))
                                         })
                                     {
                                         files.open_remote_copy(url, *format, copy.source.as_str());
@@ -870,6 +873,24 @@ fn linked_document(
         )
         .child(
             scroll()
+                .element_ref(&preview)
+                .on_layout(move |bounds: &Bounds<Points>| {
+                    if bounds.size.height.0 > 0.0
+                        && !show_source.get_untracked()
+                        && untracked(|| documents.preview_visible())
+                    {
+                        if let Some(offset) = landing.replace(None) {
+                            preview.scroll_to(offset, false);
+                        } else if position.preview_scroll.get().is_none() {
+                            position.preview_scroll.set(Some(Default::default()));
+                        }
+                    }
+                })
+                .on_scroll(move |event: &ScrollEvent| {
+                    if !show_source.get_untracked() && untracked(|| documents.preview_visible()) {
+                        linked.preview_scroll.set(Some(event.offset));
+                    }
+                })
                 .flex_1()
                 .min_h_0()
                 .p(zoom.size(8.0))
@@ -889,7 +910,9 @@ fn linked_document(
                     let parsed = inert_preview_parser(*format).markdown(content.source.as_str());
                     let anchors = document_anchors(&parsed);
                     let text_ref = component_ref::<TextView>();
-                    if let Some(fragment) = url.fragment() {
+                    if let Some(fragment) = url.fragment()
+                        && landing.get().is_none()
+                    {
                         let range = anchor_range(&anchors, fragment);
                         after_render(move || {
                             if let (Some(range), Some(api)) = (range, text_ref.api::<TextViewApi>())

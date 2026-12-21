@@ -391,11 +391,16 @@ fn read_events(
                 navigation, reason, ..
             } => {
                 let message = match reason {
-                    wire::DocumentRejection::Oversized => "文档超过 1 MiB，未打开。",
-                    wire::DocumentRejection::InvalidUtf8 => "文档不是有效的 UTF-8 文本，未打开。",
-                    wire::DocumentRejection::Failed => "未收到完整的文档，未打开。",
+                    wire::DocumentRejection::Oversized => "文档超过 1 MiB，未打开。".into(),
+                    wire::DocumentRejection::InvalidUtf8 => {
+                        "文档不是有效的 UTF-8 文本，未打开。".into()
+                    }
+                    wire::DocumentRejection::Failed => "未收到完整的文档，未打开。".into(),
                     wire::DocumentRejection::UnsupportedType => {
-                        "远程响应不是受支持的文档格式，未打开。"
+                        "远程响应不是受支持的文档格式，未打开。".into()
+                    }
+                    wire::DocumentRejection::HttpStatus(status) => {
+                        format!("服务器返回 HTTP {status}，未打开文档。")
                     }
                 };
                 if lock_events(events)?.documents.finish(

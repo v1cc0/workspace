@@ -157,6 +157,7 @@ pub enum DocumentRejection {
     InvalidUtf8,
     UnsupportedType,
     Failed,
+    HttpStatus(u16),
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -348,6 +349,28 @@ mod tests {
             format: NoteFormat::Mdx,
             bytes,
         }
+    }
+
+    #[test]
+    fn document_rejection_keeps_the_http_status() {
+        let header = document_header(0);
+        let mut output = Vec::new();
+        write_line(
+            &mut output,
+            &Event::DocumentRejected {
+                navigation: header.navigation,
+                url: header.url.clone(),
+                reason: DocumentRejection::HttpStatus(503),
+            },
+        )
+        .unwrap();
+        let mut line = Vec::new();
+        assert!(read_line(&mut output.as_slice(), &mut line).unwrap());
+        assert!(matches!(
+            serde_json::from_slice(&line).unwrap(),
+            Event::DocumentRejected { navigation, url, reason: DocumentRejection::HttpStatus(503) }
+                if navigation == header.navigation && url == header.url
+        ));
     }
 
     #[test]
