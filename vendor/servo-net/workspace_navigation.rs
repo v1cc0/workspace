@@ -97,6 +97,24 @@ impl Navigation {
         }
     }
 
+    pub(crate) fn response_head(self, request: &Request, response: &Response) {
+        let Some(observer) = OBSERVER.get() else {
+            return;
+        };
+        if response.is_network_error()
+            || response.termination_reason.is_some()
+            || matches!(request.method, Method::HEAD | Method::CONNECT)
+        {
+            return;
+        }
+        let response = response.actual_response();
+        if let Some(url) = eligible_response_url(response)
+            && matches!(response_kind(url, &response.headers), ResponseKind::WebPage)
+        {
+            (observer.notify)(self.0, self.1, Event::WebPage { url: url.clone() });
+        }
+    }
+
     pub(crate) fn complete(self, response: &Response) {
         let Some(observer) = OBSERVER.get() else {
             return;
@@ -107,12 +125,7 @@ impl Navigation {
             return;
         };
         let format = match response_kind(url, &response.headers) {
-            ResponseKind::WebPage => {
-                if !failed && matches!(*response.body.lock(), ResponseBody::Done(_)) {
-                    (observer.notify)(self.0, self.1, Event::WebPage { url: url.clone() });
-                }
-                return;
-            },
+            ResponseKind::WebPage => return,
             ResponseKind::Document(format) => format,
             ResponseKind::Other => {
                 if document_extension_format(url).is_some()

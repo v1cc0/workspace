@@ -858,6 +858,13 @@ pub async fn main_fetch(
         response
     };
 
+    // Observe the final navigation head after policy checks, before Servo can parse the page.
+    if let Some(navigation) = fetch_params.workspace_navigation
+        && !context.cancellation_listener.cancelled()
+    {
+        navigation.response_head(request, &response);
+    }
+
     // Step 20.
     if request.synchronous {
         // process_response is not supposed to be used

@@ -179,10 +179,12 @@ fn servo_navigation_observes_the_real_final_top_level_response() {
     root.load(format!("{origin}/html.md").parse().unwrap());
     spin(&mut |docs, _| {
         assert_eq!(docs.len(), 2);
-        web_pages
-            .borrow()
-            .iter()
-            .any(|(_, _, url)| url == &format!("{origin}/html.md"))
+        root.load_status() == LoadStatus::Complete
+            && root.url().is_some_and(|url| url.path() == "/html.md")
+            && web_pages
+                .borrow()
+                .iter()
+                .any(|(_, _, url)| url == &format!("{origin}/html.md"))
     });
     for (target, final_path) in [
         ("/unsupported.md", "/unsupported.md"),
@@ -191,16 +193,24 @@ fn servo_navigation_observes_the_real_final_top_level_response() {
         root.load(format!("{origin}{target}").parse().unwrap());
         spin(&mut |docs, _| {
             assert_eq!(docs.len(), 2);
-            rejected.borrow().iter().any(|(_, _, url, reason)| {
-                url == &format!("{origin}{final_path}") && *reason == Rejection::UnsupportedType
-            })
+            root.load_status() == LoadStatus::Complete
+                && root.url().is_some_and(|url| url.path() == final_path)
+                && rejected.borrow().iter().any(|(_, _, url, reason)| {
+                    url == &format!("{origin}{final_path}") && *reason == Rejection::UnsupportedType
+                })
         });
         assert_eq!(count(target), 1, "{target}");
         assert_eq!(count(final_path), 1, "{final_path}");
     }
 
     root.load(format!("{origin}/direct.MARKDOWN#here").parse().unwrap());
-    spin(&mut |docs, _| docs.len() == 3 && root.load_status() == LoadStatus::Complete);
+    spin(&mut |docs, _| {
+        docs.len() == 3
+            && root.load_status() == LoadStatus::Complete
+            && root
+                .url()
+                .is_some_and(|url| url.path() == "/direct.MARKDOWN")
+    });
     spin(&mut |docs, _| {
         assert_eq!(
             docs[2],
@@ -247,6 +257,8 @@ fn servo_navigation_observes_the_real_final_top_level_response() {
         spin(&mut |docs, _| {
             assert_eq!(docs.len(), 4);
             count(&format!("{path}:client-closed")) == 1
+                && root.load_status() == LoadStatus::Complete
+                && root.url().is_some_and(|url| url.path() == path)
                 && rejected.borrow().iter().any(|(_, _, url, reason)| {
                     url == &format!("{origin}{path}") && *reason == Rejection::Oversized
                 })
@@ -269,7 +281,7 @@ fn servo_navigation_observes_the_real_final_top_level_response() {
 fn helper_presents_auxiliaries_and_only_goes_back_for_the_current_document() {
     use wire::{Command, Event, Viewport};
 
-    let (origin, counts, _release) = fixture();
+    let (origin, counts, release) = fixture();
     let mut child = Process::new(env!("CARGO_BIN_EXE_workspace-servo"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -449,21 +461,73 @@ fn helper_presents_auxiliaries_and_only_goes_back_for_the_current_document() {
         ("/empty.md", NoteFormat::Markdown),
         ("/empty.mdx", NoteFormat::Mdx),
     ] {
-        send(Command::Navigate {
-            url: format!("{origin}{path}"),
-        });
+        let url = format!("{origin}{path}");
+        send(Command::Navigate { url: url.clone() });
+        let mut document = false;
+        let mut committed = false;
+        let mut loaded = false;
         wait(path, &mut |event, _, body| {
-            let Event::Document(header) = event else {
-                return false;
-            };
-            assert_eq!(header.url, format!("{origin}{path}"));
-            assert_eq!(header.format, format);
-            assert!(header.in_shown_view);
-            assert_eq!(header.bytes, 0);
-            assert_eq!(body, "");
-            true
+            match event {
+                Event::Document(header) => {
+                    assert_eq!(header.url, url);
+                    assert_eq!(header.format, format);
+                    assert!(header.in_shown_view);
+                    assert_eq!(header.bytes, 0);
+                    assert_eq!(body, "");
+                    document = true;
+                }
+                Event::Location {
+                    url: committed_url, ..
+                } if committed_url == url => {
+                    committed = true;
+                }
+                Event::Loaded if committed => loaded = true,
+                _ => {}
+            }
+            document && loaded
         });
     }
+
+    send(Command::DocumentEpoch { epoch: 25 });
+    send(Command::Navigate {
+        url: format!("{origin}/slow.html"),
+    });
+    let mut navigation = None;
+    let mut committed = false;
+    let mut confirmed = false;
+    wait(
+        "slow HTML responds and commits before EOF",
+        &mut |event, _, _| {
+            match event {
+                Event::NavigationStarted { navigation: id } => navigation = Some(id),
+                Event::Location { url, .. } if url == format!("{origin}/slow.html") => {
+                    committed = true
+                }
+                Event::WebPage {
+                    navigation: id,
+                    url,
+                } if url == format!("{origin}/slow.html") => {
+                    assert_eq!(Some(id), navigation);
+                    confirmed = true;
+                }
+                Event::Loaded if committed => panic!("slow HTML reached EOF before release"),
+                _ => {}
+            }
+            committed && confirmed
+        },
+    );
+    release.send(()).unwrap();
+    wait("slow HTML frame after EOF", &mut |_, color, _| {
+        color == [0, 255, 0, 255]
+    });
+    click(&mut send, 20.0);
+    let id = document("/slow.mdx");
+    assert_ne!(Some(id), navigation);
+    send(Command::DocumentBack { navigation: id });
+    wait(
+        "document Back restores slow HTML",
+        &mut |event, _, _| matches!(event, Event::Location { url, forward: true, .. } if url == format!("{origin}/slow.html")),
+    );
 
     drop(input);
     assert!(child.wait().unwrap().success());
@@ -476,6 +540,7 @@ fn helper_presents_auxiliaries_and_only_goes_back_for_the_current_document() {
         "/same.mdx",
         "/empty.md",
         "/empty.mdx",
+        "/slow.mdx",
     ] {
         assert_eq!(counts.get(path), Some(&1), "{path}");
     }
@@ -551,7 +616,12 @@ fn respond(
             headers = "Content-Type: text/html\r\n";
             body = br"<!doctype html><iframe src='/frame'></iframe><img src='/image'><script>fetch('/fetch')</script>".to_vec();
         }
-        "/aux.mdx" | "/same.mdx" | "/direct.MARKDOWN" | "/race.md" => {
+        "/slow.html" => {
+            headers = "Content-Type: text/html\r\n";
+            body = br"<!doctype html><head><meta charset=utf-8><style>body{margin:0;background:lime}a{display:block;height:40px}</style></head><body><a href='/slow.mdx'>Markdown</a>".to_vec();
+            extra = usize::from(hit == 1);
+        }
+        "/aux.mdx" | "/same.mdx" | "/direct.MARKDOWN" | "/race.md" | "/slow.mdx" => {
             headers = "Content-Type: text/plain\r\n"
         }
         "/jump.MD?entry=1" => {
@@ -652,5 +722,13 @@ fn respond(
             .recv_timeout(Duration::from_secs(12))
             .unwrap();
     }
-    socket.write_all(&body)
+    socket.write_all(&body)?;
+    if path == "/slow.html" && hit == 1 {
+        hold.lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(12))
+            .unwrap();
+        socket.write_all(b"\n")?;
+    }
+    Ok(())
 }

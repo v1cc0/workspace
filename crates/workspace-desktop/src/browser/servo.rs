@@ -132,13 +132,15 @@ impl DocumentEvents {
         url: &str,
     ) -> Option<(u64, wire::HistoryPosition)> {
         self.current_position = Some(position);
-        // A Workspace link appends one entry (or starts a fresh view). A page can
-        // add more history, even with the same URL, before its download completes.
+        // Keep the first location at the expected entry: replaceState can change its URL
+        // before the response and location are paired.
         if self.acknowledged == self.epoch
             && self.link_request.is_some()
-            && self
-                .link_position
-                .map_or(position.index == 0, |at| at == position)
+            && self.link_location.is_none()
+            && position
+                == self
+                    .link_position
+                    .unwrap_or(wire::HistoryPosition { view: 1, index: 0 })
         {
             self.link_location = Some((position, url.to_owned()));
             return self.take_link_page();

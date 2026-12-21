@@ -159,6 +159,26 @@ fn linked_page_uses_its_history_entry_when_the_same_url_is_pushed_again() {
 }
 
 #[test]
+fn linked_page_keeps_its_initial_url_when_the_same_entry_is_replaced() {
+    let navigation = wire::NavigationId {
+        view: 1,
+        pipeline: 8,
+    };
+    let position = wire::HistoryPosition { view: 1, index: 0 };
+    let url = "https://example.test/index.html";
+    let replaced_url = "https://example.test/index.html?ready";
+    for (response_url, expected) in [(url, Some((21, position))), (replaced_url, None)] {
+        let mut docs = DocumentEvents::default();
+        let epoch = docs.advance(Some(21));
+        docs.acknowledge(epoch);
+        assert_eq!(docs.start(navigation), None);
+        assert_eq!(docs.locate(position, url), None);
+        assert_eq!(docs.locate(position, replaced_url), None);
+        assert_eq!(docs.web_page(navigation, response_url.into()), expected);
+    }
+}
+
+#[test]
 fn unrelated_navigation_does_not_inherit_a_waiting_link_request() {
     let opener = wire::NavigationId {
         view: 1,
