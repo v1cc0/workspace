@@ -110,7 +110,56 @@ fn document_events_reject_old_epochs_pipelines_and_closed_views() {
 }
 
 #[test]
-fn link_origin_ends_at_a_web_page_or_unrelated_navigation() {
+fn confirmed_linked_page_keeps_its_request_at_the_committed_history_position() {
+    let url = "https://example.test/redirected.svg";
+    let opener = wire::NavigationId {
+        view: 1,
+        pipeline: 7,
+    };
+    let position = wire::HistoryPosition { view: 1, index: 0 };
+    let auxiliary = wire::HistoryPosition { view: 2, index: 0 };
+    for location_first in [true, false] {
+        let mut docs = DocumentEvents::default();
+        let epoch = docs.advance(Some(21));
+        assert_eq!(docs.locate(position, url), None);
+        assert_eq!(docs.web_page(opener, url.into()), None);
+        docs.acknowledge(epoch);
+        assert_eq!(docs.start(opener), None);
+        assert_eq!(docs.locate(auxiliary, url), None);
+        if location_first {
+            assert_eq!(docs.locate(position, url), None);
+            assert_eq!(docs.web_page(opener, url.into()), Some((21, position)));
+        } else {
+            assert_eq!(docs.web_page(opener, url.into()), None);
+            assert_eq!(docs.locate(position, url), Some((21, position)));
+        }
+        assert_eq!(docs.locate(position, url), None);
+        assert_eq!(docs.web_page(opener, url.into()), None);
+    }
+}
+
+#[test]
+fn linked_page_uses_its_history_entry_when_the_same_url_is_pushed_again() {
+    let mut docs = DocumentEvents::default();
+    let navigation = wire::NavigationId {
+        view: 1,
+        pipeline: 8,
+    };
+    let url = "https://example.test/index.html";
+    let previous = wire::HistoryPosition { view: 1, index: 0 };
+    let linked = wire::HistoryPosition { view: 1, index: 1 };
+    let duplicate = wire::HistoryPosition { view: 1, index: 2 };
+    assert_eq!(docs.locate(previous, url), None);
+    let epoch = docs.advance(Some(21));
+    docs.acknowledge(epoch);
+    assert_eq!(docs.start(navigation), None);
+    assert_eq!(docs.locate(linked, url), None);
+    assert_eq!(docs.locate(duplicate, url), None);
+    assert_eq!(docs.web_page(navigation, url.into()), Some((21, linked)));
+}
+
+#[test]
+fn unrelated_navigation_does_not_inherit_a_waiting_link_request() {
     let opener = wire::NavigationId {
         view: 1,
         pipeline: 7,
@@ -119,27 +168,22 @@ fn link_origin_ends_at_a_web_page_or_unrelated_navigation() {
         view: 1,
         pipeline: 8,
     };
+    let position = wire::HistoryPosition { view: 1, index: 0 };
+    let url = "https://example.test/guide";
     let mut docs = DocumentEvents::default();
-    for web_page_completed in [true, false] {
-        let epoch = docs.advance(Some(21));
-        docs.acknowledge(epoch);
-        assert_eq!(docs.start(opener), None);
-        assert_eq!(docs.web_page(document), None);
-        if web_page_completed {
-            assert_eq!(docs.web_page(opener), Some(21));
-            assert!(!docs.finish(opener, "document", "old".into()));
-            assert_eq!(docs.start(document), None);
-        } else {
-            assert_eq!(docs.start(document), Some(21));
-            assert_eq!(docs.web_page(opener), None);
-        }
-        assert!(docs.finish(document, "document", "source".into()));
-        assert_eq!(
-            docs.take_outcome(),
-            Some(("document", "source".into(), None))
-        );
-        assert!(docs.take_delivered(document));
-    }
+    let epoch = docs.advance(Some(21));
+    docs.acknowledge(epoch);
+    assert_eq!(docs.start(opener), None);
+    assert_eq!(docs.web_page(opener, url.into()), None);
+    assert_eq!(docs.start(document), Some(21));
+    assert_eq!(docs.locate(position, url), None);
+    assert_eq!(docs.web_page(opener, url.into()), None);
+    assert!(docs.finish(document, "document", "source".into()));
+    assert_eq!(
+        docs.take_outcome(),
+        Some(("document", "source".into(), None))
+    );
+    assert!(docs.take_delivered(document));
 }
 
 #[test]

@@ -355,7 +355,7 @@ fn helper_presents_auxiliaries_and_only_goes_back_for_the_current_document() {
         wait(path, &mut |event, color, body| {
             match event {
                 Event::NavigationStarted { navigation: id } if id.view > 1 => navigation = Some(id),
-                Event::WebPage { navigation: id } if id.view > 1 => {
+                Event::WebPage { navigation: id, .. } if id.view > 1 => {
                     assert_eq!(Some(id), navigation);
                     web_page = true;
                 }
@@ -445,6 +445,26 @@ fn helper_presents_auxiliaries_and_only_goes_back_for_the_current_document() {
         matches!(event, Event::Frame(Viewport { width: 322, .. })) && color == [255, 0, 0, 255]
     });
 
+    for (path, format) in [
+        ("/empty.md", NoteFormat::Markdown),
+        ("/empty.mdx", NoteFormat::Mdx),
+    ] {
+        send(Command::Navigate {
+            url: format!("{origin}{path}"),
+        });
+        wait(path, &mut |event, _, body| {
+            let Event::Document(header) = event else {
+                return false;
+            };
+            assert_eq!(header.url, format!("{origin}{path}"));
+            assert_eq!(header.format, format);
+            assert!(header.in_shown_view);
+            assert_eq!(header.bytes, 0);
+            assert_eq!(body, "");
+            true
+        });
+    }
+
     drop(input);
     assert!(child.wait().unwrap().success());
     let counts = counts.lock().unwrap();
@@ -454,6 +474,8 @@ fn helper_presents_auxiliaries_and_only_goes_back_for_the_current_document() {
         "/jump.MD?entry=1",
         "/read?q=1",
         "/same.mdx",
+        "/empty.md",
+        "/empty.mdx",
     ] {
         assert_eq!(counts.get(path), Some(&1), "{path}");
     }
@@ -536,6 +558,11 @@ fn respond(
             status = "302 Found";
             headers = "Location: /read?q=1#title\r\nContent-Type: text/markdown\r\n";
             body = b"# redirect body must not escape".to_vec();
+        }
+        "/empty.md" => body.clear(),
+        "/empty.mdx" => {
+            headers = "Content-Type: text/mdx\r\n";
+            body.clear();
         }
         "/broken.md" => extra = 32,
         "/at-limit.md" => body.resize(LIMIT, b'a'),

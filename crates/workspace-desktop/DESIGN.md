@@ -85,8 +85,8 @@ Implemented on Linux and Windows. See the [acceptance results](README.md#intelli
 
 | Target | Default destination |
 | --- | --- |
-| HTTP(S) HTML or SVG | Embedded Servo with the selected browser network and current isolation. |
-| HTTP(S) Markdown or MDX | Read-only Notes preview with source available and an explicit action to edit a copy. Fetch once through the selected network without Workspace account credentials. Reject an oversized declared length before reading the body, and stop reading if the decoded body exceeds 1 MiB. |
+| HTTP(S) HTML or SVG | Embedded Servo with the selected browser network and current isolation. From a Notes or assistant link, Back on the opened page returns to that source, even at the first browser history entry. Child pages still use Servo history. |
+| HTTP(S) Markdown or MDX | Read-only Notes preview with source available and an explicit action to edit a copy. Fetch once through the selected network without Workspace account credentials. A valid empty body opens an empty document. Reject an oversized declared length before reading the body, and stop reading if the decoded body exceeds 1 MiB. |
 | Local Markdown or MDX | Notes editor, with draft confirmation before replacement. A fragment selects the matching source heading. Back restores the originating preview at its previous scroll position. Use Save As when the file was opened through a relative link. |
 | Local HTML or SVG | Read-only source in Notes; no general-purpose Servo file access, script execution or subresource loading. |
 

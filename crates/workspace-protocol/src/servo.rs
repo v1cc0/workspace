@@ -109,6 +109,12 @@ pub struct NavigationId {
     pub pipeline: u64,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct HistoryPosition {
+    pub view: u64,
+    pub index: usize,
+}
+
 #[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct DocumentHeader {
     pub navigation: NavigationId,
@@ -123,7 +129,7 @@ impl DocumentHeader {
     fn validate(&self) -> io::Result<()> {
         if self.navigation.view == 0
             || self.navigation.pipeline == 0
-            || !(1..=MAX_DOCUMENT_BYTES).contains(&self.bytes)
+            || self.bytes > MAX_DOCUMENT_BYTES
             || self.url.len() > MAX_DOCUMENT_URL_BYTES
             || self.url.contains('\\')
             || self.url.chars().any(char::is_control)
@@ -159,6 +165,7 @@ pub enum Event {
     },
     WebPage {
         navigation: NavigationId,
+        url: String,
     },
     Document(DocumentHeader),
     DocumentRejected {
@@ -173,6 +180,8 @@ pub enum Event {
         url: String,
         back: bool,
         forward: bool,
+        position: HistoryPosition,
+        replaced: bool,
     },
     ContextMenu {
         request: u64,
@@ -344,6 +353,7 @@ mod tests {
         )
         .unwrap();
         write_document(&mut output, document_header(source.len()), &source).unwrap();
+        write_document(&mut output, document_header(0), "").unwrap();
         write_frame(
             &mut output,
             Viewport {
@@ -367,6 +377,12 @@ mod tests {
         assert_eq!(header, document_header(source.len()));
         assert_eq!(read_document(&mut input, &header).unwrap(), source);
         assert!(read_line(&mut input, &mut line).unwrap());
+        let Event::Document(empty) = serde_json::from_slice(&line).unwrap() else {
+            panic!("expected empty document")
+        };
+        assert_eq!(empty, document_header(0));
+        assert_eq!(read_document(&mut input, &empty).unwrap(), "");
+        assert!(read_line(&mut input, &mut line).unwrap());
         assert!(matches!(
             serde_json::from_slice(&line).unwrap(),
             Event::Frame(_)
@@ -382,16 +398,14 @@ mod tests {
 
     #[test]
     fn document_reader_rejects_bad_header_and_body() {
-        for bytes in [0, MAX_DOCUMENT_BYTES + 1] {
-            let mut input: &[u8] = b"untouched";
-            assert_eq!(
-                read_document(&mut input, &document_header(bytes))
-                    .unwrap_err()
-                    .kind(),
-                io::ErrorKind::InvalidData
-            );
-            assert_eq!(input, b"untouched");
-        }
+        let mut input: &[u8] = b"untouched";
+        assert_eq!(
+            read_document(&mut input, &document_header(MAX_DOCUMENT_BYTES + 1))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(input, b"untouched");
         let mut header = document_header(1);
         header.url = "file:///example.md".into();
         assert!(write_document(&mut Vec::new(), header, "a").is_err());

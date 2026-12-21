@@ -132,7 +132,7 @@ impl Navigation {
             ResponseBody::Done(bytes) if bytes.len() > observer.max_source_bytes => {
                 Err(Rejection::Oversized)
             },
-            ResponseBody::Done(bytes) if !bytes.is_empty() => std::str::from_utf8(bytes)
+            ResponseBody::Done(bytes) => std::str::from_utf8(bytes)
                 .map(str::to_owned)
                 .map_err(|_| Rejection::InvalidUtf8),
             _ => Err(Rejection::Failed),

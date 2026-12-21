@@ -59,6 +59,10 @@ struct DocumentEvents {
     acknowledged: u64,
     navigation: Option<wire::NavigationId>,
     link_request: Option<u64>,
+    current_position: Option<wire::HistoryPosition>,
+    link_position: Option<wire::HistoryPosition>,
+    link_location: Option<(wire::HistoryPosition, String)>,
+    link_page: Option<String>,
     delivered: Option<wire::NavigationId>,
     outcome: Option<(&'static str, JsonValue)>,
 }
@@ -68,6 +72,12 @@ impl DocumentEvents {
         self.epoch = self.epoch.wrapping_add(1);
         self.navigation = None;
         self.link_request = link_request;
+        self.link_position = self.current_position.map(|current| wire::HistoryPosition {
+            index: current.index + 1,
+            ..current
+        });
+        self.link_location = None;
+        self.link_page = None;
         self.delivered = None;
         self.outcome = None;
         self.epoch
@@ -95,17 +105,58 @@ impl DocumentEvents {
         {
             self.delivered = None;
         }
+        self.link_page = None;
         self.outcome = None;
         superseded
     }
 
-    fn web_page(&mut self, navigation: wire::NavigationId) -> Option<u64> {
+    fn web_page(
+        &mut self,
+        navigation: wire::NavigationId,
+        url: String,
+    ) -> Option<(u64, wire::HistoryPosition)> {
         if self.navigation == Some(navigation) && self.outcome.is_none() {
-            self.navigation = None;
-            self.link_request.take()
-        } else {
-            None
+            if self.link_request.is_none() {
+                self.navigation = None;
+            } else {
+                self.link_page = Some(url);
+                return self.take_link_page();
+            }
         }
+        None
+    }
+
+    fn locate(
+        &mut self,
+        position: wire::HistoryPosition,
+        url: &str,
+    ) -> Option<(u64, wire::HistoryPosition)> {
+        self.current_position = Some(position);
+        // A Workspace link appends one entry (or starts a fresh view). A page can
+        // add more history, even with the same URL, before its download completes.
+        if self.acknowledged == self.epoch
+            && self.link_request.is_some()
+            && self
+                .link_position
+                .map_or(position.index == 0, |at| at == position)
+        {
+            self.link_location = Some((position, url.to_owned()));
+            return self.take_link_page();
+        }
+        None
+    }
+
+    fn take_link_page(&mut self) -> Option<(u64, wire::HistoryPosition)> {
+        // The response and the committed history location can arrive in either order.
+        let (position, url) = self.link_location.as_ref()?;
+        if self.navigation?.view != position.view || self.link_page.as_ref()? != url {
+            return None;
+        }
+        let position = *position;
+        self.navigation = None;
+        self.link_location = None;
+        self.link_page = None;
+        Some((self.link_request.take()?, position))
     }
 
     fn close(&mut self, view: u64) -> Option<u64> {
@@ -272,9 +323,9 @@ fn read_events(
                 let request = lock_events(events)?.documents.start(navigation);
                 close_remote_origin(context, request);
             }
-            Event::WebPage { navigation } => {
-                let request = lock_events(events)?.documents.web_page(navigation);
-                close_remote_origin(context, request);
+            Event::WebPage { navigation, url } => {
+                let opened = lock_events(events)?.documents.web_page(navigation, url);
+                emit_link_page(context, opened);
             }
             Event::NavigationClosed { view } => {
                 let request = lock_events(events)?.documents.close(view);
@@ -325,13 +376,16 @@ fn read_events(
             Event::ContextImage { request, png } => {
                 context.emit("contextImage", context_image_data(request, png));
             }
-            Event::Location { url, back, forward } => {
-                lock_events(events)?.menu = None;
-                context.emit("location", url.into());
-                context.emit(
-                    "historyChanged",
-                    serde_json::json!({"back": back, "forward": forward}),
-                );
+            ref location @ Event::Location {
+                ref url, position, ..
+            } => {
+                let opened = {
+                    let mut pending = lock_events(events)?;
+                    pending.menu = None;
+                    pending.documents.locate(position, url)
+                };
+                context.emit("location", serde_json::json!(location));
+                emit_link_page(context, opened);
             }
             Event::Loading => {
                 lock_events(events)?.menu = None;
@@ -345,6 +399,12 @@ fn read_events(
         }
     }
     Ok(())
+}
+
+fn emit_link_page(context: &ComponentContext, opened: Option<(u64, wire::HistoryPosition)>) {
+    if let Some(opened) = opened {
+        context.emit("remotePageOpened", serde_json::json!(opened));
+    }
 }
 
 fn close_remote_origin(context: &ComponentContext, request: Option<u64>) {

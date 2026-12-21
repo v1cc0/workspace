@@ -3,7 +3,10 @@ use nsh_shadcn::{ButtonVariant, IconName};
 use url::Url;
 use workspace_protocol::{
     NoteFormat,
-    servo::{MAX_DOCUMENT_BYTES, MAX_DOCUMENT_URL_BYTES, NavigationId, is_web_url},
+    servo::{
+        Event, HistoryPosition, MAX_DOCUMENT_BYTES, MAX_DOCUMENT_URL_BYTES, NavigationId,
+        is_web_url,
+    },
 };
 
 use super::{
@@ -64,7 +67,7 @@ pub(crate) fn browser_view(
     let local = signal(false);
     let cloud = signal(cloud_status());
     let available = move || local.get() || cloud.get().1;
-    let history = signal((false, false));
+    let history = signal((None::<HistoryPosition>, false, false));
     let back = signal(0_i64);
     let forward = signal(0_i64);
     let reload = signal(0_i64);
@@ -87,7 +90,8 @@ pub(crate) fn browser_view(
     });
     let reset = move || {
         documents.remote_back.set(None);
-        history.set((false, false));
+        documents.clear_browser_origin();
+        history.set((None, false, false));
         back.set(0);
         forward.set(0);
         reload.set(0);
@@ -162,6 +166,7 @@ pub(crate) fn browser_view(
         batch(|| {
             address.set(url.clone());
             loaded_url.replace(None);
+            history.update(|state| state.0 = None);
             page.set(PageStatus::Loading);
             navigation.update(|entry| *entry = (url, entry.1.wrapping_add(1), route, request));
         });
@@ -255,10 +260,15 @@ pub(crate) fn browser_view(
                         "browser-back",
                         || "后退",
                         ButtonVariant::Secondary,
-                        move || !available() || !history.get().0,
                         move || {
-                            documents.clear_remote_origin();
-                            back.update(|value| *value += 1);
+                            let (current, back, _) = history.get();
+                            !documents.browser_can_return(current) && (!available() || !back)
+                        },
+                        move || {
+                            if !documents.back_from_browser(history.get_untracked().0) {
+                                documents.clear_remote_origin();
+                                back.update(|value| *value += 1);
+                            }
                         },
                     )
                     .icon(Some(IconName::ArrowLeft)),
@@ -269,7 +279,7 @@ pub(crate) fn browser_view(
                         "browser-forward",
                         || "前进",
                         ButtonVariant::Secondary,
-                        move || !available() || !history.get().1,
+                        move || !available() || !history.get().2,
                         move || {
                             documents.clear_remote_origin();
                             forward.update(|value| *value += 1);
@@ -375,17 +385,31 @@ pub(crate) fn browser_view(
                                         assistant.add_browser_image(target, &url, png);
                                     }
                                 }
-                                "historyChanged" => {
-                                    history.set((
-                                        event.data["back"].as_bool().unwrap_or(false),
-                                        event.data["forward"].as_bool().unwrap_or(false),
-                                    ));
-                                }
                                 "location" => {
                                     clear_context();
-                                    if let Some(uri) = event.data.as_str() {
-                                        loaded_url.replace(Some(uri.to_owned()));
-                                        address.set(uri.to_owned());
+                                    if let Ok(Event::Location {
+                                        url,
+                                        back,
+                                        forward,
+                                        position,
+                                        replaced,
+                                    }) = <Event as serde::Deserialize>::deserialize(&event.data)
+                                    {
+                                        batch(|| {
+                                            documents.visit_browser_history(position, replaced);
+                                            history.set((Some(position), back, forward));
+                                            address.set(url.clone());
+                                            loaded_url.replace(Some(url));
+                                        });
+                                    }
+                                }
+                                "remotePageOpened" => {
+                                    if let Ok((request, position)) =
+                                        <(u64, HistoryPosition) as serde::Deserialize>::deserialize(
+                                            &event.data,
+                                        )
+                                    {
+                                        documents.confirm_browser_origin(request, position);
                                     }
                                 }
                                 "remoteOriginClosed" => {
@@ -421,6 +445,7 @@ pub(crate) fn browser_view(
                                 }
                                 "error" => {
                                     clear_context();
+                                    documents.clear_browser_origin();
                                     if documents.has_remote_origin() {
                                         page.set(PageStatus::Idle);
                                         documents.remote_error(
@@ -501,9 +526,7 @@ fn document_data(data: &JsonValue) -> Option<(Url, NoteFormat, &str, Option<Navi
     if navigation.is_some_and(|id| id.view == 0 || id.pipeline == 0) {
         return None;
     }
-    (1..=MAX_DOCUMENT_BYTES)
-        .contains(&source.len())
-        .then_some((url, format, source, navigation))
+    (source.len() <= MAX_DOCUMENT_BYTES).then_some((url, format, source, navigation))
 }
 
 #[cfg(test)]
@@ -530,6 +553,14 @@ fn document_data_validates_tuple_and_preserves_source() {
     assert_eq!(source, "<Card />\r\n中文🙂");
     let hidden = json!(["https://example.test/aux.mdx", "mdx", "# Aux", null]);
     assert_eq!(document_data(&hidden).unwrap().3, None);
+    for (path, format, expected) in [
+        ("empty.md", "markdown", NoteFormat::Markdown),
+        ("empty.mdx", "mdx", NoteFormat::Mdx),
+    ] {
+        let data = json!([format!("https://example.test/{path}"), format, "", id]);
+        let (_, format, source, _) = document_data(&data).unwrap();
+        assert_eq!((format, source), (expected, ""));
+    }
     for data in [
         json!([
             "https://example.test/a",
@@ -539,7 +570,6 @@ fn document_data_validates_tuple_and_preserves_source() {
         ]),
         json!(["file:///tmp/a.md", "markdown", "body", id]),
         json!(["https://user@example.test/a", "markdown", "body", id]),
-        json!(["https://example.test/a", "markdown", "", id]),
         json!([
             "https://example.test/a",
             "markdown",

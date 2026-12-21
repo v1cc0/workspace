@@ -23,8 +23,8 @@ use url::Url;
 use workspace_protocol::{
     NoteFormat,
     servo::{
-        self as wire, Command, DocumentHeader, DocumentRejection, Event, NavigationId, Viewport,
-        frame_len,
+        self as wire, Command, DocumentHeader, DocumentRejection, Event, HistoryPosition,
+        NavigationId, Viewport, frame_len,
     },
 };
 
@@ -110,9 +110,23 @@ struct ContextRequest {
 }
 
 #[derive(Default)]
+struct HistoryCursor {
+    index: Option<usize>,
+    started: bool,
+}
+
+impl HistoryCursor {
+    fn commit(&mut self, index: usize) -> bool {
+        let previous = self.index.replace(index);
+        std::mem::take(&mut self.started) && previous == Some(index)
+    }
+}
+
+#[derive(Default)]
 struct Delegate {
     dirty: Cell<bool>,
     shown: Cell<Option<WebViewId>>,
+    history: RefCell<HashMap<WebViewId, HistoryCursor>>,
     auxiliary: Weak<RefCell<Option<Auxiliary>>>,
     auxiliary_id: Cell<u64>,
     closed_auxiliary: Cell<Option<WebViewId>>,
@@ -126,7 +140,7 @@ struct Delegate {
 }
 
 impl Delegate {
-    fn show(&self, previous: &WebView, next: &WebView, back: bool) {
+    fn show(&self, previous: &WebView, next: &WebView, view: u64) {
         self.cancel_context_menu();
         previous.set_focused(false);
         previous.hide();
@@ -134,20 +148,41 @@ impl Delegate {
         next.show();
         next.set_focused(true);
         self.dirty.set(true);
-        if let Some(url) = next.url().filter(wire::is_web_url) {
+        if let Some(url) = next.url().filter(wire::is_web_url)
+            && let Some(index) = self
+                .history
+                .borrow()
+                .get(&next.id())
+                .and_then(|entry| entry.index)
+        {
             self.events.borrow_mut().push(Event::Location {
                 url: url.into(),
-                back: back || next.can_go_back(),
+                back: view != 1 || next.can_go_back(),
                 forward: next.can_go_forward(),
+                position: HistoryPosition { view, index },
+                replaced: false,
             });
         }
-        self.notify_load_status_changed(next.clone(), next.load_status());
+        self.report_load_status(next.load_status());
+    }
+
+    fn report_load_status(&self, status: LoadStatus) {
+        let event = match status {
+            LoadStatus::Started => {
+                self.cancel_context_menu();
+                Event::Loading
+            }
+            LoadStatus::Complete | LoadStatus::Stopped => Event::Loaded,
+            LoadStatus::HeadParsed => return,
+        };
+        self.events.borrow_mut().push(event);
     }
 
     fn close_auxiliary(&self, opener: &WebView, auxiliary: Auxiliary) {
         if self.shown.get() == Some(auxiliary.view.id()) {
-            self.show(&auxiliary.view, opener, false);
+            self.show(&auxiliary.view, opener, 1);
         }
+        self.history.borrow_mut().remove(&auxiliary.view.id());
         self.events
             .borrow_mut()
             .push(Event::NavigationClosed { view: auxiliary.id });
@@ -363,39 +398,51 @@ impl WebViewDelegate for Delegate {
     }
 
     fn notify_history_changed(&self, view: WebView, mut entries: Vec<Url>, current: usize) {
+        let replaced = self
+            .history
+            .borrow_mut()
+            .entry(view.id())
+            .or_default()
+            .commit(current);
         if self.shown.get() != Some(view.id()) {
             return;
         }
         self.cancel_context_menu();
         if entries.get(current).is_some_and(wire::is_web_url) {
-            let is_auxiliary = self.auxiliary.upgrade().is_some_and(|auxiliary| {
+            let id = self.auxiliary.upgrade().map_or(1, |auxiliary| {
                 auxiliary
                     .borrow()
                     .as_ref()
-                    .is_some_and(|entry| entry.view.id() == view.id())
+                    .filter(|entry| entry.view.id() == view.id())
+                    .map_or(1, |entry| entry.id)
             });
-            let back = is_auxiliary || (current > 0 && wire::is_web_url(&entries[current - 1]));
+            let back = id != 1 || (current > 0 && wire::is_web_url(&entries[current - 1]));
             let forward = entries.get(current + 1).is_some_and(wire::is_web_url);
             let url = entries.swap_remove(current).into();
-            self.events
-                .borrow_mut()
-                .push(Event::Location { url, back, forward });
+            self.events.borrow_mut().push(Event::Location {
+                url,
+                back,
+                forward,
+                position: HistoryPosition {
+                    view: id,
+                    index: current,
+                },
+                replaced,
+            });
         }
     }
 
     fn notify_load_status_changed(&self, view: WebView, status: LoadStatus) {
-        if self.shown.get() != Some(view.id()) {
-            return;
+        if status == LoadStatus::Started {
+            self.history
+                .borrow_mut()
+                .entry(view.id())
+                .or_default()
+                .started = true;
         }
-        let event = match status {
-            LoadStatus::Started => {
-                self.cancel_context_menu();
-                Event::Loading
-            }
-            LoadStatus::Complete | LoadStatus::Stopped => Event::Loaded,
-            LoadStatus::HeadParsed => return,
-        };
-        self.events.borrow_mut().push(event);
+        if self.shown.get() == Some(view.id()) {
+            self.report_load_status(status);
+        }
     }
 
     fn notify_crashed(&self, view: WebView, _: String, _: Option<String>) {
@@ -809,7 +856,7 @@ fn run(
         for event in delegate.events.borrow_mut().drain(..) {
             wire::write_line(&mut output, &event)?;
         }
-        // The response body can arrive before its history entry commits.
+        // A completed response can precede its history commit while the opener still reports Loaded.
         if let Some((id, url)) = &document_back {
             let target = shown();
             let view_id = auxiliary
@@ -826,11 +873,6 @@ fn run(
                     navigation.invalidate(target.id());
                     target.go_back(1);
                 }
-            } else if matches!(
-                target.load_status(),
-                LoadStatus::Complete | LoadStatus::Stopped
-            ) {
-                document_back = None;
             }
         }
         let root = navigation.take(webview.id());
@@ -864,7 +906,7 @@ fn run(
                     .as_ref()
                     .is_some_and(|url| child.view.url().as_ref() == Some(url))
             {
-                delegate.show(&webview, &child.view, true);
+                delegate.show(&webview, &child.view, child.id);
                 for event in delegate.events.borrow_mut().drain(..) {
                     wire::write_line(&mut output, &event)?;
                 }
@@ -949,8 +991,16 @@ fn emit_navigation(
             wire::write_document(output, header, &source)?;
             return Ok(in_shown_view.then_some((navigation, url)));
         }
-        Some(NavigationEvent::WebPage { .. }) => {
-            wire::write_line(output, &Event::WebPage { navigation })?;
+        Some(NavigationEvent::WebPage { url }) => {
+            if url.as_str().len() <= wire::MAX_DOCUMENT_URL_BYTES {
+                wire::write_line(
+                    output,
+                    &Event::WebPage {
+                        navigation,
+                        url: url.into(),
+                    },
+                )?;
+            }
         }
         Some(NavigationEvent::Rejected { url, reason })
             if url.as_str().len() <= wire::MAX_DOCUMENT_URL_BYTES =>

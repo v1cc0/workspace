@@ -7,7 +7,7 @@ use nsh_core::{
 };
 use url::Url;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
-use workspace_protocol::servo::NavigationId;
+use workspace_protocol::servo::{HistoryPosition, NavigationId};
 use workspace_protocol::{
     NoteFormat,
     servo::{is_web_url, normalize_url},
@@ -119,6 +119,8 @@ pub(crate) struct Documents {
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     remote_origin: Stored<Option<(u64, Origin)>>,
     #[cfg(any(target_os = "linux", target_os = "windows"))]
+    browser_origin: Signal<Option<(HistoryPosition, Origin)>>,
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     pub remote_back: Signal<Option<NavigationId>>,
 }
 
@@ -138,6 +140,8 @@ impl Documents {
             remote_request: signal((0, None)),
             #[cfg(any(target_os = "linux", target_os = "windows"))]
             remote_origin: stored(None),
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            browser_origin: signal(None),
             #[cfg(any(target_os = "linux", target_os = "windows"))]
             remote_back: signal(None),
         }
@@ -376,6 +380,53 @@ impl Documents {
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     pub fn close_remote_origin(self, request: u64) {
         self.take_remote_origin(request);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    pub fn confirm_browser_origin(self, request: u64, position: HistoryPosition) {
+        if let Some(origin) = self.take_remote_origin(request) {
+            self.browser_origin.set(Some((position, origin)));
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    pub fn clear_browser_origin(self) {
+        self.browser_origin.set(None);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    pub fn visit_browser_history(self, current: HistoryPosition, replaced: bool) {
+        // Moving before or replacing the opener can reuse its history index.
+        if self.browser_origin.with_untracked(|origin| {
+            origin.as_ref().is_some_and(|(position, _)| {
+                position.view == current.view
+                    && (position.index > current.index || (*position == current && replaced))
+            })
+        }) {
+            self.clear_browser_origin();
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    pub fn browser_can_return(self, current: Option<HistoryPosition>) -> bool {
+        self.browser_origin
+            .with(|origin| origin.as_ref().is_some_and(|(at, _)| Some(*at) == current))
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    pub fn back_from_browser(self, current: Option<HistoryPosition>) -> bool {
+        let Some((_, origin)) = self
+            .browser_origin
+            .get_untracked()
+            .filter(|(at, _)| Some(*at) == current)
+        else {
+            return false;
+        };
+        self.clear_browser_origin();
+        self.clear_remote_origin();
+        self.error.set(None);
+        self.restore(&origin);
+        true
     }
 
     #[cfg(any(target_os = "linux", target_os = "windows"))]
