@@ -10,7 +10,7 @@ use std::{
 };
 
 use dpi::PhysicalSize;
-use net::workspace_navigation::{self, Event, Format, Observer};
+use net::workspace_navigation::{self, Event, Format, Observer, Rejection};
 use servo::{
     CreateNewWebViewRequest, JSValue, LoadStatus, ServoBuilder, SoftwareRenderingContext, WebView,
     WebViewBuilder, WebViewDelegate, WebViewId,
@@ -58,44 +58,59 @@ fn servo_navigation_observes_the_real_final_top_level_response() {
     root.show();
     let mut current = BTreeMap::new();
     let mut documents = Vec::new();
+    let rejected = std::cell::RefCell::new(Vec::new());
+    let web_pages = std::cell::RefCell::new(Vec::new());
     let mut starts = Vec::new();
     let obsolete_count = std::cell::Cell::new(0);
-    let mut spin =
-        |until: &mut dyn FnMut(&[(WebViewId, u64, String, Format, String)], &[u64]) -> bool| {
-            let deadline = Instant::now() + Duration::from_secs(15);
-            loop {
-                servo.spin_event_loop();
-                for (view, pipeline, event) in received.try_iter() {
-                    match event {
-                        Event::WebPage { .. } | Event::Rejected { .. } => {}
-                        Event::Started => {
-                            current.insert(view, pipeline);
-                            starts.push(pipeline);
+    let mut spin = |until: &mut dyn FnMut(
+        &[(WebViewId, u64, String, Format, String)],
+        &[u64],
+    ) -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            servo.spin_event_loop();
+            for (view, pipeline, event) in received.try_iter() {
+                match event {
+                    Event::WebPage { url } => {
+                        web_pages
+                            .borrow_mut()
+                            .push((view, pipeline, url.to_string()));
+                    }
+                    Event::Rejected { url, reason } => {
+                        rejected
+                            .borrow_mut()
+                            .push((view, pipeline, url.to_string(), reason));
+                    }
+                    Event::Started => {
+                        current.insert(view, pipeline);
+                        starts.push(pipeline);
+                    }
+                    Event::Document {
+                        url,
+                        format,
+                        source,
+                    } => {
+                        if current.get(&view) != Some(&pipeline) {
+                            obsolete_count.set(obsolete_count.get() + 1);
+                            continue;
                         }
-                        Event::Document {
-                            url,
-                            format,
-                            source,
-                        } => {
-                            if current.get(&view) != Some(&pipeline) {
-                                obsolete_count.set(obsolete_count.get() + 1);
-                                continue;
-                            }
-                            documents.push((view, pipeline, url.to_string(), format, source));
-                        }
+                        documents.push((view, pipeline, url.to_string(), format, source));
                     }
                 }
-                if until(&documents, &starts) {
-                    return;
-                }
-                assert!(
-                    Instant::now() < deadline,
-                    "timed out; documents={documents:?}; requests={:?}",
-                    counts.lock().unwrap()
-                );
-                thread::sleep(Duration::from_millis(3));
             }
-        };
+            if until(&documents, &starts) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out; documents={documents:?}; web pages={:?}; rejections={:?}; requests={:?}",
+                web_pages.borrow(),
+                rejected.borrow(),
+                counts.lock().unwrap()
+            );
+            thread::sleep(Duration::from_millis(3));
+        }
+    };
     let count = |path: &str| counts.lock().unwrap().get(path).copied().unwrap_or(0);
     spin(&mut |docs, _| {
         assert!(docs.is_empty());
@@ -146,10 +161,8 @@ fn servo_navigation_observes_the_real_final_top_level_response() {
 
     for target in [
         "/broken.md",
-        "/large.md",
         "/invalid.md",
         "/attachment.md",
-        "/html.md",
         "/partial.md",
         "/redirect-data.md",
     ] {
@@ -161,6 +174,29 @@ fn servo_navigation_observes_the_real_final_top_level_response() {
                 && root.load_status() == LoadStatus::Complete
                 && root.url().is_some_and(|url| url.path() == target)
         });
+    }
+
+    root.load(format!("{origin}/html.md").parse().unwrap());
+    spin(&mut |docs, _| {
+        assert_eq!(docs.len(), 2);
+        web_pages
+            .borrow()
+            .iter()
+            .any(|(_, _, url)| url == &format!("{origin}/html.md"))
+    });
+    for (target, final_path) in [
+        ("/unsupported.md", "/unsupported.md"),
+        ("/redirect-unsupported.md", "/unsupported"),
+    ] {
+        root.load(format!("{origin}{target}").parse().unwrap());
+        spin(&mut |docs, _| {
+            assert_eq!(docs.len(), 2);
+            rejected.borrow().iter().any(|(_, _, url, reason)| {
+                url == &format!("{origin}{final_path}") && *reason == Rejection::UnsupportedType
+            })
+        });
+        assert_eq!(count(target), 1, "{target}");
+        assert_eq!(count(final_path), 1, "{final_path}");
     }
 
     root.load(format!("{origin}/direct.MARKDOWN#here").parse().unwrap());
@@ -206,6 +242,24 @@ fn servo_navigation_observes_the_real_final_top_level_response() {
         assert_eq!(docs[3].4, SOURCE);
         obsolete_count.get() == 1 && root.load_status() == LoadStatus::Complete
     });
+    for path in ["/preflight.md", "/stream.md", "/unknown.md", "/gzip.mdx"] {
+        root.load(format!("{origin}{path}").parse().unwrap());
+        spin(&mut |docs, _| {
+            assert_eq!(docs.len(), 4);
+            count(&format!("{path}:client-closed")) == 1
+                && rejected.borrow().iter().any(|(_, _, url, reason)| {
+                    url == &format!("{origin}{path}") && *reason == Rejection::Oversized
+                })
+        });
+        assert_eq!(count(path), 1, "{path}");
+    }
+    root.load(format!("{origin}/at-limit.md").parse().unwrap());
+    spin(&mut |docs, _| {
+        docs.get(4).is_some_and(|document| {
+            document.2 == format!("{origin}/at-limit.md") && document.4.len() == LIMIT
+        })
+    });
+    assert_eq!(count("/at-limit.md"), 1);
     delegate.0.take();
     drop(root);
     drop(servo);
@@ -297,9 +351,14 @@ fn helper_presents_auxiliaries_and_only_goes_back_for_the_current_document() {
         click(&mut send, (index * 40 + 20) as f32);
         let mut navigation = None;
         let mut location = false;
+        let mut web_page = false;
         wait(path, &mut |event, color, body| {
             match event {
                 Event::NavigationStarted { navigation: id } if id.view > 1 => navigation = Some(id),
+                Event::WebPage { navigation: id } if id.view > 1 => {
+                    assert_eq!(Some(id), navigation);
+                    web_page = true;
+                }
                 Event::Location {
                     url, back: true, ..
                 } if url == format!("{origin}{path}") => location = true,
@@ -314,7 +373,7 @@ fn helper_presents_auxiliaries_and_only_goes_back_for_the_current_document() {
                 }
                 _ => {}
             }
-            location && color == expected
+            location && color == expected && (path.ends_with(".mdx") || web_page)
         });
         if !path.ends_with(".mdx") {
             send(Command::DocumentEpoch {
@@ -457,7 +516,7 @@ fn respond(
             headers = "Content-Type: text/html\r\n";
             body = br"<!doctype html><style>body{margin:0;background:blue}a{display:block;height:40px;color:white}</style><a href='/aux.html' target='_blank'>HTML</a><a href='/aux.svg' target='_blank'>SVG</a><a href='/aux.mdx' target='_blank'>MDX</a><a href='/jump.MD?entry=1'>Markdown</a><a href='/same.mdx'>MDX</a>".to_vec();
         }
-        "/aux.html" | "/new.html" => {
+        "/aux.html" | "/new.html" | "/html.md" => {
             headers = "Content-Type: text/html\r\n";
             body = br"<!doctype html><body style='background:red'>Auxiliary HTML</body>".to_vec();
         }
@@ -479,12 +538,19 @@ fn respond(
             body = b"# redirect body must not escape".to_vec();
         }
         "/broken.md" => extra = 32,
-        "/large.md" => body.resize(LIMIT + 1, b'a'),
+        "/at-limit.md" => body.resize(LIMIT, b'a'),
         "/invalid.md" => body = vec![0xff],
         "/attachment.md" => {
             headers = "Content-Type: text/markdown\r\nContent-Disposition: attachment\r\n"
         }
-        "/html.md" => headers = "Content-Type: text/html\r\n",
+        "/unsupported.md" | "/unsupported" => {
+            headers = "Content-Type: application/json\r\n";
+            body = b"{}".to_vec();
+        }
+        "/redirect-unsupported.md" => {
+            status = "302 Found";
+            headers = "Location: /unsupported\r\n";
+        }
         "/partial.md" => status = "206 Partial Content",
         "/redirect-data.md" => {
             status = "302 Found";
@@ -494,6 +560,59 @@ fn respond(
     }
     if path == "/race.md" && hit == 1 {
         body = b"# obsolete body".to_vec();
+    }
+    if matches!(
+        path.as_str(),
+        "/preflight.md" | "/stream.md" | "/unknown.md" | "/gzip.mdx"
+    ) {
+        match path.as_str() {
+            "/preflight.md" => {
+                write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/markdown\r\nContent-Length: {}\r\n\r\n",
+                    LIMIT + 1
+                )?;
+            }
+            "/stream.md" => {
+                socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/markdown\r\nTransfer-Encoding: chunked\r\n\r\n")?;
+                let chunk = [b'x'; 8192];
+                for _ in 0..LIMIT / chunk.len() {
+                    socket.write_all(b"2000\r\n")?;
+                    socket.write_all(&chunk)?;
+                    socket.write_all(b"\r\n")?;
+                }
+                socket.write_all(b"1\r\nx\r\n")?;
+            }
+            "/unknown.md" => {
+                socket.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/markdown\r\nConnection: close\r\n\r\n",
+                )?;
+                socket.write_all(&vec![b'x'; LIMIT + 1])?;
+            }
+            _ => {
+                // Gzip with a sync flush: 1054 wire bytes decode to LIMIT + 8192 bytes,
+                // but the final DEFLATE block and gzip trailer have not been sent.
+                let prefix = b"\x1f\x8b\x08\0\0\0\0\0\0\x03\xec\xc1\x01\x01\0\0\0\x82\xa0\xdb\xce\x6f\x48\x40\x01";
+                let suffix = b"\xef\x06\0\0\xff\xff";
+                socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/mdx\r\nContent-Encoding: gzip\r\nContent-Length: 1064\r\n\r\n")?;
+                socket.write_all(prefix)?;
+                socket.write_all(&[0; 1023])?;
+                socket.write_all(suffix)?;
+            }
+        }
+        // The response is incomplete until the client closes its connection.
+        socket.set_read_timeout(Some(Duration::from_secs(12)))?;
+        match socket.read(&mut [0]) {
+            Ok(0) => (),
+            Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => (),
+            result => return result.map(|_| ()),
+        }
+        *counts
+            .lock()
+            .unwrap()
+            .entry(format!("{path}:client-closed"))
+            .or_default() += 1;
+        return Ok(());
     }
     write!(
         socket,

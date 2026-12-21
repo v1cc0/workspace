@@ -58,7 +58,7 @@ pub(crate) fn browser_view(
         }
     });
     let address = signal(String::new());
-    let navigation = signal((String::new(), 0_u64, Route::Cloud(0)));
+    let navigation = signal((String::new(), 0_u64, Route::Cloud(0), None::<u64>));
     let loaded_url = stored(None::<String>);
     let page = signal(PageStatus::Idle);
     let local = signal(false);
@@ -92,7 +92,7 @@ pub(crate) fn browser_view(
         forward.set(0);
         reload.set(0);
         loaded_url.replace(None);
-        navigation.set((String::new(), 0, Route::Cloud(0)));
+        navigation.set((String::new(), 0, Route::Cloud(0), None));
         page.set(PageStatus::Idle);
     };
     set_interval(std::time::Duration::from_secs(1), move || {
@@ -147,7 +147,7 @@ pub(crate) fn browser_view(
         }
     });
 
-    let navigate_url = move |url: Url| {
+    let navigate_url = move |url: Url, request: Option<u64>| {
         let route = if local.get_untracked() {
             Route::Local
         } else {
@@ -163,14 +163,14 @@ pub(crate) fn browser_view(
             address.set(url.clone());
             loaded_url.replace(None);
             page.set(PageStatus::Loading);
-            navigation.update(|entry| *entry = (url, entry.1.wrapping_add(1), route));
+            navigation.update(|entry| *entry = (url, entry.1.wrapping_add(1), route, request));
         });
     };
     let navigate = move |value: &str| {
         documents.clear_remote_origin();
         documents.error.set(None);
         if let Some(url) = address_url(value) {
-            navigate_url(url);
+            navigate_url(url, None);
         } else {
             page.set(PageStatus::Failed(Diagnostic::new(
                 "网址格式无效",
@@ -180,9 +180,9 @@ pub(crate) fn browser_view(
         }
     };
     effect(move || {
-        let (_, request) = documents.remote_request.get();
-        if let Some(url) = request {
-            untracked(|| navigate_url(url));
+        let (request, url) = documents.remote_request.get();
+        if let Some(url) = url {
+            untracked(|| navigate_url(url, Some(request)));
         }
     });
 
@@ -335,11 +335,11 @@ pub(crate) fn browser_view(
                             })
                         })
                         .prop("src", move || {
-                            let (url, revision, route) = navigation.get();
+                            let (url, revision, route, request) = navigation.get();
                             if url.is_empty() {
                                 return JsonValue::Null;
                             }
-                            serde_json::json!([url, revision, route])
+                            serde_json::json!([url, revision, route, request])
                         })
                         .prop("zoom", move || JsonValue::from(f64::from(zoom.factor())))
                         .prop("back", move || JsonValue::from(back.get()))
@@ -388,32 +388,31 @@ pub(crate) fn browser_view(
                                         address.set(uri.to_owned());
                                     }
                                 }
-                                "document" => {
-                                    clear_context();
-                                    if let Some((url, format, source, navigation)) =
-                                        document_data(&event.data)
-                                    {
-                                        page.set(PageStatus::Idle);
-                                        documents.open_remote(
-                                            url,
-                                            format,
-                                            source.to_owned(),
-                                            navigation,
-                                        );
-                                    } else {
-                                        page.set(PageStatus::Idle);
-                                        documents.remote_error("浏览引擎返回了无效的文档。");
+                                "remoteOriginClosed" => {
+                                    if let Some(request) = event.data.as_u64() {
+                                        documents.close_remote_origin(request);
                                     }
                                 }
-                                "documentError" => {
+                                "document" | "documentError" => {
                                     clear_context();
                                     page.set(PageStatus::Idle);
-                                    documents.remote_error(
-                                        event
-                                            .data
-                                            .as_str()
-                                            .unwrap_or("浏览引擎未提供文档错误信息。"),
-                                    );
+                                    let Some((request, data)) = document_outcome(&event.data)
+                                    else {
+                                        documents.report("浏览引擎返回了无效的文档。");
+                                        return;
+                                    };
+                                    if event.name.as_ref() == "document"
+                                        && let Some((url, format, source, navigation)) =
+                                            document_data(data)
+                                    {
+                                        documents
+                                            .open_remote(url, format, source, navigation, request);
+                                    } else {
+                                        documents.remote_document_error(
+                                            data.as_str().unwrap_or("浏览引擎返回了无效的文档。"),
+                                            request,
+                                        );
+                                    }
                                 }
                                 "loaded" => page.set(PageStatus::Idle),
                                 "loading" => {
@@ -468,6 +467,18 @@ pub(crate) fn browser_view(
         [network_action, open_external].into_iter().chain(sites),
         feedback,
     )
+}
+
+fn document_outcome(data: &JsonValue) -> Option<(Option<u64>, &JsonValue)> {
+    let [request, data] = data.as_array()?.as_slice() else {
+        return None;
+    };
+    let request = if request.is_null() {
+        None
+    } else {
+        Some(request.as_u64()?)
+    };
+    Some((request, data))
 }
 
 fn document_data(data: &JsonValue) -> Option<(Url, NoteFormat, &str, Option<NavigationId>)> {

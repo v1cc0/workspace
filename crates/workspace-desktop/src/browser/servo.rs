@@ -51,19 +51,23 @@ struct PendingEvents {
     documents: DocumentEvents,
 }
 
+type DocumentOutcome = (&'static str, JsonValue, Option<u64>);
+
 #[derive(Default)]
 struct DocumentEvents {
     epoch: u64,
     acknowledged: u64,
     navigation: Option<wire::NavigationId>,
+    link_request: Option<u64>,
     delivered: Option<wire::NavigationId>,
     outcome: Option<(&'static str, JsonValue)>,
 }
 
 impl DocumentEvents {
-    fn advance(&mut self) -> u64 {
+    fn advance(&mut self, link_request: Option<u64>) -> u64 {
         self.epoch = self.epoch.wrapping_add(1);
         self.navigation = None;
+        self.link_request = link_request;
         self.delivered = None;
         self.outcome = None;
         self.epoch
@@ -75,20 +79,36 @@ impl DocumentEvents {
         }
     }
 
-    fn start(&mut self, navigation: wire::NavigationId) {
-        if self.acknowledged == self.epoch {
-            self.navigation = Some(navigation);
-            if self
-                .delivered
-                .is_some_and(|delivered| delivered.view == navigation.view)
-            {
-                self.delivered = None;
-            }
-            self.outcome = None;
+    fn start(&mut self, navigation: wire::NavigationId) -> Option<u64> {
+        if self.acknowledged != self.epoch || self.navigation == Some(navigation) {
+            return None;
+        }
+        // Redirects keep the same navigation. A different pipeline is no longer the source link.
+        let superseded = if self.navigation.replace(navigation).is_some() {
+            self.link_request.take()
+        } else {
+            None
+        };
+        if self
+            .delivered
+            .is_some_and(|delivered| delivered.view == navigation.view)
+        {
+            self.delivered = None;
+        }
+        self.outcome = None;
+        superseded
+    }
+
+    fn web_page(&mut self, navigation: wire::NavigationId) -> Option<u64> {
+        if self.navigation == Some(navigation) && self.outcome.is_none() {
+            self.navigation = None;
+            self.link_request.take()
+        } else {
+            None
         }
     }
 
-    fn close(&mut self, view: u64) {
+    fn close(&mut self, view: u64) -> Option<u64> {
         if self
             .delivered
             .is_some_and(|navigation| navigation.view == view)
@@ -101,16 +121,18 @@ impl DocumentEvents {
         {
             self.navigation = None;
             self.outcome = None;
+            return self.link_request.take();
         }
+        None
     }
 
-    fn take_outcome(&mut self) -> Option<(&'static str, JsonValue)> {
+    fn take_outcome(&mut self) -> Option<DocumentOutcome> {
         let outcome = self.outcome.take()?;
         let navigation = self.navigation.take();
         if outcome.0 == "document" {
             self.delivered = navigation;
         }
-        Some(outcome)
+        Some((outcome.0, outcome.1, self.link_request.take()))
     }
 
     fn take_delivered(&mut self, navigation: wire::NavigationId) -> bool {
@@ -247,9 +269,17 @@ fn read_events(
             }
             Event::DocumentEpoch { epoch } => lock_events(events)?.documents.acknowledge(epoch),
             Event::NavigationStarted { navigation } => {
-                lock_events(events)?.documents.start(navigation)
+                let request = lock_events(events)?.documents.start(navigation);
+                close_remote_origin(context, request);
             }
-            Event::NavigationClosed { view } => lock_events(events)?.documents.close(view),
+            Event::WebPage { navigation } => {
+                let request = lock_events(events)?.documents.web_page(navigation);
+                close_remote_origin(context, request);
+            }
+            Event::NavigationClosed { view } => {
+                let request = lock_events(events)?.documents.close(view);
+                close_remote_origin(context, request);
+            }
             Event::Document(header) => {
                 let source = wire::read_document(&mut output, &header)?;
                 let format = match header.format {
@@ -276,6 +306,9 @@ fn read_events(
                     wire::DocumentRejection::Oversized => "文档超过 1 MiB，未打开。",
                     wire::DocumentRejection::InvalidUtf8 => "文档不是有效的 UTF-8 文本，未打开。",
                     wire::DocumentRejection::Failed => "未收到完整的文档，未打开。",
+                    wire::DocumentRejection::UnsupportedType => {
+                        "远程响应不是受支持的文档格式，未打开。"
+                    }
                 };
                 if lock_events(events)?.documents.finish(
                     navigation,
@@ -312,6 +345,12 @@ fn read_events(
         }
     }
     Ok(())
+}
+
+fn close_remote_origin(context: &ComponentContext, request: Option<u64>) {
+    if let Some(request) = request {
+        context.emit("remoteOriginClosed", request.into());
+    }
 }
 
 fn context_image_data(request: u64, png: Option<String>) -> JsonValue {
@@ -457,7 +496,7 @@ struct Browser {
     input: Rc<Input>,
     session: Option<Session>,
     route: Option<Route>,
-    pending_url: Option<String>,
+    pending_url: Option<(String, Option<u64>)>,
     viewport: Option<Viewport>,
     painted: Option<(Viewport, Arc<gpui::RenderImage>)>,
     window: Option<gpui::AsyncWindowContext>,
@@ -496,7 +535,7 @@ impl Browser {
         self.discard_image(window, app);
     }
 
-    fn send_navigation(&self, command: Command) {
+    fn send_navigation(&self, command: Command, link_request: Option<u64>) {
         let Some(session) = &self.session else {
             return;
         };
@@ -504,7 +543,7 @@ impl Browser {
             self.input.online.set(false);
             return;
         };
-        let epoch = events.documents.advance();
+        let epoch = events.documents.advance(link_request);
         drop(events);
         if self.input.send(Command::DocumentEpoch { epoch }) {
             self.input.send(command);
@@ -553,9 +592,10 @@ impl NativeComponent for Browser {
             }
             "src" => {
                 self.input.context_requests.cancel();
-                let source = value.and_then(|v| <(String, u64, Route)>::deserialize(v).ok());
+                let source =
+                    value.and_then(|v| <(String, u64, Route, Option<u64>)>::deserialize(v).ok());
                 let route = source.as_ref().map(|entry| entry.2);
-                self.pending_url = source.map(|entry| entry.0);
+                self.pending_url = source.map(|(url, _, _, request)| (url, request));
                 if self.route != route
                     || self
                         .session
@@ -567,9 +607,9 @@ impl NativeComponent for Browser {
                 }
                 self.route = route;
                 if self.viewport.is_some()
-                    && let Some(url) = self.pending_url.take()
+                    && let Some((url, request)) = self.pending_url.take()
                 {
-                    self.send_navigation(Command::Navigate { url });
+                    self.send_navigation(Command::Navigate { url }, request);
                 }
             }
             "zoom" => {
@@ -601,7 +641,7 @@ impl NativeComponent for Browser {
                     "forward" => Command::Forward,
                     _ => Command::Reload,
                 };
-                self.send_navigation(command);
+                self.send_navigation(command, None);
             }
             _ => {}
         }
@@ -651,8 +691,8 @@ impl NativeComponent for Browser {
             && self.input.send(Command::Resize(viewport))
         {
             self.viewport = Some(viewport);
-            if let Some(url) = self.pending_url.take() {
-                self.send_navigation(Command::Navigate { url });
+            if let Some((url, request)) = self.pending_url.take() {
+                self.send_navigation(Command::Navigate { url }, request);
                 self.input.send(Command::Zoom { factor: self.zoom });
             }
         }
@@ -708,8 +748,9 @@ impl NativeComponent for Browser {
                 return None;
             }
         };
-        if let Some((event, data)) = document {
-            self.context.emit(event, data);
+        if let Some((event, data, request)) = document {
+            self.context
+                .emit(event, JsonValue::Array(vec![request.into(), data]));
         }
         if let Some((size, bytes)) = frame
             && self.viewport == Some(size)

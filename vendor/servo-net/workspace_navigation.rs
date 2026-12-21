@@ -5,7 +5,7 @@
 use std::sync::OnceLock;
 use std::sync::atomic::Ordering;
 
-use http::{StatusCode, header};
+use http::{HeaderMap, Method, StatusCode, header};
 use net_traits::request::{Destination, Request, RequestMode};
 use net_traits::response::{Response, ResponseBody};
 use servo_base::id::WebViewId;
@@ -17,10 +17,11 @@ pub enum Format {
     Mdx,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Rejection {
     Oversized,
     InvalidUtf8,
+    UnsupportedType,
     Failed,
 }
 
@@ -73,77 +74,64 @@ impl Navigation {
         Some(navigation)
     }
 
+    pub(crate) fn source_limit(
+        self,
+        request: &Request,
+        response: &Response,
+    ) -> Option<(Self, usize)> {
+        let observer = OBSERVER.get()?;
+        if matches!(request.method, Method::HEAD | Method::CONNECT) {
+            return None;
+        }
+        let url = eligible_response_url(response)?;
+        matches!(
+            response_kind(url, &response.headers),
+            ResponseKind::Document(_)
+        )
+        .then_some((self, observer.max_source_bytes))
+    }
+
+    pub(crate) fn reject(self, url: Url, reason: Rejection) {
+        if let Some(observer) = OBSERVER.get() {
+            (observer.notify)(self.0, self.1, Event::Rejected { url, reason });
+        }
+    }
+
     pub(crate) fn complete(self, response: &Response) {
         let Some(observer) = OBSERVER.get() else {
             return;
         };
         let failed = response.is_network_error() || response.termination_reason.is_some();
         let response = response.actual_response();
-        if response.aborted.load(Ordering::Acquire)
-            || response.status != StatusCode::OK
-            || response.location_url.is_some()
-            || response.headers.contains_key(header::CONTENT_RANGE)
-            || response.headers.contains_key(header::CONTENT_DISPOSITION)
-        {
-            return;
-        }
-        let Some(url) = response.url().map(|url| url.as_url()) else {
+        let Some(url) = eligible_response_url(response) else {
             return;
         };
-        if !matches!(url.scheme(), "http" | "https")
-            || url.host().is_none()
-            || !url.username().is_empty()
-            || url.password().is_some()
-        {
-            return;
-        }
-        let mut content_types = response.headers.get_all(header::CONTENT_TYPE).iter();
-        let mime = match content_types.next() {
-            Some(header) => {
-                if content_types.next().is_some() {
-                    return;
-                }
-                let Some(mime) = header
-                    .to_str()
-                    .ok()
-                    .and_then(|value| value.parse::<mime::Mime>().ok())
-                else {
-                    return;
-                };
-                Some(mime)
-            }
-            None => None,
-        };
-        let format = match mime.as_ref().map(mime::Mime::essence_str) {
-            Some("text/html" | "image/svg+xml") => {
+        let format = match response_kind(url, &response.headers) {
+            ResponseKind::WebPage => {
                 if !failed && matches!(*response.body.lock(), ResponseBody::Done(_)) {
                     (observer.notify)(self.0, self.1, Event::WebPage { url: url.clone() });
                 }
                 return;
-            }
-            Some("text/markdown") => Format::Markdown,
-            Some("text/mdx" | "application/mdx") => Format::Mdx,
-            None | Some("text/plain" | "application/octet-stream") => {
-                let Some((_, extension)) = url.path().rsplit_once('.') else {
-                    return;
-                };
-                if extension.eq_ignore_ascii_case("mdx") {
-                    Format::Mdx
-                } else if extension.eq_ignore_ascii_case("md")
-                    || extension.eq_ignore_ascii_case("markdown")
+            },
+            ResponseKind::Document(format) => format,
+            ResponseKind::Other => {
+                if document_extension_format(url).is_some()
+                    || response
+                        .url_list
+                        .iter()
+                        .any(|url| document_extension_format(url.as_url()).is_some())
                 {
-                    Format::Markdown
-                } else {
-                    return;
+                    self.reject(url.clone(), Rejection::UnsupportedType);
                 }
-            }
-            _ => return,
+                return;
+            },
         };
         let source = match &*response.body.lock() {
             _ if failed => Err(Rejection::Failed),
+            // A response already held in Servo's cache can bypass the network stream.
             ResponseBody::Done(bytes) if bytes.len() > observer.max_source_bytes => {
                 Err(Rejection::Oversized)
-            }
+            },
             ResponseBody::Done(bytes) if !bytes.is_empty() => std::str::from_utf8(bytes)
                 .map(str::to_owned)
                 .map_err(|_| Rejection::InvalidUtf8),
@@ -161,5 +149,61 @@ impl Navigation {
             },
         };
         (observer.notify)(self.0, self.1, event);
+    }
+}
+
+fn eligible_response_url(response: &Response) -> Option<&Url> {
+    if response.aborted.load(Ordering::Acquire)
+        || response.status != StatusCode::OK
+        || response.location_url.is_some()
+        || response.headers.contains_key(header::CONTENT_RANGE)
+        || response.headers.contains_key(header::CONTENT_DISPOSITION)
+    {
+        return None;
+    }
+    let url = response.url()?.as_url();
+    (matches!(url.scheme(), "http" | "https")
+        && url.host().is_some()
+        && url.username().is_empty()
+        && url.password().is_none())
+    .then_some(url)
+}
+
+enum ResponseKind {
+    Document(Format),
+    WebPage,
+    Other,
+}
+
+fn response_kind(url: &Url, headers: &HeaderMap) -> ResponseKind {
+    let extension_format = document_extension_format(url);
+    let mut content_types = headers.get_all(header::CONTENT_TYPE).iter();
+    let content_type = match content_types.next() {
+        None => return extension_format.map_or(ResponseKind::Other, ResponseKind::Document),
+        Some(value) if content_types.next().is_none() => value
+            .to_str()
+            .ok()
+            .and_then(|value| value.parse::<mime::Mime>().ok()),
+        Some(_) => None,
+    };
+    match content_type.as_ref().map(mime::Mime::essence_str) {
+        Some("text/html" | "image/svg+xml") => ResponseKind::WebPage,
+        Some("text/markdown") => ResponseKind::Document(Format::Markdown),
+        Some("text/mdx" | "application/mdx") => ResponseKind::Document(Format::Mdx),
+        Some("text/plain" | "application/octet-stream") => {
+            extension_format.map_or(ResponseKind::Other, ResponseKind::Document)
+        },
+        _ => ResponseKind::Other,
+    }
+}
+
+fn document_extension_format(url: &Url) -> Option<Format> {
+    let (_, extension) = url.path().rsplit_once('.')?;
+    if extension.eq_ignore_ascii_case("mdx") {
+        Some(Format::Mdx)
+    } else if extension.eq_ignore_ascii_case("md") || extension.eq_ignore_ascii_case("markdown") {
+        Some(Format::Markdown)
+    } else {
+        None
     }
 }

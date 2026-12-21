@@ -143,6 +143,7 @@ impl DocumentHeader {
 pub enum DocumentRejection {
     Oversized,
     InvalidUtf8,
+    UnsupportedType,
     Failed,
 }
 
@@ -154,6 +155,9 @@ pub enum Event {
         epoch: u64,
     },
     NavigationStarted {
+        navigation: NavigationId,
+    },
+    WebPage {
         navigation: NavigationId,
     },
     Document(DocumentHeader),

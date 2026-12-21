@@ -235,6 +235,20 @@ pub(crate) fn account_control(
 }
 
 impl Account {
+    #[cfg(test)]
+    pub(crate) fn signed_out_for_test() -> Self {
+        Self {
+            api: stored(Err(Error::Unavailable)),
+            status: signal(Status::SignedOut("未登录")),
+            vault_error: signal(None),
+            saving: signal(false),
+            credential: stored(None),
+            login_task: stored(None),
+            tunnel_task: stored(None),
+            owner: Owner::current(),
+        }
+    }
+
     pub fn notes_user(self) -> Option<i64> {
         self.status.with(|status| match status {
             Status::SignedIn(profile, _) => Some(profile.id),

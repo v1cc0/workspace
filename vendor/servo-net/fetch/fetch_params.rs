@@ -12,6 +12,8 @@ use net_traits::response::Response;
 use rustc_hash::FxHashMap;
 use tokio::sync::oneshot::Receiver as TokioReceiver;
 
+use crate::workspace_navigation::Navigation;
+
 /// <https://fetch.spec.whatwg.org/#fetch-params-preloaded-response-candidate>
 pub enum PreloadResponseCandidate {
     None,
@@ -48,6 +50,7 @@ pub struct FetchParams {
     pub controller: FetchController,
     /// <https://fetch.spec.whatwg.org/#fetch-params-timing-info>
     pub timing_info: ResourceFetchTimingContainer,
+    pub(crate) workspace_navigation: Option<Navigation>,
 }
 
 impl FetchParams {
@@ -57,6 +60,7 @@ impl FetchParams {
             timing_info,
             preload_response_candidate: PreloadResponseCandidate::None,
             controller: Default::default(),
+            workspace_navigation: None,
         }
     }
 

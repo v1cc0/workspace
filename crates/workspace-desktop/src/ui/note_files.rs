@@ -5,6 +5,7 @@ use workspace_protocol::{NoteFormat, NoteText};
 use nsh_base::alert_dialog;
 use nsh_core::{
     file_dialog::{FileFilter, OpenDialog, SaveDialog},
+    geometry::{Point, Points},
     prelude::*,
 };
 
@@ -35,6 +36,16 @@ pub(super) enum SaveMode {
     Copy,
 }
 
+const LOCAL_BACK_LIMIT: usize = 4;
+
+struct LocalNoteCheckpoint {
+    baseline: Arc<NoteText>,
+    saved: Arc<NoteText>,
+    path: Option<PathBuf>,
+    base: Arc<LocalDocument>,
+    scroll: Point<Points>,
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct NoteFiles {
     pub draft: Signal<String>,
@@ -42,11 +53,13 @@ pub(super) struct NoteFiles {
     pub format: Signal<NoteFormat>,
     pub revision: Signal<u64>,
     pub edit_revision: Signal<u64>,
+    pub rendered: Signal<bool>,
     pub busy: Signal<bool>,
     pub deleting: Signal<bool>,
     path: Signal<Option<PathBuf>>,
     pub(super) local_only: Signal<bool>,
     pub(super) link_base: Stored<Option<LinkBase>>,
+    local_back: Stored<Vec<LocalNoteCheckpoint>>,
     saved: Signal<Arc<NoteText>>,
     baseline: Signal<Arc<NoteText>>,
     error: Signal<Option<Diagnostic>>,
@@ -65,17 +78,25 @@ pub(super) struct NoteFiles {
 
 impl NoteFiles {
     pub fn new(draft: Signal<String>, account: Account) -> Self {
-        let files = Self {
+        let files = Self::state(draft, account);
+        files.bind_background_tasks();
+        files
+    }
+
+    fn state(draft: Signal<String>, account: Account) -> Self {
+        Self {
             draft,
             title: signal(String::new()),
             format: signal(NoteFormat::Markdown),
             revision: signal(0),
             edit_revision: signal(0),
+            rendered: signal(false),
             busy: signal(false),
             deleting: signal(false),
             path: signal(None),
             local_only: signal(false),
             link_base: stored(None),
+            local_back: stored(Vec::new()),
             saved: signal(Arc::default()),
             baseline: signal(Arc::new(NoteText {
                 title: String::new(),
@@ -94,7 +115,11 @@ impl NoteFiles {
             local_text: signal(None),
             account,
             window_owner: Owner::current(),
-        };
+        }
+    }
+
+    fn bind_background_tasks(self) {
+        let files = self;
         effect(move || {
             files.account.local_user();
             files.imports_pending.set(true);
@@ -134,7 +159,6 @@ impl NoteFiles {
                 files.run(files.sync_imports());
             }
         });
-        files
     }
 
     pub fn run(self, operation: impl Future<Output = ()> + 'static) {
@@ -154,6 +178,17 @@ impl NoteFiles {
 
     pub fn has_path(self) -> bool {
         self.path.with(Option::is_some)
+    }
+
+    pub fn requires_save_as(self) -> bool {
+        self.local_only.get()
+            && !self.has_path()
+            && matches!(self.link_base.get(), Some(LinkBase::Local(_)))
+    }
+
+    pub fn has_local_back(self) -> bool {
+        self.revision.get();
+        self.local_back.with(|back| !back.is_empty())
     }
 
     pub fn can_export(self) -> bool {
@@ -310,7 +345,25 @@ impl NoteFiles {
         mut document: LocalDocument,
         format: NoteFormat,
         path: Option<PathBuf>,
+        scroll: Point<Points>,
     ) {
+        if path.is_some() {
+            self.local_back.replace(Vec::new());
+        } else if let Some(LinkBase::Local(base)) = self.link_base.get() {
+            let checkpoint = LocalNoteCheckpoint {
+                baseline: self.baseline.get_untracked(),
+                saved: self.saved.get_untracked(),
+                path: self.path.get_untracked(),
+                base,
+                scroll,
+            };
+            self.local_back.with(|back| {
+                if back.len() == LOCAL_BACK_LIMIT {
+                    back.remove(0);
+                }
+                back.push(checkpoint);
+            });
+        }
         let text = Arc::new(NoteText {
             title: source_title(
                 document
@@ -325,7 +378,22 @@ impl NoteFiles {
         self.replace_local(text, path, Some(LinkBase::Local(Arc::new(document))));
     }
 
+    pub(super) fn restore_local(self) -> Option<Point<Points>> {
+        let entry = self.local_back.with(Vec::pop)?;
+        batch(|| {
+            self.replace_local(
+                entry.baseline,
+                entry.path,
+                Some(LinkBase::Local(entry.base)),
+            );
+            // Keep the last written bytes even if the file changed while we were away.
+            self.saved.set(entry.saved);
+        });
+        Some(entry.scroll)
+    }
+
     pub(super) fn open_remote_copy(self, url: &url::Url, format: NoteFormat, source: &str) {
+        self.local_back.replace(Vec::new());
         self.replace_local(
             Arc::new(NoteText {
                 title: source_title(
@@ -345,7 +413,7 @@ impl NoteFiles {
 
     fn replace_local(self, text: Arc<NoteText>, path: Option<PathBuf>, base: Option<LinkBase>) {
         batch(|| {
-            self.replace(text, path, None, None);
+            self.install(text, path, None, None);
             self.link_base.replace(base);
             self.local_only.set(true);
         });
@@ -372,6 +440,18 @@ impl NoteFiles {
         owner: Option<i64>,
         cloud: Option<CloudNote>,
     ) {
+        self.local_back.replace(Vec::new());
+        self.install(text, path, owner, cloud);
+    }
+
+    fn install(
+        self,
+        text: Arc<NoteText>,
+        path: Option<PathBuf>,
+        owner: Option<i64>,
+        cloud: Option<CloudNote>,
+    ) {
+        self.rendered.set(false);
         self.link_base.replace(None);
         self.local_only.set(false);
         self.saved.set(if path.is_some() {
@@ -549,6 +629,9 @@ impl NoteFiles {
         self.error.set(None);
         self.notice.set(None);
         let save_current = matches!(mode, SaveMode::Current);
+        if save_current && untracked(|| self.requires_save_as()) {
+            return self.report_notice("请使用「另存源文件」保留修改。");
+        }
         if save_current && !self.local_only.get_untracked() && self.account.local_user().is_some() {
             self.sync().await;
             if !self.has_path() {
@@ -688,6 +771,85 @@ fn record_source_save(
     });
     baseline.set(Arc::clone(&note));
     saved.set(note);
+}
+
+#[cfg(test)]
+#[test]
+fn linked_note_back_restores_the_approved_source_and_conflict_baseline() -> io::Result<()> {
+    use crate::document::LocalNavigation;
+    use nsh_core::element::reactive::{Runtime, create_root};
+
+    let directory = tempfile::tempdir()?;
+    let source = directory.path().join("source.mdx");
+    let target = directory.path().join("sibling.md");
+    let original = "# 源🙂\r\n<Card />\r\n";
+    std::fs::write(&source, original)?;
+    std::fs::write(&target, "# Destination")?;
+
+    let runtime = Runtime::default();
+    let _entered = runtime.enter();
+    let (owner, files) =
+        create_root(|| NoteFiles::state(signal(String::new()), Account::signed_out_for_test()));
+    let open = LocalDocumentRoot::from_picked_file(&source)?;
+    let LocalNavigation::Document(linked) = open.open_link("sibling.md#destination")? else {
+        panic!("expected a sibling document");
+    };
+    let scroll = Point {
+        x: Points(0.0),
+        y: Points(212.0),
+    };
+    files.open_document(
+        open,
+        NoteFormat::Mdx,
+        Some(source.clone()),
+        Point::default(),
+    );
+    files.change_draft("Only kept if the user cancels navigation");
+    assert!(files.dirty());
+    // Simulate the user's explicit discard; the snapshot must not keep discarded bytes.
+    files.open_document(linked, NoteFormat::Markdown, None, scroll);
+    assert!(!files.has_path());
+    assert!(files.requires_save_as());
+    assert!(files.local_only.get_untracked());
+    assert!(files.has_local_back());
+
+    std::fs::write(&source, "Changed elsewhere")?;
+    assert_eq!(files.restore_local(), Some(scroll));
+    assert!(!files.has_local_back());
+    assert_eq!(
+        files.path.get_untracked().as_deref(),
+        Some(source.as_path())
+    );
+    assert_eq!(files.format.get_untracked(), NoteFormat::Mdx);
+    assert_eq!(files.draft.get_untracked(), original);
+    assert!(!files.dirty());
+    let Some(LinkBase::Local(restored)) = files.link_base.get() else {
+        panic!("expected restored directory approval");
+    };
+    assert!(matches!(
+        restored.open_link("sibling.md"),
+        Ok(LocalNavigation::Document(_))
+    ));
+    assert!(restored.open_link("../outside.md").is_err());
+    let saved = files.saved.get_untracked();
+    assert!(
+        matches!(note_file::save_source(&source, None, "New edit", NoteFormat::Mdx, Some(&saved.markdown)), Err(note_file::SaveError::Write(error)) if error.kind() == io::ErrorKind::AlreadyExists)
+    );
+    assert_eq!(std::fs::read_to_string(&source)?, "Changed elsewhere");
+
+    for _ in 0..=LOCAL_BACK_LIMIT {
+        let LocalNavigation::Document(linked) = restored.open_link("sibling.md")? else {
+            panic!("expected a sibling document");
+        };
+        files.open_document(linked, NoteFormat::Markdown, None, scroll);
+    }
+    for _ in 0..LOCAL_BACK_LIMIT {
+        assert_eq!(files.restore_local(), Some(scroll));
+        assert!(files.requires_save_as());
+    }
+    assert_eq!(files.restore_local(), None);
+    owner.dispose();
+    Ok(())
 }
 
 #[cfg(test)]

@@ -949,12 +949,18 @@ fn emit_navigation(
             wire::write_document(output, header, &source)?;
             return Ok(in_shown_view.then_some((navigation, url)));
         }
+        Some(NavigationEvent::WebPage { .. }) => {
+            wire::write_line(output, &Event::WebPage { navigation })?;
+        }
         Some(NavigationEvent::Rejected { url, reason })
             if url.as_str().len() <= wire::MAX_DOCUMENT_URL_BYTES =>
         {
             let reason = match reason {
                 workspace_navigation::Rejection::Oversized => DocumentRejection::Oversized,
                 workspace_navigation::Rejection::InvalidUtf8 => DocumentRejection::InvalidUtf8,
+                workspace_navigation::Rejection::UnsupportedType => {
+                    DocumentRejection::UnsupportedType
+                }
                 workspace_navigation::Rejection::Failed => DocumentRejection::Failed,
             };
             wire::write_line(

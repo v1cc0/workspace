@@ -58,7 +58,7 @@ use crate::fetch::cors_cache::CorsCache;
 use crate::fetch::fetch_params::{FetchParams, SharedPreloadedResources};
 use crate::fetch::methods::{
     AutoRequestBodyStreamCloser, CancellationListener, FetchContext,
-    SharedInflightKeepAliveRecords, WebSocketChannel, fetch,
+    SharedInflightKeepAliveRecords, WebSocketChannel, fetch, fetch_with_navigation,
     transfers_request_body_stream_to_later_manual_redirect,
 };
 use crate::filemanager_thread::FileManager;
@@ -863,6 +863,7 @@ impl CoreResourceManager {
 
                     let timing = ResourceFetchTiming::new(request.timing_type()).into();
                     let mut fetch_params = FetchParams::new(request, timing);
+                    fetch_params.workspace_navigation = navigation;
                     let mut request_body_stream_closer =
                         AutoRequestBodyStreamCloser::new(fetch_params.request.body.as_ref());
                     let response = http_redirect_fetch(
@@ -886,7 +887,7 @@ impl CoreResourceManager {
                 },
                 None => {
                     let preload_id = request.preload_id.clone();
-                    let response = fetch(request, &mut sender, &context).await;
+                    let response = fetch_with_navigation(request, &mut sender, &context, navigation).await;
                     if let Some(navigation) = navigation.filter(|_| !context.cancellation_listener.cancelled()) {
                         navigation.complete(&response);
                     }

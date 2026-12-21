@@ -104,6 +104,7 @@ use crate::http_cache::{
 };
 use crate::resource_thread::{AuthCache, AuthCacheEntry};
 use crate::websocket_loader::start_websocket;
+use crate::workspace_navigation::Rejection;
 
 #[cfg(feature = "devtools")]
 type DevtoolsResponse = Option<devtools_traits::ChromeToDevtoolsControlMsg>;
@@ -1412,13 +1413,12 @@ async fn http_network_or_cache_fetch(
     else {
         // Step 8.2.1 - 8.2.3: Set httpRequest to a clone of request
         // and Set httpFetchParams to a copy of fetchParams.
-        fetch_params_copy = std::mem::replace(
-            fetch_params,
-            FetchParams::new(
-                fetch_params.request.clone(),
-                fetch_params.timing_info.clone(),
-            ),
+        let mut next_params = FetchParams::new(
+            fetch_params.request.clone(),
+            fetch_params.timing_info.clone(),
         );
+        next_params.workspace_navigation = fetch_params.workspace_navigation;
+        fetch_params_copy = std::mem::replace(fetch_params, next_params);
         http_fetch_params = &mut fetch_params_copy;
 
         &mut http_fetch_params.request
@@ -2358,16 +2358,44 @@ async fn http_network_fetch(
     response.referrer = request.referrer.to_url().cloned();
     response.referrer_policy = request.referrer_policy;
 
+    let cancellation_listener = context.cancellation_listener.clone();
+    if cancellation_listener.cancelled() {
+        return Response::network_error(NetworkError::LoadCancelled);
+    }
+
+    // Process headers even if the body will not be read.
+    if credentials_flag {
+        set_cookies_from_headers(&url, &response.headers, &context.state.cookie_jar);
+    }
+    context
+        .state
+        .hsts_list
+        .write()
+        .update_hsts_list_from_response(&url, &response.headers);
+
+    let body_limit = fetch_params
+        .workspace_navigation
+        .and_then(|navigation| navigation.source_limit(request, &response));
+    if let Some((navigation, limit)) = body_limit &&
+        !response.headers.contains_key(TRANSFER_ENCODING) &&
+        response
+            .headers
+            .typed_get::<ContentLength>()
+            .is_some_and(|length| length.0 > limit as u64)
+    {
+        if !cancellation_listener.cancelled() {
+            navigation.reject(url.as_url().clone(), Rejection::Oversized);
+        }
+        return Response::network_error(NetworkError::ConnectionFailure);
+    }
+    let bounded_body = body_limit.map(|(navigation, limit)| {
+        (navigation, limit, url.clone(), response.aborted.clone())
+    });
     let response_body = response.body.clone();
 
     // We're about to spawn a future to be waited on here
     let (done_sender, done_receiver) = unbounded_channel();
     *done_chan = Some((done_sender.clone(), done_receiver));
-
-    let cancellation_listener = context.cancellation_listener.clone();
-    if cancellation_listener.cancelled() {
-        return Response::network_error(NetworkError::LoadCancelled);
-    }
 
     #[cfg(feature = "devtools")]
     let (devtools_request, status, headers, devtools_chan) = {
@@ -2410,7 +2438,8 @@ async fn http_network_fetch(
         // avoid some reallocs.
         4096
     }
-    .min(pref!(network_max_content_length) as usize);
+    .min(pref!(network_max_content_length) as usize)
+    .min(body_limit.map_or(usize::MAX, |(_, limit)| limit));
     let _ = done_sender.send(Data::ContentLength(prealloc_size));
     *response_body.lock() = ResponseBody::Receiving(Vec::with_capacity(prealloc_size));
     let response_body2 = response_body.clone();
@@ -2420,6 +2449,9 @@ async fn http_network_fetch(
             .into_body()
             .try_fold(response_body, move |response_body_accumulator, chunk| {
                 if cancellation_listener.cancelled() {
+                    if let Some((_, _, _, aborted)) = &bounded_body {
+                        aborted.store(true, Ordering::Release);
+                    }
                     *response_body_accumulator.lock() = ResponseBody::Done(vec![]);
                     let _ = done_sender.send(Data::Cancelled);
                     return future::ready(Err(std::io::Error::new(
@@ -2427,10 +2459,26 @@ async fn http_network_fetch(
                         "Fetch aborted",
                     )));
                 }
-                if let ResponseBody::Receiving(ref mut body) = *response_body_accumulator.lock() {
-                    body.extend_from_slice(&chunk);
+                let mut body = response_body_accumulator.lock();
+                if let ResponseBody::Receiving(ref mut bytes) = *body {
+                    if let Some((navigation, limit, url, aborted)) = &bounded_body &&
+                        chunk.len() > limit.saturating_sub(bytes.len())
+                    {
+                        // Do not serve or announce a truncated response from the cache.
+                        aborted.store(true, Ordering::Release);
+                        *body = ResponseBody::Empty;
+                        drop(body);
+                        if !cancellation_listener.cancelled() {
+                            navigation.reject(url.as_url().clone(), Rejection::Oversized);
+                        }
+                        return future::ready(Err(std::io::Error::other(
+                            "Markdown document exceeds the source size limit",
+                        )));
+                    }
+                    bytes.extend_from_slice(&chunk);
                     let _ = done_sender.send(Data::Payload(chunk));
                 }
+                drop(body);
                 future::ready(Ok(response_body_accumulator))
             })
             .and_then(move |complete_response_body| {
@@ -2498,17 +2546,6 @@ async fn http_network_fetch(
     // TODO this step isn't possible yet (CSP)
 
     // Step 14, update the cached response, done via the shared response body.
-
-    // TODO this step isn't possible yet
-    // Step 15
-    if credentials_flag {
-        set_cookies_from_headers(&url, &response.headers, &context.state.cookie_jar);
-    }
-    context
-        .state
-        .hsts_list
-        .write()
-        .update_hsts_list_from_response(&url, &response.headers);
 
     // TODO these steps
     // Step 16

@@ -2,6 +2,7 @@ use std::{io, path::PathBuf, sync::Arc};
 
 use nsh_core::{
     element::{after_render, blocking},
+    geometry::{Point, Points},
     prelude::*,
 };
 use url::Url;
@@ -97,6 +98,11 @@ pub(crate) struct ReadOnlyDocument {
     browser_back: Option<NavigationId>,
 }
 
+pub(super) enum NoteLanding {
+    Anchor(String),
+    Scroll(Point<Points>),
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct Documents {
     browser: Signal<bool>,
@@ -104,12 +110,14 @@ pub(crate) struct Documents {
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     pub browser_field: ElementRef,
     pub preview_heading: ElementRef,
+    pub(super) note_scroll: Stored<Point<Points>>,
+    pub(super) note_landing: Stored<Option<NoteLanding>>,
     pub preview: Signal<Option<Arc<ReadOnlyDocument>>>,
     pub error: Signal<Option<Diagnostic>>,
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     pub remote_request: Signal<(u64, Option<Url>)>,
     #[cfg(any(target_os = "linux", target_os = "windows"))]
-    remote_origin: Stored<Option<Origin>>,
+    remote_origin: Stored<Option<(u64, Origin)>>,
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     pub remote_back: Signal<Option<NavigationId>>,
 }
@@ -122,6 +130,8 @@ impl Documents {
             #[cfg(any(target_os = "linux", target_os = "windows"))]
             browser_field: element_ref(),
             preview_heading: element_ref(),
+            note_scroll: stored(Point::default()),
+            note_landing: stored(None),
             preview: signal(None),
             error: signal(None),
             #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -177,8 +187,41 @@ impl Documents {
         }
     }
 
+    pub(super) fn back_local(self, files: NoteFiles) {
+        let origin = self.origin(self.editor);
+        files.run(async move {
+            if self.confirm_note_navigation(files, &origin).await {
+                batch(|| {
+                    if let Some(scroll) = files.restore_local() {
+                        self.land_note(files, NoteLanding::Scroll(scroll));
+                    }
+                });
+            }
+        });
+    }
+
+    async fn confirm_note_navigation(self, files: NoteFiles, origin: &Origin) -> bool {
+        let edit_revision = files.edit_revision.get_untracked();
+        let rendered = files.rendered.get_untracked();
+        self.origin(origin.focus) == *origin
+            && files.confirm_discard().await
+            && self.origin(origin.focus) == *origin
+            && files.edit_revision.get_untracked() == edit_revision
+            && files.rendered.get_untracked() == rendered
+    }
+
+    fn land_note(self, files: NoteFiles, landing: NoteLanding) {
+        let rendered = matches!(landing, NoteLanding::Scroll(_));
+        self.note_landing.replace(Some(landing));
+        self.error.set(None);
+        self.preview.set(None);
+        self.browser.set(false);
+        files.rendered.set(rendered);
+    }
+
     pub fn show_editor(self) {
         batch(|| {
+            self.note_landing.replace(None);
             self.preview.set(None);
             self.browser.set(false);
         });
@@ -218,6 +261,7 @@ impl Documents {
                     return;
                 };
                 let href = href.to_owned();
+                let scroll = self.note_scroll.get();
                 if files.busy.get_untracked() {
                     self.report("笔记正在处理。请稍后重试。");
                     return;
@@ -225,7 +269,7 @@ impl Documents {
                 files.run(async move {
                     match blocking(move || base.open_link(&href)).await {
                         Ok(Ok(LocalNavigation::Document(document))) => {
-                            self.open_local(files, document, None, origin).await;
+                            self.open_local(files, document, None, origin, scroll).await;
                         }
                         Ok(Ok(LocalNavigation::Fragment(_))) => (),
                         Ok(Err(error)) => self.local_error(&error),
@@ -243,25 +287,39 @@ impl Documents {
         path: PathBuf,
         document: LocalDocument,
     ) {
-        self.open_local(files, document, Some(path), self.origin(self.editor))
-            .await;
+        self.open_local(
+            files,
+            document,
+            Some(path),
+            self.origin(self.editor),
+            Point::default(),
+        )
+        .await;
     }
 
     async fn open_local(
         self,
         files: NoteFiles,
-        document: LocalDocument,
+        mut document: LocalDocument,
         path: Option<PathBuf>,
         origin: Origin,
+        scroll: Point<Points>,
     ) {
         if self.origin(origin.focus) != origin {
             return;
         }
         match document.kind {
             LocalDocumentKind::Editable(format) => {
-                if files.confirm_discard().await && self.origin(origin.focus) == origin {
-                    files.open_document(document, format, path);
-                    self.show_editor();
+                if self.confirm_note_navigation(files, &origin).await {
+                    let fragment = document.fragment.take();
+                    batch(|| {
+                        files.open_document(document, format, path, scroll);
+                        if let Some(fragment) = fragment {
+                            self.land_note(files, NoteLanding::Anchor(fragment));
+                        } else {
+                            self.show_editor();
+                        }
+                    });
                 }
             }
             LocalDocumentKind::InertSource => self.show_preview(ReadOnlyDocument {
@@ -278,11 +336,13 @@ impl Documents {
     fn open_web(self, url: Url, origin: Origin) {
         #[cfg(any(target_os = "linux", target_os = "windows"))]
         {
-            self.remote_origin.replace(Some(origin));
+            let request = self
+                .remote_request
+                .with_untracked(|entry| entry.0.wrapping_add(1));
+            self.remote_origin.replace(Some((request, origin)));
             batch(|| {
                 self.browser.set(true);
-                self.remote_request
-                    .update(|request| *request = (request.0.wrapping_add(1), Some(url)));
+                self.remote_request.set((request, Some(url)));
             });
         }
         #[cfg(not(any(target_os = "linux", target_os = "windows")))]
@@ -303,23 +363,45 @@ impl Documents {
     }
 
     #[cfg(any(target_os = "linux", target_os = "windows"))]
+    fn take_remote_origin(self, request: u64) -> Option<Origin> {
+        self.remote_origin.with(|pending| {
+            if pending.as_ref().is_some_and(|(id, _)| *id == request) {
+                pending.take().map(|(_, origin)| origin)
+            } else {
+                None
+            }
+        })
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    pub fn close_remote_origin(self, request: u64) {
+        self.take_remote_origin(request);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     pub fn open_remote(
         self,
         url: Url,
         format: NoteFormat,
-        source: String,
+        source: &str,
         navigation: Option<NavigationId>,
+        request: Option<u64>,
     ) {
-        let origin = self
-            .remote_origin
-            .replace(None)
-            .unwrap_or_else(|| self.origin(self.browser_field));
+        let origin = match request {
+            Some(request) => {
+                let Some(origin) = self.take_remote_origin(request) else {
+                    return;
+                };
+                origin
+            }
+            None => self.origin(self.browser_field),
+        };
         if self.browser.get_untracked() {
             self.remote_back.set(None);
             self.show_preview(ReadOnlyDocument {
                 browser_back: navigation.filter(|_| origin.browser),
                 title: url.to_string(),
-                source: source.into(),
+                source: Arc::<str>::from(source).into(),
                 web: Some((url, format)),
                 origin,
             });
@@ -327,8 +409,28 @@ impl Documents {
     }
 
     #[cfg(any(target_os = "linux", target_os = "windows"))]
+    pub fn remote_document_error(self, message: &str, request: Option<u64>) {
+        match request {
+            Some(request) => {
+                if let Some(origin) = self.take_remote_origin(request) {
+                    self.return_remote_error(message, Some(origin));
+                }
+            }
+            None => self.report(message),
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     pub fn remote_error(self, message: &str) {
-        if let Some(origin) = self.remote_origin.replace(None)
+        self.return_remote_error(
+            message,
+            self.remote_origin.replace(None).map(|(_, origin)| origin),
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    fn return_remote_error(self, message: &str, origin: Option<Origin>) {
+        if let Some(origin) = origin
             && self.browser.get_untracked()
         {
             self.restore(&origin);

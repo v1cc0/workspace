@@ -108,10 +108,10 @@ Linux 原生卡片验收：在隔离桌面运行 `cargo test --locked --offline 
 
 设计见 [Intelligent UI, MDX and in-app document links](DESIGN.md#intelligent-ui-mdx-and-in-app-document-links)。
 
-- Linux 锁定离线构建通过：Workspace 测试 113 项通过、4 项默认跳过，Servo 测试 4 项通过。另在隔离环境单独通过了两项默认跳过的浏览器测试：Bubblewrap 代理隔离、合成云端传输断线恢复。
+- Linux 锁定离线构建通过：Workspace 测试 117 项通过、5 项默认跳过，Servo 测试 4 项通过。另在隔离环境单独通过了原生卡片夹具，以及两项默认跳过的浏览器测试：Bubblewrap 代理隔离、合成云端传输断线恢复。
 - 在隔离原生窗口用合成账户和回环 SSE 验证了普通 Markdown、两类卡片及重启恢复。卡片只在数据块完整且通过校验后出现；无效或超限的数据块不显示卡片；停止或断流后保留文字。原生数量卡的键盘操作和 Orca 播报文本也已验证。
 - 原生文件选择器打开 `.mdx` 后，预览显示 Markdown 和不执行的 JSX；编辑并保存后的源码已按字节核对。测试覆盖旧客户端更新仍保留 MDX 格式。
-- 助手链接、Notes 预览链接、Servo 链接和地址栏均已验收。本机 SVG 只显示源码；Notes 锚点可滚到对应段落；越界链接和超过 1 MiB 的文档被拒绝。合成远程文档只请求一次。返回来源保留草稿；切回不可用的云端网络时没有发出直连请求。
+- 助手链接、Notes 预览链接、Servo 链接和地址栏均已验收。跨本机笔记的 `sibling.mdx#heading` 会定位到源编辑器的标题；返回后源预览恢复到原滚动位置。Notes → Servo 网页 → Markdown 的返回恢复网页并聚焦地址栏。响应超过 1 MiB 时提前停止读取；显式文档链接的最终类型不受支持时有应用内提示。合成文档只请求一次，云端不可用时不转为直连。
 - 这轮未跑 Windows/macOS 原生、生产云端或 OAuth 验收，也未验证 Orca 合成音频。云端断线恢复结果来自隔离夹具，不是生产链路。
 
 ### GPUI 笔记性能与复测

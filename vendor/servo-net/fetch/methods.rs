@@ -59,6 +59,7 @@ use crate::http_loader::{HttpState, determine_requests_referrer, http_fetch, set
 use crate::protocols::{ProtocolRegistry, is_url_potentially_trustworthy};
 use crate::request_interceptor::RequestInterceptor;
 use crate::subresource_integrity::is_response_integrity_valid;
+use crate::workspace_navigation::Navigation;
 
 pub type Target<'a> = &'a mut (dyn FetchTaskTarget + Send);
 
@@ -178,6 +179,15 @@ pub type DoneChannel = Option<(TokioSender<Data>, TokioReceiver<Data>)>;
 
 /// [Fetch](https://fetch.spec.whatwg.org#concept-fetch)
 pub async fn fetch(request: Request, target: Target<'_>, context: &FetchContext) -> Response {
+    fetch_with_navigation(request, target, context, None).await
+}
+
+pub(crate) async fn fetch_with_navigation(
+    request: Request,
+    target: Target<'_>,
+    context: &FetchContext,
+    workspace_navigation: Option<Navigation>,
+) -> Response {
     // Step 7. Let timingInfo be a new fetch timing info whose start time
     // and post-redirect start time are the coarsened shared current time
     // given crossOriginIsolatedCapability,
@@ -201,6 +211,7 @@ pub async fn fetch(request: Request, target: Target<'_>, context: &FetchContext)
     // task destination is taskDestination,
     // and cross-origin isolated capability is crossOriginIsolatedCapability.
     let mut fetch_params = FetchParams::new(request, timing_info);
+    fetch_params.workspace_navigation = workspace_navigation;
     // Each net side fetch invocation owns closing its local deserialized request-body sender state
     // once this function returns, even if navigation redirect replay later starts a new fetch with
     // a fresh "RequestBody" copy.

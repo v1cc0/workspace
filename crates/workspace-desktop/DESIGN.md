@@ -86,8 +86,8 @@ Implemented on Linux and Windows. See the [acceptance results](README.md#intelli
 | Target | Default destination |
 | --- | --- |
 | HTTP(S) HTML or SVG | Embedded Servo with the selected browser network and current isolation. |
-| HTTP(S) Markdown or MDX | Read-only Notes preview with source available and an explicit action to edit a copy. Fetch on activation through the selected network, without Workspace account credentials in the document request. Enforce type, size and text limits. |
-| Local Markdown or MDX | Notes editor, with draft confirmation before replacement. Use Save As when the file was opened through a relative link. |
+| HTTP(S) Markdown or MDX | Read-only Notes preview with source available and an explicit action to edit a copy. Fetch once through the selected network without Workspace account credentials. Reject an oversized declared length before reading the body, and stop reading if the decoded body exceeds 1 MiB. |
+| Local Markdown or MDX | Notes editor, with draft confirmation before replacement. A fragment selects the matching source heading. Back restores the originating preview at its previous scroll position. Use Save As when the file was opened through a relative link. |
 | Local HTML or SVG | Read-only source in Notes; no general-purpose Servo file access, script execution or subresource loading. |
 
 Local reads require an explicit file choice or a relative path inside the approved directory of an explicitly opened document, after path and symlink checks. Remote pages and assistant output cannot grant local file access. Block unsafe schemes and unapproved paths. Never fall back from cloud browsing to direct network access. Preview navigation, Back and failed loads retain the active draft and its position. Do not upload or index linked content without an explicit user action. Report blocked, missing, oversized, offline and unsupported destinations in the app. Reuse the existing draft confirmation when opening a local document would replace the editor. Focus the destination heading or editor on successful navigation and return to the source on Back.

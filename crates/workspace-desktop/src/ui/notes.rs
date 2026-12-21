@@ -12,8 +12,10 @@ use nsh_base::{
     theme,
 };
 use nsh_core::{
-    element::{ImageSrc, InContext, Selection, StyleRefinement, after_render, blocking},
-    geometry::{Points, Size},
+    element::{
+        ImageSrc, InContext, ScrollEvent, Selection, StyleRefinement, after_render, blocking,
+    },
+    geometry::{Bounds, Points, Size},
     keymap::When,
     prelude::*,
 };
@@ -22,7 +24,7 @@ use workspace_protocol::NoteFormat;
 
 use super::{
     Feedback, Zoom, action_button,
-    documents::{Documents, LinkBase, ReadOnlyDocument},
+    documents::{Documents, LinkBase, NoteLanding, ReadOnlyDocument},
     input_selection_menu, menu_action_icon, note_field,
     note_files::{NoteFiles, RecoveryMode, SaveMode},
     note_picker, selection_menu, status_text, title_field, vim,
@@ -196,7 +198,7 @@ pub(crate) fn notes(
             picker.set(None);
         }
     });
-    let rendered = signal(false);
+    let rendered = files.rendered;
     let note_preview = element_ref();
     let assistant = NoteAssistant {
         files,
@@ -205,10 +207,6 @@ pub(crate) fn notes(
     };
     let mode = signal(vim::Mode::Off);
     let editor = documents.editor;
-    effect(move || {
-        files.revision.get();
-        rendered.set(false);
-    });
     let actions = [
         menu_action_icon(
             zoom,
@@ -285,7 +283,7 @@ pub(crate) fn notes(
             "note-save",
             || "保存",
             IconName::Download,
-            move || files.busy.get() || documents.preview_visible(),
+            move || files.busy.get() || files.requires_save_as() || documents.preview_visible(),
             save,
         ),
         menu_action_icon(
@@ -366,6 +364,22 @@ pub(crate) fn notes(
             (!browser.get()).then(|| note_picker::picker(zoom, account, picker, selection, files))
         }))
         .child(when(
+            move || files.has_local_back(),
+            move || {
+                view().items_start().child(
+                    action_button(
+                        zoom,
+                        "local-document-back",
+                        || "返回来源",
+                        ButtonVariant::Secondary,
+                        move || files.busy.get(),
+                        move || documents.back_local(files),
+                    )
+                    .icon(Some(IconName::ArrowLeft)),
+                )
+            },
+        ))
+        .child(when(
             move || !rendered.get() && mode.get() != vim::Mode::Off,
             move || {
                 status_text(zoom, "editor-keys", move || match mode.get() {
@@ -382,6 +396,13 @@ pub(crate) fn notes(
             |revision| *revision,
             move |_, _| {
                 let selection = stored(Selection::default());
+                let anchor = documents.note_landing.with(|landing| {
+                    if matches!(landing, Some(NoteLanding::Anchor(_))) {
+                        landing.take()
+                    } else {
+                        None
+                    }
+                });
                 let focused = signal(false);
                 vim::bind(
                     mode,
@@ -415,6 +436,27 @@ pub(crate) fn notes(
                     .p(zoom.size(8.0))
                     .text_size(zoom.size(NOTE_TEXT_SIZE))
                     .font_family(nsh_core::element::FONT_MONO);
+                let field = if let Some(NoteLanding::Anchor(fragment)) = anchor {
+                    let target = draft.with_untracked(|source| {
+                        source_anchor(source, files.format.get_untracked(), &fragment)
+                    });
+                    let landing = stored(Some(target));
+                    field.on_layout(move |bounds: &Bounds<Points>| {
+                        if bounds.size.height.0 > 0.0
+                            && let Some(target) = landing.replace(None)
+                        {
+                            editor.focus();
+                            editor.set_accessibility_focus();
+                            if let Some((start, end)) = target {
+                                editor.set_selection(start, end);
+                            } else {
+                                documents.report("没有找到链接指向的标题。");
+                            }
+                        }
+                    })
+                } else {
+                    field
+                };
                 #[cfg(any(target_os = "linux", target_os = "windows"))]
                 let field = nsh_platform_gpui::fold_base64(field);
                 input_selection_menu(
@@ -434,15 +476,45 @@ pub(crate) fn notes(
                 )
             },
         ))
-        .child(when(
-            move || rendered.get(),
+        .child(each(
             move || {
+                if rendered.get() {
+                    vec![files.revision.get()]
+                } else {
+                    vec![]
+                }
+            },
+            |revision| *revision,
+            move |_, _| {
+                let revision = files.revision.get_untracked();
+                let landing = stored(documents.note_landing.with(|landing| {
+                    if matches!(landing, Some(NoteLanding::Scroll(_))) {
+                        landing.take()
+                    } else {
+                        None
+                    }
+                }));
+                documents.note_scroll.replace(Default::default());
                 let generation = signal(tunnel::generation());
                 set_interval(Duration::from_millis(500), move || {
                     generation.set(tunnel::generation());
                 });
                 scroll()
                     .element_ref(&note_preview)
+                    .on_layout(move |bounds: &Bounds<Points>| {
+                        if bounds.size.height.0 > 0.0
+                            && let Some(NoteLanding::Scroll(offset)) = landing.replace(None)
+                        {
+                            note_preview.focus();
+                            note_preview.set_accessibility_focus();
+                            note_preview.scroll_to(offset, false);
+                        }
+                    })
+                    .on_scroll(move |event: &ScrollEvent| {
+                        if files.revision.get_untracked() == revision {
+                            documents.note_scroll.replace(event.offset);
+                        }
+                    })
                     .test_id("markdown-document")
                     .label("笔记预览")
                     .focusable(true)
@@ -457,7 +529,6 @@ pub(crate) fn notes(
                             files.format.get(),
                             assistant,
                             generation,
-                            documents,
                             note_preview,
                         )
                     }))
@@ -595,9 +666,9 @@ fn preview(
     format: NoteFormat,
     notes: NoteAssistant,
     generation: Signal<Option<u64>>,
-    documents: Documents,
     focus: ElementRef,
 ) -> impl IntoElement {
+    let documents = notes.documents;
     let selection = signal(SharedString::default());
     let from_web = matches!(notes.files.link_base.get(), Some(LinkBase::Web(_)));
     let parser = || {
@@ -645,6 +716,59 @@ fn preview(
         move || selection.get_untracked().to_string(),
         notes,
     )
+}
+
+fn source_anchor(source: &str, format: NoteFormat, fragment: &str) -> Option<(u32, u32)> {
+    let name = percent_encoding::percent_decode_str(fragment)
+        .decode_utf8()
+        .ok()?;
+    if name.is_empty() {
+        return Some((0, 0));
+    }
+    let mut options = markdown::ParseOptions::gfm();
+    options.constructs.math_flow = true;
+    options.constructs.math_text = true;
+    options.gfm_strikethrough_single_tilde = false;
+    if format == NoteFormat::Mdx {
+        InertMdx.configure(&mut options);
+    }
+    let ast = markdown::to_mdast(source, &options).ok()?;
+    let positions: Vec<_> = ast
+        .children()?
+        .iter()
+        .filter_map(|node| match node {
+            Node::Heading(heading) => Some((heading.depth, heading.position.as_ref()?)),
+            _ => None,
+        })
+        .collect();
+    let parsed = note_preview_parser(format, &MarkdownPlugins::default()).markdown(source);
+    let anchors: Vec<_> = parsed
+        .blocks
+        .iter()
+        .filter_map(|block| match block {
+            Block::Heading { level, anchor, .. } => Some((*level, anchor.as_deref())),
+            _ => None,
+        })
+        .collect();
+    // Use preview slugs and original source offsets; reject mismatched heading sequences.
+    if !positions
+        .iter()
+        .map(|(depth, _)| depth)
+        .eq(anchors.iter().map(|(level, _)| level))
+    {
+        return None;
+    }
+    let index = anchors
+        .iter()
+        .position(|(_, anchor)| *anchor == Some(name.as_ref()))?;
+    let position = positions[index].1;
+    let start = source.get(..position.start.offset)?.encode_utf16().count() as u32;
+    let end = start
+        + source
+            .get(position.start.offset..position.end.offset)?
+            .encode_utf16()
+            .count() as u32;
+    Some((start, end))
 }
 
 fn linked_document(
@@ -849,10 +973,15 @@ fn reveal_anchor(
     text_ref: ComponentRef<TextView>,
     fragment: &str,
 ) {
-    if let (Some(range), Some(api)) = (
-        anchor_range(anchors, fragment),
-        text_ref.api::<TextViewApi>(),
-    ) {
+    reveal_anchor_range(documents, anchor_range(anchors, fragment), text_ref);
+}
+
+fn reveal_anchor_range(
+    documents: Documents,
+    range: Option<TextViewRange>,
+    text_ref: ComponentRef<TextView>,
+) {
+    if let (Some(range), Some(api)) = (range, text_ref.api::<TextViewApi>()) {
         api.reveal_range(range);
     } else {
         documents.report("没有找到链接指向的标题。");
@@ -1113,6 +1242,46 @@ fn document_anchors_use_text_view_utf16_offsets() {
         Some(TextViewRange::new(8, 9))
     );
     assert_eq!(anchor_range(&anchors, "missing"), None);
+}
+
+#[cfg(test)]
+#[test]
+fn local_document_fragment_selects_the_mdx_source_heading() -> std::io::Result<()> {
+    use crate::document::{LocalDocumentRoot, LocalNavigation};
+
+    let directory = tempfile::tempdir()?;
+    let picked = directory.path().join("source.md");
+    std::fs::write(&picked, "# Source")?;
+    let prefix = "🙂\r\n\r\n<Card />\r\n\r\n# 标题\r\n\r\n";
+    let heading = "  # **标题**";
+    let mdx = format!("{prefix}{heading}\r\n\r\nMore text.");
+    std::fs::write(directory.path().join("sibling.mdx"), &mdx)?;
+    let source = LocalDocumentRoot::from_picked_file(&picked)?;
+    let LocalNavigation::Document(target) =
+        source.open_link("sibling.mdx?q=old#%E6%A0%87%E9%A2%98-1")?
+    else {
+        panic!("expected a linked document");
+    };
+    assert_eq!(target.source, mdx);
+    let start = prefix.encode_utf16().count() as u32;
+    let end = start + heading.encode_utf16().count() as u32;
+    assert_eq!(
+        source_anchor(
+            &target.source,
+            NoteFormat::Mdx,
+            target.fragment.as_deref().unwrap()
+        ),
+        Some((start, end)),
+    );
+    assert_eq!(
+        source_anchor(&target.source, NoteFormat::Mdx, "missing"),
+        None
+    );
+    assert_eq!(
+        source_anchor(&target.source, NoteFormat::Mdx, ""),
+        Some((0, 0))
+    );
+    Ok(())
 }
 
 #[cfg(test)]

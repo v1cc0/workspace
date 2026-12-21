@@ -77,8 +77,8 @@ fn document_events_reject_old_epochs_pipelines_and_closed_views() {
     docs.start(opener);
     assert!(docs.finish(opener, "document", "old".into()));
 
-    let old_epoch = docs.advance();
-    let epoch = docs.advance();
+    let old_epoch = docs.advance(None);
+    let epoch = docs.advance(None);
     docs.acknowledge(old_epoch);
     docs.start(opener);
     assert!(!docs.finish(opener, "document", "old".into()));
@@ -94,7 +94,10 @@ fn document_events_reject_old_epochs_pipelines_and_closed_views() {
     assert!(docs.finish(latest, "document", "latest".into()));
     assert!(!docs.finish(latest, "documentError", "duplicate".into()));
     assert!(!docs.take_delivered(latest));
-    assert_eq!(docs.take_outcome(), Some(("document", "latest".into())));
+    assert_eq!(
+        docs.take_outcome(),
+        Some(("document", "latest".into(), None))
+    );
     assert!(!docs.take_delivered(opener));
     docs.start(auxiliary);
     assert!(docs.take_delivered(latest));
@@ -102,8 +105,62 @@ fn document_events_reject_old_epochs_pipelines_and_closed_views() {
 
     assert!(docs.finish(auxiliary, "document", "aux".into()));
     docs.take_outcome();
-    docs.advance();
+    docs.advance(None);
     assert!(!docs.take_delivered(auxiliary));
+}
+
+#[test]
+fn link_origin_ends_at_a_web_page_or_unrelated_navigation() {
+    let opener = wire::NavigationId {
+        view: 1,
+        pipeline: 7,
+    };
+    let document = wire::NavigationId {
+        view: 1,
+        pipeline: 8,
+    };
+    let mut docs = DocumentEvents::default();
+    for web_page_completed in [true, false] {
+        let epoch = docs.advance(Some(21));
+        docs.acknowledge(epoch);
+        assert_eq!(docs.start(opener), None);
+        assert_eq!(docs.web_page(document), None);
+        if web_page_completed {
+            assert_eq!(docs.web_page(opener), Some(21));
+            assert!(!docs.finish(opener, "document", "old".into()));
+            assert_eq!(docs.start(document), None);
+        } else {
+            assert_eq!(docs.start(document), Some(21));
+            assert_eq!(docs.web_page(opener), None);
+        }
+        assert!(docs.finish(document, "document", "source".into()));
+        assert_eq!(
+            docs.take_outcome(),
+            Some(("document", "source".into(), None))
+        );
+        assert!(docs.take_delivered(document));
+    }
+}
+
+#[test]
+fn directly_linked_document_or_rejection_keeps_its_request() {
+    let document = wire::NavigationId {
+        view: 1,
+        pipeline: 7,
+    };
+    let mut docs = DocumentEvents::default();
+    for outcome in ["document", "documentError"] {
+        let epoch = docs.advance(Some(12));
+        assert_eq!(docs.start(document), None);
+        assert!(!docs.finish(document, outcome, "stale".into()));
+        docs.acknowledge(epoch);
+        assert_eq!(docs.start(document), None);
+        assert!(docs.finish(document, outcome, "result".into()));
+        assert_eq!(
+            docs.take_outcome(),
+            Some((outcome, "result".into(), Some(12)))
+        );
+    }
 }
 
 #[test]
