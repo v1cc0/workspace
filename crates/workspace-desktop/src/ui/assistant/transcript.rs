@@ -83,10 +83,13 @@ pub(super) fn transcript(
             .child(when(
                 move || turn.with(|turn| turn.as_ref().is_some_and(|t| !t.reply.is_empty())),
                 move || {
+                    let response = element_ref();
                     selection_menu(
                         zoom,
                         text_view()
                             .test_id("assistant-response")
+                            .focusable(true)
+                            .element_ref(&response)
                             .markdown(move || {
                                 turn.with(|turn| turn.as_ref().map(|t| t.reply.clone()))
                             })
@@ -103,10 +106,11 @@ pub(super) fn transcript(
                             .render_image(|_: &_| text("[图片未加载]"))
                             .on_link_press(move |event: &TextViewLinkPressEvent| {
                                 let documents = notes.documents;
-                                documents.follow(
+                                documents.follow_with_fallback(
                                     event.url.as_str(),
                                     None,
-                                    input,
+                                    response,
+                                    Some(input),
                                     notes.files,
                                     |_| {
                                         documents.report("此链接没有可跳转的文档预览。");

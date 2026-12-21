@@ -86,6 +86,7 @@ struct Origin {
     browser: bool,
     preview: Option<Rc<ReadOnlyDocument>>,
     focus: ElementRef,
+    fallback: Option<ElementRef>,
 }
 
 pub(crate) struct ReadOnlyDocument {
@@ -170,22 +171,35 @@ impl Documents {
     }
 
     fn origin(self, focus: ElementRef) -> Origin {
+        self.origin_with_fallback(focus, None)
+    }
+
+    fn origin_with_fallback(self, focus: ElementRef, fallback: Option<ElementRef>) -> Origin {
         Origin {
             browser: self.browser.get_untracked(),
             preview: self.preview.get_untracked(),
             focus,
+            fallback,
         }
     }
 
     fn restore(self, origin: &Origin) {
         let focus = origin.focus;
+        let fallback = origin.fallback;
         batch(|| {
             self.preview.set(origin.preview.clone());
             self.browser.set(origin.browser);
         });
         after_render(move || {
-            focus.focus();
-            focus.set_accessibility_focus();
+            let target = if focus.node().is_some() {
+                Some(focus)
+            } else {
+                fallback.filter(|target| target.node().is_some())
+            };
+            if let Some(target) = target {
+                target.focus();
+                target.set_accessibility_focus();
+            }
         });
     }
 
@@ -262,8 +276,20 @@ impl Documents {
         files: NoteFiles,
         anchor: impl FnOnce(&str),
     ) {
+        self.follow_with_fallback(href, base, focus, None, files, anchor);
+    }
+
+    pub(super) fn follow_with_fallback(
+        self,
+        href: &str,
+        base: Option<LinkBase>,
+        focus: ElementRef,
+        fallback: Option<ElementRef>,
+        files: NoteFiles,
+        anchor: impl FnOnce(&str),
+    ) {
         self.error.set(None);
-        let origin = self.origin(focus);
+        let origin = self.origin_with_fallback(focus, fallback);
         match destination(href, base.as_ref(), false) {
             Some(Destination::Anchor(fragment)) => anchor(fragment),
             Some(Destination::Web(url)) => self.open_web(url, origin),
