@@ -104,6 +104,16 @@ cargo build --release --locked --manifest-path crates/workspace-servo/Cargo.toml
 
 Linux 原生卡片验收：在隔离桌面运行 `cargo test --locked --offline -p nsh-app-workspace --lib native_card_preview -- --ignored`。夹具不登录；它使用真实卡片组件。缩窄窗口，检查对比项纵向排列。用 Tab 进入份数输入，填 `3` 应显示 `150 g`；填 `9` 应显示输入提示。关闭窗口结束测试。
 
+### Intelligent UI、MDX 和文档导航验收
+
+设计见 [Intelligent UI, MDX and in-app document links](DESIGN.md#intelligent-ui-mdx-and-in-app-document-links)。
+
+- Linux 锁定离线构建通过：Workspace 测试 113 项通过、4 项默认跳过，Servo 测试 4 项通过。另在隔离环境单独通过了两项默认跳过的浏览器测试：Bubblewrap 代理隔离、合成云端传输断线恢复。
+- 在隔离原生窗口用合成账户和回环 SSE 验证了普通 Markdown、两类卡片及重启恢复。卡片只在数据块完整且通过校验后出现；无效或超限的数据块不显示卡片；停止或断流后保留文字。原生数量卡的键盘操作和 Orca 播报文本也已验证。
+- 原生文件选择器打开 `.mdx` 后，预览显示 Markdown 和不执行的 JSX；编辑并保存后的源码已按字节核对。测试覆盖旧客户端更新仍保留 MDX 格式。
+- 助手链接、Notes 预览链接、Servo 链接和地址栏均已验收。本机 SVG 只显示源码；Notes 锚点可滚到对应段落；越界链接和超过 1 MiB 的文档被拒绝。合成远程文档只请求一次。返回来源保留草稿；切回不可用的云端网络时没有发出直连请求。
+- 这轮未跑 Windows/macOS 原生、生产云端或 OAuth 验收，也未验证 Orca 合成音频。云端断线恢复结果来自隔离夹具，不是生产链路。
+
 ### GPUI 笔记性能与复测
 
 桌面使用 NSH Rust。入口在 `src/main.rs` 的 `AppSource::Rust`，`App.test.tsx` 用于测试。GPUI 负责编辑和 Markdown 预览。
