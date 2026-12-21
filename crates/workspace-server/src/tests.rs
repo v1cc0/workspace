@@ -343,7 +343,7 @@ async fn server_database_encryption_preserves_notes_and_rejects_wrong_keys() {
         .await
         .unwrap();
     db.execute(
-        "INSERT INTO notes VALUES (42, 'id', ?1, 'private', 1, 0)",
+        "INSERT INTO notes (github_user_id, id, title, markdown, revision, updated_at) VALUES (42, 'id', ?1, 'private', 1, 0)",
         [title],
     )
     .await
@@ -380,8 +380,159 @@ async fn server_database_encryption_preserves_notes_and_rejects_wrong_keys() {
 }
 
 #[tokio::test]
+async fn mdx_format_survives_migration_legacy_put_retry_and_restart() {
+    use workspace_protocol::{Note, NoteFormat, NotePage};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("notes.db");
+    let mut db = open(path.to_str().unwrap()).await.unwrap();
+    for sql in [
+        include_str!("schema.sql"),
+        include_str!("notes.sql"),
+        include_str!("note_search.sql"),
+    ] {
+        db.execute_batch(sql).await.unwrap();
+    }
+    db.execute("INSERT INTO users VALUES (42, 'octocat')", ())
+        .await
+        .unwrap();
+    let token = random_token().unwrap();
+    db.execute(
+        "INSERT INTO sessions VALUES (?1, 42, ?2)",
+        params![digest(&token), now() + 300],
+    )
+    .await
+    .unwrap();
+    let old_id = random_token().unwrap();
+    db.execute(
+        "INSERT INTO notes VALUES (42, ?1, 'old', '# Existing', 1, 0)",
+        [old_id.as_str()],
+    )
+    .await
+    .unwrap();
+    migrate(&mut db).await.unwrap();
+    let id = random_token().unwrap();
+    let markdown_id = random_token().unwrap();
+    let source = "# 你好🙂\n\n<Badge text={\"你好\"} />";
+    let server = TestServer::start(db, Url::parse(GATEWAY).unwrap()).await;
+    let get = |id| {
+        server
+            .http
+            .get(server.url(&format!("/v1/notes/{id}")))
+            .bearer_auth(&token)
+    };
+    let put = |id, payload: Value| {
+        server
+            .http
+            .put(server.url(&format!("/v1/notes/{id}")))
+            .bearer_auth(&token)
+            .json(&payload)
+    };
+    let old = get(&old_id)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Note>()
+        .await
+        .unwrap();
+    assert_eq!(old.text.format, NoteFormat::Markdown);
+    for (suffix, total) in [("", Some(1)), ("?q=Existing", None)] {
+        let page = server
+            .http
+            .get(server.url(&format!("/v1/notes{suffix}")))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<NotePage>()
+            .await
+            .unwrap();
+        assert_eq!(page.total, total);
+        assert_eq!(page.notes.len(), 1);
+        assert_eq!(page.notes[0].id, old_id);
+    }
+    let legacy_edit = format!("{source}\n\n旧客户端更新");
+    for (target, payload, revision) in [
+        (
+            &markdown_id,
+            json!({"revision": 0, "title": "Legacy", "markdown": "# New"}),
+            1,
+        ),
+        (
+            &id,
+            json!({"revision": 0, "title": "MDX", "markdown": source, "format": "mdx"}),
+            1,
+        ),
+        (
+            &id,
+            json!({"revision": 1, "title": "旧客户端更新 🙂", "markdown": legacy_edit}),
+            2,
+        ),
+    ] {
+        for _ in 0..2 {
+            assert_eq!(
+                put(target, payload.clone())
+                    .send()
+                    .await
+                    .unwrap()
+                    .error_for_status()
+                    .unwrap()
+                    .json::<i64>()
+                    .await
+                    .unwrap(),
+                revision
+            );
+        }
+    }
+    assert_eq!(
+        get(&markdown_id)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Note>()
+            .await
+            .unwrap()
+            .text
+            .format,
+        NoteFormat::Markdown
+    );
+    let wrong_format = json!({
+        "revision": 1, "title": "旧客户端更新 🙂", "markdown": legacy_edit, "format": "markdown",
+    });
+    assert_eq!(
+        put(&id, wrong_format).send().await.unwrap().status(),
+        StatusCode::CONFLICT
+    );
+    drop(server);
+    let db = open(path.to_str().unwrap()).await.unwrap();
+    let server = TestServer::start(db, Url::parse(GATEWAY).unwrap()).await;
+    let note = server
+        .http
+        .get(server.url(&format!("/v1/notes/{id}")))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Note>()
+        .await
+        .unwrap();
+    assert_eq!(note.revision, 2);
+    assert_eq!(note.text.title, "旧客户端更新 🙂");
+    assert_eq!(note.text.markdown, legacy_edit);
+    assert_eq!(note.text.format, NoteFormat::Mdx);
+}
+
+#[tokio::test]
 async fn notes_upgrade_and_persist_per_account_without_overwriting_newer_edits() {
-    use workspace_protocol::{Note, NotePage, NoteText};
+    use workspace_protocol::{Note, NoteFormat, NotePage, NoteText};
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("auth.db");
@@ -408,6 +559,7 @@ async fn notes_upgrade_and_persist_per_account_without_overwriting_newer_edits()
     let note = Note {
         revision: 0,
         text: NoteText {
+            format: NoteFormat::Markdown,
             title: "中文笔记".into(),
             markdown: "中文正文🙂
 "
@@ -493,6 +645,7 @@ async fn notes_upgrade_and_persist_per_account_without_overwriting_newer_edits()
     let updated = Note {
         revision: 1,
         text: NoteText {
+            format: NoteFormat::Markdown,
             title: "新标题".into(),
             markdown: note.text.markdown.clone(),
         },

@@ -328,6 +328,26 @@ fn decode(json: &str) -> Result<Draft, Error> {
 }
 
 #[cfg(test)]
+#[test]
+fn legacy_outbox_draft_without_format_defaults_to_markdown() {
+    let json = serde_json::json!({
+        "id": "a".repeat(43),
+        "revision": 0,
+        "pending": {"title": "原请求", "markdown": "正在同步"},
+        "latest": {"title": "草稿", "markdown": "原文🙂"},
+    });
+    let draft = decode(&json.to_string()).unwrap();
+    assert_eq!(
+        draft.latest.format,
+        workspace_protocol::NoteFormat::Markdown
+    );
+    assert_eq!(
+        draft.pending.unwrap().format,
+        workspace_protocol::NoteFormat::Markdown
+    );
+}
+
+#[cfg(test)]
 #[tokio::test]
 async fn encrypted_outbox_recovers_latest_draft_and_exact_unacknowledged_request() {
     let dir = tempfile::tempdir().unwrap();
@@ -339,13 +359,15 @@ async fn encrypted_outbox_recovers_latest_draft_and_exact_unacknowledged_request
         id: id.clone(),
         revision: 0,
         pending: Some(NoteText {
+            format: workspace_protocol::NoteFormat::Mdx,
             title: "Initial request".into(),
             markdown: "sent before disconnect".into(),
         }),
         state: State::Draft,
         latest: NoteText {
+            format: workspace_protocol::NoteFormat::Mdx,
             title: title.into(),
-            markdown: "edited while offline".into(),
+            markdown: "<卡片>edited while offline 🙂</卡片>".into(),
         },
     };
     let outbox = Outbox::open_locked(&path, key, Outbox::lock(&path).unwrap())
@@ -378,8 +400,8 @@ async fn encrypted_outbox_recovers_latest_draft_and_exact_unacknowledged_request
         .unwrap();
     let restored = outbox.latest("").await.unwrap().unwrap();
     assert_eq!(restored.id, id);
-    assert_eq!(restored.latest.title, title);
-    assert_eq!(restored.pending.unwrap().title, "Initial request");
+    assert!(restored.latest == draft.latest);
+    assert!(restored.pending == draft.pending);
     outbox
         .save(&Draft::synced(id.clone(), 1, restored.latest))
         .await
@@ -397,7 +419,7 @@ async fn encrypted_outbox_recovers_latest_draft_and_exact_unacknowledged_request
 
 #[cfg(test)]
 #[tokio::test]
-async fn imports_markdown_before_sending_and_retains_the_local_copy() {
+async fn imports_note_sources_before_sending_and_retains_the_local_copy() {
     use axum::{
         Json, Router,
         http::{HeaderMap, StatusCode},
@@ -408,7 +430,11 @@ async fn imports_markdown_before_sending_and_retains_the_local_copy() {
     let dir = tempfile::tempdir().unwrap();
     let source = dir.path().join("chosen");
     fs::create_dir(&source).unwrap();
-    fs::write(source.join("工作.md"), "# 笔记\n正文关键词").unwrap();
+    fs::write(
+        source.join("工作.MDX"),
+        "# 笔记\n正文关键词\n\n<Card count={1}>你好🙂</Card>",
+    )
+    .unwrap();
     fs::write(source.join("Plan.MARKDOWN"), "plan").unwrap();
     fs::write(source.join("broken.md"), [0xff]).unwrap();
     fs::write(
@@ -420,7 +446,7 @@ async fn imports_markdown_before_sending_and_retains_the_local_copy() {
     fs::create_dir(source.join("subfolder")).unwrap();
     fs::write(source.join("subfolder/nested.md"), "not a direct child").unwrap();
     #[cfg(unix)]
-    std::os::unix::fs::symlink(source.join("工作.md"), source.join("link.md")).unwrap();
+    std::os::unix::fs::symlink(source.join("工作.MDX"), source.join("link.md")).unwrap();
 
     let path = dir.path().join("notes.db");
     let key = [0x24; 32];
@@ -441,7 +467,11 @@ async fn imports_markdown_before_sending_and_retains_the_local_copy() {
     let mut edited = store.find(&id).await.unwrap().unwrap();
     let original = edited.pending.as_ref().unwrap();
     assert_eq!(original.title, "工作");
-    assert_eq!(original.markdown, "# 笔记\n正文关键词");
+    assert_eq!(original.format, workspace_protocol::NoteFormat::Mdx);
+    assert_eq!(
+        original.markdown,
+        "# 笔记\n正文关键词\n\n<Card count={1}>你好🙂</Card>"
+    );
     edited.latest.markdown.push_str("\n断线时修改");
     store.save(&edited).await.unwrap();
     let other = Outbox(store.0.clone(), "other-account".into());
@@ -513,8 +543,8 @@ async fn imports_markdown_before_sending_and_retains_the_local_copy() {
     assert!(local.latest == edited.latest);
     assert!(store.latest("").await.unwrap().is_none());
     assert_eq!(
-        fs::read_to_string(source.join("工作.md")).unwrap(),
-        "# 笔记\n正文关键词"
+        fs::read_to_string(source.join("工作.MDX")).unwrap(),
+        "# 笔记\n正文关键词\n\n<Card count={1}>你好🙂</Card>"
     );
     fs::write(source.join("Conflict.md"), "Keep my local copy").unwrap();
     assert_eq!(store.import(source).await.unwrap().added, 1);

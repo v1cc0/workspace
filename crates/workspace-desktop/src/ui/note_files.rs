@@ -1,6 +1,6 @@
 use std::{future::Future, io, path::PathBuf, sync::Arc, time::Duration};
 
-use workspace_protocol::NoteText;
+use workspace_protocol::{NoteFormat, NoteText};
 
 use nsh_base::alert_dialog;
 use nsh_core::{
@@ -30,6 +30,7 @@ pub(super) enum SaveMode {
 pub(super) struct NoteFiles {
     pub draft: Signal<String>,
     pub title: Signal<String>,
+    pub format: Signal<NoteFormat>,
     pub revision: Signal<u64>,
     pub edit_revision: Signal<u64>,
     pub busy: Signal<bool>,
@@ -56,6 +57,7 @@ impl NoteFiles {
         let files = Self {
             draft,
             title: signal(String::new()),
+            format: signal(NoteFormat::Markdown),
             revision: signal(0),
             edit_revision: signal(0),
             busy: signal(false),
@@ -65,6 +67,7 @@ impl NoteFiles {
             baseline: signal(Arc::new(NoteText {
                 title: String::new(),
                 markdown: draft.get_untracked(),
+                format: NoteFormat::Markdown,
             })),
             error: signal(None),
             cloud_error: signal(None),
@@ -173,13 +176,14 @@ impl NoteFiles {
         NoteText {
             title: self.title.get_untracked(),
             markdown: self.draft.get_untracked(),
+            format: self.format.get_untracked(),
         }
     }
 
     fn differs(self, text: &NoteText) -> bool {
         let title_changed = self.title.with(|title| title != &text.title);
         let body_changed = self.draft.with(|draft| draft != &text.markdown);
-        title_changed || body_changed
+        title_changed || body_changed || self.format.get() != text.format
     }
 
     fn dirty(self) -> bool {
@@ -197,7 +201,7 @@ impl NoteFiles {
                     _ => error.message(),
                 },
                 match error {
-                    Error::NoteConflict => "用「另存为 Markdown」保留草稿。当前版本不会自动合并。",
+                    Error::NoteConflict => "用「另存源文件」保留草稿。当前版本不会自动合并。",
                     Error::NoteTooLarge => "缩短标题或拆分正文后重试。",
                     Error::LocalNotes => "检查钥匙串、可用磁盘空间和是否已打开另一窗口，再保存。",
                     _ => "检查登录和网络后，选择「保存」重试。",
@@ -263,39 +267,33 @@ impl NoteFiles {
     pub async fn open(self) {
         self.error.set(None);
         let dialog = OpenDialog::files()
-            .title("打开 Markdown 文件")
-            .filter(markdown());
+            .title("打开笔记源文件")
+            .filter(FileFilter::new("Markdown / MDX", ["md", "markdown", "mdx"]));
         let Some(path) = self.pick_file(dialog).await else {
             return;
         };
-        if !markdown().matches(&path) {
+        if note_file::format(&path).is_none() {
             return self.report(
                 "文件格式无效",
-                "所选文件不是 Markdown 文件。",
-                "选择扩展名为 .md 或 .markdown 的文件。",
+                "所选文件不是 Markdown 或 MDX 文件。",
+                "选择扩展名为 .md、.markdown 或 .mdx 的文件。",
             );
         }
-        let text = match atomic_file::read(&path) {
-            Ok(text) => text,
+        let opened = blocking(move || note_file::read_source(&path).map(|text| (path, text)))
+            .await
+            .unwrap_or_else(|error| Err(io::Error::other(error)));
+        let (path, text) = match opened {
+            Ok(opened) => opened,
             Err(error) => {
                 return self.report(
                     "无法读取笔记",
                     format!("读取文件失败（{:?}）", error.kind()),
-                    "确认文件可访问且使用 UTF-8 编码。",
+                    "确认文件可访问、使用 UTF-8 编码，且不超过 1 MiB。",
                 );
             }
         };
         if self.confirm_discard().await && self.account.local_user().is_none() {
-            let title = note_file::title(&path);
-            self.replace(
-                Arc::new(NoteText {
-                    title,
-                    markdown: text,
-                }),
-                Some(path),
-                None,
-                None,
-            );
+            self.replace(Arc::new(text), Some(path), None, None);
         }
     }
 
@@ -328,6 +326,7 @@ impl NoteFiles {
         self.baseline.set(Arc::clone(&text));
         self.path.set(path);
         self.title.set(text.title.clone());
+        self.format.set(text.format);
         self.draft.set(text.markdown.clone());
         if self
             .cloud
@@ -386,7 +385,7 @@ impl NoteFiles {
                 "将删除保存在本机的草稿。此操作无法撤销。"
             }
         } else if path.is_some() {
-            "将把 Markdown 文件移到系统废纸篓。未保存的修改会丢失。"
+            "将把笔记源文件移到系统废纸篓。未保存的修改会丢失。"
         } else {
             "此窗口中的草稿会丢失。"
         };
@@ -500,6 +499,8 @@ impl NoteFiles {
                 return;
             }
         }
+        let format = self.format.get_untracked();
+        let extension = note_file::extension(format);
         let current = self.path.get_untracked().filter(|_| save_current);
         let (path, directory) = if let Some(path) = current {
             (path, None)
@@ -517,12 +518,15 @@ impl NoteFiles {
                 .file_name(self.title.with_untracked(|title| {
                     let name = title.trim().replace(['/', '\\'], "_");
                     if name.is_empty() {
-                        "笔记.md".into()
+                        format!("笔记.{extension}")
                     } else {
-                        format!("{name}.md")
+                        format!("{name}.{extension}")
                     }
                 }))
-                .filter(FileFilter::new("Markdown", ["md"]));
+                .filter(match format {
+                    NoteFormat::Markdown => FileFilter::new("Markdown", ["md", "markdown"]),
+                    NoteFormat::Mdx => FileFilter::new("MDX", ["mdx"]),
+                });
             let path = match pick_save_path(dialog).await {
                 Ok(Some(path)) => path,
                 Ok(None) => return,
@@ -540,10 +544,11 @@ impl NoteFiles {
         let previous = replacing.then(|| self.saved.get_untracked());
         let text = self.draft.get_untracked();
         let result = blocking(move || {
-            note_file::save_markdown(
+            note_file::save_source(
                 &path,
                 directory.as_deref(),
                 &text,
+                format,
                 previous.as_deref().map(|note| note.markdown.as_str()),
             )?;
             Ok((path, text))
@@ -553,15 +558,20 @@ impl NoteFiles {
         match result {
             Ok((path, text)) => {
                 batch(|| {
-                    record_markdown_save(self.saved, self.baseline, text);
+                    record_source_save(self.saved, self.baseline, text, format);
                     self.path.set(Some(path));
                 });
-                announce_for_accessibility("Markdown 已保存到本地");
+                announce_for_accessibility("笔记已保存到本地");
             }
             Err(SaveError::InvalidPath) => self.report(
                 "保存路径无效",
-                "目标路径不在 notes/ 下，或文件名不是 .md。",
-                "在 notes/ 中填写以 .md 结尾的文件名。",
+                "目标路径不在 notes/ 下，或扩展名与笔记格式不符。",
+                "在 notes/ 中使用与笔记格式相同的扩展名。",
+            ),
+            Err(SaveError::TooLarge) => self.report(
+                "笔记超过大小上限",
+                "笔记源文件不能超过 1 MiB。草稿仍保留。",
+                "缩短或拆分正文后重试。",
             ),
             Err(SaveError::Write(error)) if error.kind() == io::ErrorKind::AlreadyExists => {
                 if replacing {
@@ -598,27 +608,25 @@ impl NoteFiles {
     }
 }
 
-fn record_markdown_save(
+fn record_source_save(
     saved: Signal<Arc<NoteText>>,
     baseline: Signal<Arc<NoteText>>,
     text: String,
+    format: NoteFormat,
 ) {
-    // Markdown exports contain the body only. A renamed title still needs cloud storage.
+    // Source exports contain the body only. A renamed title still needs cloud storage.
     let note = Arc::new(NoteText {
         title: baseline.with_untracked(|note| note.title.clone()),
         markdown: text,
+        format,
     });
     baseline.set(Arc::clone(&note));
     saved.set(note);
 }
 
-fn markdown() -> FileFilter {
-    FileFilter::new("Markdown", ["md", "markdown"])
-}
-
 #[cfg(test)]
 #[tokio::test]
-async fn markdown_save_keeps_edits_made_before_write_completion() {
+async fn source_save_keeps_edits_made_before_write_completion() {
     use nsh_core::element::reactive::{Runtime, create_root};
 
     let directory = tempfile::tempdir().unwrap();
@@ -632,17 +640,18 @@ async fn markdown_save_keeps_edits_made_before_write_completion() {
             signal(Arc::new(NoteText {
                 title: "Saved title".to_owned(),
                 markdown: String::new(),
+                format: NoteFormat::Markdown,
             })),
         )
     });
     let snapshot = draft.get_untracked();
     let write = blocking(move || {
-        note_file::save_markdown(&path, path.parent(), &snapshot, None)?;
+        note_file::save_source(&path, path.parent(), &snapshot, NoteFormat::Markdown, None)?;
         Ok::<_, note_file::SaveError>((path, snapshot))
     });
     draft.set("Edited while saving".to_owned());
     let (path, snapshot) = write.await.unwrap().unwrap();
-    record_markdown_save(saved, baseline, snapshot);
+    record_source_save(saved, baseline, snapshot, NoteFormat::Markdown);
 
     assert_eq!(atomic_file::read(&path).unwrap(), "First draft");
     baseline.with_untracked(|note| {

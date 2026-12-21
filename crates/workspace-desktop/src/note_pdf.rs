@@ -52,6 +52,7 @@ fn creates_a_pdf_without_overwriting_an_existing_document() -> io::Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("笔记.pdf");
     let note = NoteText {
+        format: workspace_protocol::NoteFormat::Markdown,
         title: "工作记录".into(),
         markdown: "# 今日\n\n**已完成**、[链接](https://example.com)。".into(),
     };

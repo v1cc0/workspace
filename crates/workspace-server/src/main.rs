@@ -32,7 +32,7 @@ const START: &str = "/v1/auth/github/start";
 const CALLBACK: &str = "/v1/auth/github/callback";
 const FLOW_TTL: i64 = 5 * 60;
 const SESSION_TTL: i64 = 7 * 24 * 60 * 60;
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 type StartupResult<T> = Result<T, Box<dyn std::error::Error>>;
 type ApiResult<T> = Result<T, ApiError>;
@@ -268,6 +268,9 @@ async fn migrate(db: &mut Connection) -> StartupResult<()> {
     }
     if schema_version(&tx).await? == 2 {
         tx.execute_batch(include_str!("note_search.sql")).await?;
+    }
+    if schema_version(&tx).await? == 3 {
+        tx.execute_batch(include_str!("note_format.sql")).await?;
     }
     tx.commit().await?;
     Ok(())

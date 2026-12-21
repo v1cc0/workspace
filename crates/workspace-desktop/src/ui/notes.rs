@@ -5,8 +5,9 @@ use mermaid_rs_renderer::{RenderOptions, Theme};
 use nsh_base::{
     text_view,
     text_view::{
-        Block, CustomNode, Document, Image, Inline, MarkdownExtension, MarkdownPlugins, Parser,
-        PartStyle, TextViewImageContext, TextViewStyles,
+        Block, CodeBlock, CustomNode, Document, Image, Inline, MarkdownExtension, MarkdownOptions,
+        MarkdownPlugin, MarkdownPlugins, ParseContext, Parser, PartStyle, TextViewImageContext,
+        TextViewStyles, mdast::Node,
     },
     theme,
 };
@@ -17,6 +18,7 @@ use nsh_core::{
     prelude::*,
 };
 use nsh_shadcn::IconName;
+use workspace_protocol::NoteFormat;
 
 use super::{
     Feedback, Zoom, input_selection_menu, menu_action_icon, note_field,
@@ -247,9 +249,9 @@ pub(crate) fn notes(
             "note-open",
             move || {
                 if account.local_user().is_some() {
-                    "导入 Markdown 文件目录"
+                    "导入笔记源文件目录"
                 } else {
-                    "打开 Markdown 文件"
+                    "打开笔记源文件"
                 }
             },
             IconName::FolderCode,
@@ -273,7 +275,7 @@ pub(crate) fn notes(
         menu_action_icon(
             zoom,
             "note-save-as",
-            || "另存为 Markdown",
+            || "另存源文件",
             IconName::FileCode,
             move || files.busy.get() || !files.can_export(),
             move || files.run(files.save(SaveMode::Copy)),
@@ -381,8 +383,8 @@ pub(crate) fn notes(
                         selection.replace(*value);
                     })
                     .multiline(true)
-                    .placeholder("写下第一行 Markdown…")
-                    .label("Markdown 编辑器")
+                    .placeholder("写下第一行笔记…")
+                    .label("笔记源文件编辑器")
                     .test_id("markdown-editor")
                     .flex_1()
                     .min_h_0()
@@ -417,14 +419,14 @@ pub(crate) fn notes(
                 });
                 scroll()
                     .test_id("markdown-document")
-                    .label("Markdown 预览")
+                    .label("笔记预览")
                     .focusable(true)
                     .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
                     .flex_1()
                     .min_h_0()
                     .p(zoom.size(8.0))
                     .child(dynamic(move || {
-                        preview(zoom, draft.get(), assistant, generation)
+                        preview(zoom, draft.get(), files.format.get(), assistant, generation)
                     }))
             },
         ));
@@ -479,22 +481,93 @@ fn inline_png_document(markdown: &str, parser: impl FnOnce() -> Parser) -> Optio
     remaining.peek().is_none().then_some(document)
 }
 
+struct InertMdx;
+
+impl MarkdownPlugin for InertMdx {
+    fn name(&self) -> &str {
+        "inert-mdx"
+    }
+
+    fn configure(&self, options: &mut markdown::ParseOptions) {
+        // Keep MDX syntax on for NSH's retry too: malformed MDX falls back to plain text.
+        let mdx = markdown::Constructs::mdx();
+        let c = &mut options.constructs;
+        c.autolink = mdx.autolink;
+        c.code_indented = mdx.code_indented;
+        c.html_flow = mdx.html_flow;
+        c.html_text = mdx.html_text;
+        c.gfm_autolink_literal = false;
+        c.mdx_esm = mdx.mdx_esm;
+        c.mdx_expression_flow = mdx.mdx_expression_flow;
+        c.mdx_expression_text = mdx.mdx_expression_text;
+        c.mdx_jsx_flow = mdx.mdx_jsx_flow;
+        c.mdx_jsx_text = mdx.mdx_jsx_text;
+        // shortcut: recognize ESM up to a blank line; use a syntax-only JS parser if statements with internal blank lines need preview support.
+        options.mdx_esm_parse = Some(Box::new(|_| markdown::MdxSignal::Ok));
+    }
+
+    fn block(&self, node: &Node, cx: &mut ParseContext<'_>) -> Option<Block> {
+        match node {
+            Node::MdxJsxFlowElement(_) | Node::MdxFlowExpression(_) | Node::MdxjsEsm(_) => Some(
+                Block::CodeBlock(CodeBlock::new(None, cx.node_source(node)?)),
+            ),
+            // NSH's plain-text fallback for an incomplete document has no source positions.
+            Node::Paragraph(p) if p.position.is_none() => match p.children.as_slice() {
+                [Node::Text(text)] if text.position.is_none() => {
+                    Some(Block::CodeBlock(CodeBlock::new(None, text.value.clone())))
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn inline(&self, node: &Node, cx: &mut ParseContext<'_>) -> Option<Inline> {
+        match node {
+            Node::MdxJsxTextElement(_) | Node::MdxTextExpression(_) => Some(Inline::Code {
+                code: cx.node_source(node)?.to_owned(),
+            }),
+            _ => None,
+        }
+    }
+}
+
+fn note_preview_parser(format: NoteFormat, plugins: &MarkdownPlugins) -> Parser {
+    let parser = Parser::new().extension(MarkdownExtension::language("mermaid", "mermaid"));
+    let parser = if format == NoteFormat::Mdx {
+        parser
+            .options(MarkdownOptions {
+                mdx: true,
+                html: false,
+                ..MarkdownOptions::default()
+            })
+            .plugin(InertMdx)
+    } else {
+        parser
+    };
+    parser.plugins(plugins)
+}
+
 fn preview(
     zoom: Zoom,
     markdown: String,
+    format: NoteFormat,
     notes: NoteAssistant,
     generation: Signal<Option<u64>>,
 ) -> impl IntoElement {
     let selection = signal(SharedString::default());
-    let mermaid = || MarkdownExtension::language("mermaid", "mermaid");
-    let compact = inline_png_document(&markdown, || {
-        Parser::new()
-            .extension(mermaid())
-            .plugins(&use_context::<MarkdownPlugins>().unwrap_or_default())
-    });
-    let document = match compact {
+    let parser = || {
+        note_preview_parser(
+            format,
+            &use_context::<MarkdownPlugins>().unwrap_or_default(),
+        )
+    };
+    let document = match inline_png_document(&markdown, parser) {
         Some(parsed) => text_view().document(parsed),
-        None => text_view().markdown(markdown).extensions(vec![mermaid()]),
+        None if format == NoteFormat::Mdx => text_view().document(parser().markdown(&markdown)),
+        None => text_view()
+            .markdown(markdown)
+            .extensions(vec![MarkdownExtension::language("mermaid", "mermaid")]),
     };
     let document = document
         .selectable(true)
@@ -684,6 +757,41 @@ fn render_mermaid(source: &str, theme: Theme) -> Option<(ImageSrc, Size<Points>)
 #[cfg(test)]
 mod selection_tests {
     use super::{MarkdownExtension, Parser, inline_png_document, selection_markdown};
+
+    #[test]
+    fn mdx_preview_shows_inert_source_and_native_markdown() {
+        use super::{Block, Inline, MarkdownPlugins, NoteFormat, note_preview_parser};
+
+        let source = "import Card from '组件'\nexport const hello = '🙂'\n\n# 标题🙂\n\nBefore <Badge label={1 + 2}>你好</Badge> and {count} after.\n\n<Card onClick={() => run()}>\n\n![not loaded](https://example.test/hidden.png)\n\n</Card>\n\n![图片](https://example.test/visible.png)\n\n```mermaid\nflowchart LR\n A --> B\n```";
+        let document =
+            note_preview_parser(NoteFormat::Mdx, &MarkdownPlugins::default()).markdown(source);
+        assert!(
+            matches!(document.blocks.as_slice(), [
+            Block::CodeBlock(esm), Block::Heading { level: 1, .. },
+            Block::Paragraph { content, .. }, Block::CodeBlock(jsx),
+            Block::Paragraph { content: image, .. }, Block::Custom(mermaid),
+        ] if esm.code == "import Card from '组件'\nexport const hello = '🙂'"
+            && matches!(content.as_slice(), [_, Inline::Code { code: badge }, _, Inline::Code { code: expr }, _]
+                if badge == "<Badge label={1 + 2}>你好</Badge>" && expr == "{count}")
+            && jsx.code.contains("![not loaded]")
+            && matches!(image.as_slice(), [Inline::Image(img)] if img.src.ends_with("/visible.png"))
+            && mermaid.text.contains("A --> B")),
+            "{document:#?}"
+        );
+        assert!(document.plain_text().contains("标题🙂"));
+    }
+
+    #[test]
+    fn malformed_mdx_preview_falls_back_to_literal_source() {
+        use super::{Block, MarkdownPlugins, NoteFormat, note_preview_parser};
+
+        let source = "# 标题🙂\n\n<Image src=\"https://example.test/hidden.png\">\n\n![not loaded](https://example.test/another.png)";
+        let document =
+            note_preview_parser(NoteFormat::Mdx, &MarkdownPlugins::default()).markdown(source);
+        assert!(
+            matches!(document.blocks.as_slice(), [Block::CodeBlock(block)] if block.code == source)
+        );
+    }
 
     #[test]
     fn large_png_preview_matches_the_full_parser_and_preserves_literals() {

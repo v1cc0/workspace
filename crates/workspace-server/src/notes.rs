@@ -6,7 +6,8 @@ use super::{
 use std::sync::Arc;
 use turso::Connection;
 use workspace_protocol::{
-    NOTE_JSON_LIMIT, NOTE_PAGE_SIZE, NOTE_SEARCH_LIMIT, Note, NoteHead, NotePage, NoteText,
+    NOTE_JSON_LIMIT, NOTE_PAGE_SIZE, NOTE_SEARCH_LIMIT, Note, NoteFormat, NoteHead, NotePage,
+    NoteText,
 };
 
 const MISSING: ApiError = ApiError(StatusCode::NOT_FOUND, "note_not_found");
@@ -205,7 +206,7 @@ async fn search_vectors(
 async fn stored_note(db: &Connection, user: i64, id: &str) -> ApiResult<Option<Note>> {
     let row = first(
         db,
-        "SELECT revision, title, markdown FROM notes WHERE github_user_id = ?1 AND id = ?2",
+        "SELECT revision, title, markdown, format FROM notes WHERE github_user_id = ?1 AND id = ?2",
         params![user, id],
     )
     .await?;
@@ -215,6 +216,16 @@ async fn stored_note(db: &Connection, user: i64, id: &str) -> ApiResult<Option<N
             text: NoteText {
                 title: row.get(1)?,
                 markdown: row.get(2)?,
+                format: match row.get::<String>(3)?.as_str() {
+                    "markdown" => NoteFormat::Markdown,
+                    "mdx" => NoteFormat::Mdx,
+                    _ => {
+                        return Err(ApiError(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "database_unavailable",
+                        ));
+                    }
+                },
             },
         })
     })
@@ -270,51 +281,76 @@ async fn remove(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[derive(serde::Deserialize)]
+struct NoteWrite {
+    revision: i64,
+    title: String,
+    markdown: String,
+    format: Option<NoteFormat>,
+}
+
 async fn save(
     State(app): State<Arc<App>>,
     headers: HeaderMap,
     RoutePath(id): RoutePath<String>,
-    Json(note): Json<Note>,
+    Json(note): Json<NoteWrite>,
 ) -> ApiResult<Json<i64>> {
     let next = note
         .revision
         .checked_add(1)
         .filter(|next| *next > 0)
         .ok_or(INVALID)?;
-    if !valid_token(&id) || !note.text.valid() {
+    let text = NoteText {
+        title: note.title,
+        markdown: note.markdown,
+        format: note.format.unwrap_or_default(),
+    };
+    if !valid_token(&id) || !text.valid() {
         return Err(INVALID);
     }
     let db = app.db.lock().await;
     let user = owner(&db, &headers).await?;
-    let NoteText { title, markdown } = &note.text;
+    let format = note.format.map(|format| match format {
+        NoteFormat::Markdown => "markdown",
+        NoteFormat::Mdx => "mdx",
+    });
+    let title = text.title.as_str();
+    let markdown = text.markdown.as_str();
     let changed = if note.revision == 0 {
         db.execute(
-            "INSERT INTO notes VALUES (?1, ?2, ?3, ?4, 1, ?5)
+            "INSERT INTO notes (github_user_id, id, title, markdown, revision, updated_at, format)
+             VALUES (?1, ?2, ?3, ?4, 1, ?5, COALESCE(?6, 'markdown'))
              ON CONFLICT (github_user_id, id) DO NOTHING",
-            params![user, id.as_str(), title.as_str(), markdown.as_str(), now()],
+            params![user, id.as_str(), title, markdown, now(), format],
         )
         .await?
     } else {
         db.execute(
-            "UPDATE notes SET title = ?3, markdown = ?4, revision = ?5, updated_at = ?6
+            "UPDATE notes SET title = ?3, markdown = ?4, revision = ?5, updated_at = ?6,
+             format = COALESCE(?8, format)
              WHERE github_user_id = ?1 AND id = ?2 AND revision = ?7",
             params![
                 user,
                 id.as_str(),
-                title.as_str(),
-                markdown.as_str(),
+                title,
+                markdown,
                 next,
                 now(),
-                note.revision
+                note.revision,
+                format
             ],
         )
         .await?
     };
-    // A retry can arrive after the database committed but the response was lost.
+    // A legacy retry compares the format it would have written: the stored format on update.
     if changed == 1
-        || stored_note(&db, user, &id)
-            .await?
-            .is_some_and(|saved| saved.revision == next && saved.text == note.text)
+        || stored_note(&db, user, &id).await?.is_some_and(|saved| {
+            saved.revision == next
+                && saved.text.title == text.title
+                && saved.text.markdown == text.markdown
+                && ((note.revision != 0 && note.format.is_none())
+                    || saved.text.format == text.format)
+        })
     {
         return Ok(Json(next));
     }

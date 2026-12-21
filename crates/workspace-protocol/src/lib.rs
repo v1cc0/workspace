@@ -65,10 +65,20 @@ pub const NOTE_SEARCH_LIMIT: u32 = 80;
 pub const NOTE_MARKDOWN_LIMIT: usize = 1024 * 1024;
 pub const NOTE_JSON_LIMIT: usize = 6 * NOTE_MARKDOWN_LIMIT + 8192;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NoteFormat {
+    #[default]
+    Markdown,
+    Mdx,
+}
+
 #[derive(Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct NoteText {
     pub title: String,
     pub markdown: String,
+    #[serde(default)]
+    pub format: NoteFormat,
 }
 
 impl NoteText {
@@ -157,4 +167,20 @@ mod tests {
             assert!(authority(invalid).is_none(), "{invalid}");
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn note_formats_default_for_legacy_json_and_round_trip_mdx() {
+    let old: Note =
+        serde_json::from_str(r##"{"revision":1,"title":"工作","markdown":"# 你好🙂"}"##).unwrap();
+    assert_eq!(old.text.format, NoteFormat::Markdown);
+    let mdx = NoteText {
+        format: NoteFormat::Mdx,
+        markdown: "<Card>你好🙂</Card>".into(),
+        ..old.text
+    };
+    let json = serde_json::to_value(&mdx).unwrap();
+    assert_eq!(json["format"], "mdx");
+    assert!(serde_json::from_value::<NoteText>(json).unwrap() == mdx);
 }

@@ -329,14 +329,14 @@ impl NoteFiles {
         };
         self.error.set(None);
         let dialog = OpenDialog::folders()
-            .title("选择 Markdown 文件所在目录")
+            .title("选择笔记源文件所在目录")
             .button_label("导入并同步");
         let Some(directory) = self.pick_file(dialog).await else {
             return;
         };
         let result = async {
             let store = self.outbox(user).await?;
-            self.notice.set(Some("正在导入 Markdown 文件…".into()));
+            self.notice.set(Some("正在导入笔记源文件…".into()));
             network(async move { store.import(directory).await }).await
         }
         .await;
@@ -347,7 +347,7 @@ impl NoteFiles {
         match result {
             Ok(summary) => {
                 let message = if summary.added + summary.duplicates + summary.skipped == 0 {
-                    "所选目录没有 Markdown 文件".into()
+                    "所选目录没有 Markdown 或 MDX 文件".into()
                 } else {
                     format!(
                         "已导入 {} 篇 · 已存在 {} 篇 · 跳过 {} 个文件",
@@ -368,7 +368,7 @@ impl NoteFiles {
             Err(error) => {
                 self.notice.set(None);
                 self.report(
-                    "无法导入 Markdown 文件",
+                    "无法导入笔记源文件",
                     error.message(),
                     "检查目录访问权限、钥匙串和可用磁盘空间后重试。",
                 );
@@ -561,6 +561,7 @@ fn retry_keeps_the_unacknowledged_note_text_and_revision() {
         queued_import: false,
     };
     let original = Arc::new(NoteText {
+        format: workspace_protocol::NoteFormat::Mdx,
         title: "Original title".into(),
         markdown: "Original draft".into(),
     });
@@ -570,6 +571,7 @@ fn retry_keeps_the_unacknowledged_note_text_and_revision() {
         "the first write must use the original draft"
     );
     let latest = Arc::new(NoteText {
+        format: workspace_protocol::NoteFormat::Mdx,
         title: "New title".into(),
         markdown: "Edited while waiting".into(),
     });
