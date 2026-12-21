@@ -7,8 +7,8 @@ use nsh_platform_gpui::gpui;
 use workspace_protocol::servo::{self as wire, Command};
 
 use super::{
-    ContextRequests, Input, KeyPhase, PendingEvents, context_image_data, context_menu_data,
-    lock_events,
+    ContextRequests, DocumentEvents, Input, KeyPhase, PendingEvents, context_image_data,
+    context_menu_data, lock_events,
 };
 
 #[test]
@@ -57,6 +57,43 @@ fn poisoned_servo_event_cache_returns_an_io_error() {
         panic!("a poisoned event cache must not be reused");
     };
     assert_eq!(error.kind(), io::ErrorKind::Other);
+}
+
+#[test]
+fn document_events_reject_old_epochs_pipelines_and_closed_views() {
+    let opener = wire::NavigationId {
+        view: 1,
+        pipeline: 2,
+    };
+    let auxiliary = wire::NavigationId {
+        view: 2,
+        pipeline: 3,
+    };
+    let latest = wire::NavigationId {
+        view: 1,
+        pipeline: 4,
+    };
+    let mut docs = DocumentEvents::default();
+    docs.start(opener);
+    assert!(docs.finish(opener, "document", "old".into()));
+
+    let old_epoch = docs.advance();
+    let epoch = docs.advance();
+    docs.acknowledge(old_epoch);
+    docs.start(opener);
+    assert!(!docs.finish(opener, "document", "old".into()));
+    assert!(docs.outcome.is_none());
+
+    docs.acknowledge(epoch);
+    docs.start(auxiliary);
+    assert!(docs.finish(auxiliary, "document", "aux".into()));
+    docs.close(auxiliary.view);
+    assert!(!docs.finish(auxiliary, "document", "closed".into()));
+    docs.start(latest);
+    assert!(!docs.finish(opener, "document", "stale".into()));
+    assert!(docs.finish(latest, "document", "latest".into()));
+    assert!(!docs.finish(latest, "documentError", "duplicate".into()));
+    assert_eq!(docs.outcome, Some(("document", "latest".into())));
 }
 
 #[test]

@@ -800,6 +800,7 @@ impl CoreResourceManager {
         };
 
         let request = request_builder.build();
+        let navigation = crate::workspace_navigation::Navigation::from_request(&request, res_init_.is_some());
         let url = request.current_url();
 
         // In the case of a valid blob URL, acquiring a token granting access to a file,
@@ -873,6 +874,9 @@ impl CoreResourceManager {
                         &context,
                     )
                     .await;
+                    if let Some(navigation) = navigation.filter(|_| !context.cancellation_listener.cancelled()) {
+                        navigation.complete(&response);
+                    }
                     if transfers_request_body_stream_to_later_manual_redirect(
                         &fetch_params.request,
                         &response,
@@ -883,6 +887,9 @@ impl CoreResourceManager {
                 None => {
                     let preload_id = request.preload_id.clone();
                     let response = fetch(request, &mut sender, &context).await;
+                    if let Some(navigation) = navigation.filter(|_| !context.cancellation_listener.cancelled()) {
+                        navigation.complete(&response);
+                    }
                     if let Some(preload_id) = preload_id {
                         Self::handle_preloaded_response(preloaded_resources, preload_id, response);
                     }

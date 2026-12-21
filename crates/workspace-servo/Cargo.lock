@@ -8880,6 +8880,7 @@ dependencies = [
  "ipc-channel",
  "serde_json",
  "servo",
+ "servo-net",
  "tokio",
  "url",
  "workspace-protocol",

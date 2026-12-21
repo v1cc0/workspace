@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 use std::io::{self, BufRead, Read, Write};
 
+use crate::{NOTE_MARKDOWN_LIMIT, NoteFormat};
+
 pub const MAX_COMMAND_BYTES: u64 = 64 * 1024;
 pub const MAX_CONTEXT_PNG_BASE64: usize = 60 * 1024;
 pub const MAX_CONTEXT_PNG_EDGE: u32 = 320;
@@ -39,6 +41,9 @@ pub enum Command {
         password: String,
     },
     Resize(Viewport),
+    DocumentEpoch {
+        epoch: u64,
+    },
     Navigate {
         url: String,
     },
@@ -92,10 +97,69 @@ pub struct ContextMenu {
     pub selection: Option<String>,
 }
 
+pub const MAX_DOCUMENT_BYTES: usize = NOTE_MARKDOWN_LIMIT;
+pub const MAX_DOCUMENT_URL_BYTES: usize = 8192;
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct NavigationId {
+    pub view: u64,
+    pub pipeline: u64,
+}
+
+#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct DocumentHeader {
+    pub navigation: NavigationId,
+    pub url: String,
+    pub format: NoteFormat,
+    pub bytes: usize,
+}
+
+impl DocumentHeader {
+    fn validate(&self) -> io::Result<()> {
+        if self.navigation.view == 0
+            || self.navigation.pipeline == 0
+            || !(1..=MAX_DOCUMENT_BYTES).contains(&self.bytes)
+            || self.url.len() > MAX_DOCUMENT_URL_BYTES
+            || self.url.contains('\\')
+            || self.url.chars().any(char::is_control)
+            || !url::Url::parse(&self.url).is_ok_and(|url| is_web_url(&url))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid Servo document header",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DocumentRejection {
+    Oversized,
+    InvalidUtf8,
+    Failed,
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Event {
     Frame(Viewport),
+    DocumentEpoch {
+        epoch: u64,
+    },
+    NavigationStarted {
+        navigation: NavigationId,
+    },
+    Document(DocumentHeader),
+    DocumentRejected {
+        navigation: NavigationId,
+        url: String,
+        reason: DocumentRejection,
+    },
+    NavigationClosed {
+        view: u64,
+    },
     Location {
         url: String,
         back: bool,
@@ -152,6 +216,29 @@ pub fn write_frame(output: &mut impl Write, viewport: Viewport, rgba: &[u8]) -> 
     }
     write_line(output, &Event::Frame(viewport))?;
     output.write_all(rgba)
+}
+
+pub fn write_document(
+    output: &mut impl Write,
+    header: DocumentHeader,
+    source: &str,
+) -> io::Result<()> {
+    header.validate()?;
+    if header.bytes != source.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Servo document size mismatch",
+        ));
+    }
+    write_line(output, &Event::Document(header))?;
+    output.write_all(source.as_bytes())
+}
+
+pub fn read_document(input: &mut impl Read, header: &DocumentHeader) -> io::Result<String> {
+    header.validate()?;
+    let mut body = vec![0; header.bytes];
+    input.read_exact(&mut body)?;
+    String::from_utf8(body).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
 #[cfg(test)]
@@ -220,6 +307,97 @@ mod tests {
             Event::ContextImage { request: u64::MAX, png: Some(png) }
                 if png.len() == MAX_CONTEXT_PNG_BASE64
         ));
+    }
+
+    fn document_header(bytes: usize) -> DocumentHeader {
+        DocumentHeader {
+            navigation: NavigationId {
+                view: 2,
+                pipeline: 17,
+            },
+            url: "https://example.com/read?q=1#title".into(),
+            format: NoteFormat::Mdx,
+            bytes,
+        }
+    }
+
+    #[test]
+    fn document_body_keeps_exact_bytes_between_status_and_frame() {
+        let source = "# 文 🧪\r\n{value}\n".repeat(8000);
+        assert!(source.len() > MAX_COMMAND_BYTES as usize);
+        let mut output = Vec::new();
+        write_line(
+            &mut output,
+            &Event::NavigationStarted {
+                navigation: document_header(1).navigation,
+            },
+        )
+        .unwrap();
+        write_document(&mut output, document_header(source.len()), &source).unwrap();
+        write_frame(
+            &mut output,
+            Viewport {
+                width: 1,
+                height: 1,
+            },
+            &[1, 2, 3, 4],
+        )
+        .unwrap();
+        write_line(&mut output, &Event::Loaded).unwrap();
+        let mut input = output.as_slice();
+        let mut line = Vec::new();
+        assert!(read_line(&mut input, &mut line).unwrap());
+        assert!(
+            matches!(serde_json::from_slice(&line).unwrap(), Event::NavigationStarted { navigation } if navigation == document_header(1).navigation)
+        );
+        assert!(read_line(&mut input, &mut line).unwrap());
+        let Event::Document(header) = serde_json::from_slice(&line).unwrap() else {
+            panic!("expected document")
+        };
+        assert_eq!(header, document_header(source.len()));
+        assert_eq!(read_document(&mut input, &header).unwrap(), source);
+        assert!(read_line(&mut input, &mut line).unwrap());
+        assert!(matches!(
+            serde_json::from_slice(&line).unwrap(),
+            Event::Frame(_)
+        ));
+        assert_eq!(&input[..4], &[1, 2, 3, 4]);
+        input = &input[4..];
+        assert!(read_line(&mut input, &mut line).unwrap());
+        assert!(matches!(
+            serde_json::from_slice(&line).unwrap(),
+            Event::Loaded
+        ));
+    }
+
+    #[test]
+    fn document_reader_rejects_bad_header_and_body() {
+        for bytes in [0, MAX_DOCUMENT_BYTES + 1] {
+            let mut input: &[u8] = b"untouched";
+            assert_eq!(
+                read_document(&mut input, &document_header(bytes))
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidData
+            );
+            assert_eq!(input, b"untouched");
+        }
+        let mut header = document_header(1);
+        header.url = "file:///example.md".into();
+        assert!(write_document(&mut Vec::new(), header, "a").is_err());
+        assert!(write_document(&mut Vec::new(), document_header(1), "文").is_err());
+        assert_eq!(
+            read_document(&mut &b"ab"[..], &document_header(3))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+        assert_eq!(
+            read_document(&mut &[0xff][..], &document_header(1))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
     }
 
     #[test]

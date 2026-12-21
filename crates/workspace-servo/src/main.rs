@@ -1,23 +1,85 @@
 use std::{
     cell::{Cell, RefCell},
+    collections::HashMap,
     fmt::Display,
     io::{self, BufRead, BufReader, BufWriter, Write},
-    rc::Rc,
+    rc::{Rc, Weak},
     sync::mpsc::{self, Receiver, SyncSender, TryRecvError},
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
 use dpi::PhysicalSize;
+use net::workspace_navigation::{self, Event as NavigationEvent, Observer};
 use servo::{
-    Code, ContextMenu, ContextMenuAction, ContextMenuItem, DeviceIntRect, DeviceIntSize,
-    DevicePoint, EmbedderControl, EmbedderControlId, EventLoopWaker, InputEvent, InputEventId,
-    InputEventResult, JSValue, KeyState, KeyboardEvent, LoadStatus, Location, Modifiers,
-    MouseButton, MouseButtonAction, MouseButtonEvent, MouseMoveEvent, NavigationRequest,
+    Code, ContextMenu, ContextMenuAction, ContextMenuItem, CreateNewWebViewRequest, DeviceIntRect,
+    DeviceIntSize, DevicePoint, EmbedderControl, EmbedderControlId, EventLoopWaker, InputEvent,
+    InputEventId, InputEventResult, JSValue, KeyState, KeyboardEvent, LoadStatus, Location,
+    Modifiers, MouseButton, MouseButtonAction, MouseButtonEvent, MouseMoveEvent, NavigationRequest,
     Preferences, RenderingContext, ServoBuilder, SoftwareRenderingContext, WebView, WebViewBuilder,
-    WebViewDelegate, WheelDelta, WheelEvent, WheelMode,
+    WebViewDelegate, WebViewId, WheelDelta, WheelEvent, WheelMode,
 };
 use url::Url;
-use workspace_protocol::servo::{self as wire, Command, Event, Viewport, frame_len};
+use workspace_protocol::{
+    NoteFormat,
+    servo::{
+        self as wire, Command, DocumentHeader, DocumentRejection, Event, NavigationId, Viewport,
+        frame_len,
+    },
+};
+
+#[derive(Default)]
+struct NavigationUpdates(Mutex<HashMap<WebViewId, NavigationUpdate>>);
+
+struct NavigationUpdate {
+    pipeline: u64,
+    started: bool,
+    result: Option<NavigationEvent>,
+}
+
+impl NavigationUpdates {
+    fn notify(&self, view: WebViewId, pipeline: u64, event: NavigationEvent) {
+        let mut updates = self.0.lock().unwrap();
+        if matches!(event, NavigationEvent::Started) {
+            updates.insert(
+                view,
+                NavigationUpdate {
+                    pipeline,
+                    started: true,
+                    result: None,
+                },
+            );
+        } else if let Some(update) = updates.get_mut(&view)
+            && update.pipeline == pipeline
+        {
+            update.result = Some(event);
+        }
+    }
+
+    fn take(&self, view: WebViewId) -> Option<(u64, bool, Option<NavigationEvent>)> {
+        let mut updates = self.0.lock().unwrap();
+        let update = updates.get_mut(&view)?;
+        Some((
+            update.pipeline,
+            std::mem::take(&mut update.started),
+            update.result.take(),
+        ))
+    }
+
+    fn clear(&self) {
+        self.0.lock().unwrap().clear();
+    }
+
+    fn invalidate(&self, view: WebViewId) {
+        self.0.lock().unwrap().remove(&view);
+    }
+}
+
+struct Auxiliary {
+    view: WebView,
+    id: u64,
+    eligible_url: Option<Url>,
+}
 
 #[derive(Clone)]
 struct Waker(SyncSender<()>);
@@ -42,6 +104,10 @@ struct ContextRequest {
 #[derive(Default)]
 struct Delegate {
     dirty: Cell<bool>,
+    shown: Cell<Option<WebViewId>>,
+    auxiliary: Weak<RefCell<Option<Auxiliary>>>,
+    auxiliary_id: Cell<u64>,
+    closed_auxiliary: Cell<Option<WebViewId>>,
     events: Rc<RefCell<Vec<Event>>>,
     latest_context: Rc<Cell<Option<u64>>>,
     queued_context: Cell<Option<ContextRequest>>,
@@ -52,6 +118,33 @@ struct Delegate {
 }
 
 impl Delegate {
+    fn show(&self, previous: &WebView, next: &WebView, back: bool) {
+        self.cancel_context_menu();
+        previous.set_focused(false);
+        previous.hide();
+        self.shown.set(Some(next.id()));
+        next.show();
+        next.set_focused(true);
+        self.dirty.set(true);
+        if let Some(url) = next.url().filter(wire::is_web_url) {
+            self.events.borrow_mut().push(Event::Location {
+                url: url.into(),
+                back: back || next.can_go_back(),
+                forward: next.can_go_forward(),
+            });
+        }
+        self.notify_load_status_changed(next.clone(), next.load_status());
+    }
+
+    fn close_auxiliary(&self, opener: &WebView, auxiliary: Auxiliary) {
+        if self.shown.get() == Some(auxiliary.view.id()) {
+            self.show(&auxiliary.view, opener, false);
+        }
+        self.events
+            .borrow_mut()
+            .push(Event::NavigationClosed { view: auxiliary.id });
+    }
+
     fn cancel_context_probe(&self) {
         self.queued_context.set(None);
         self.latest_context.set(None);
@@ -125,8 +218,9 @@ impl Delegate {
 }
 
 impl WebViewDelegate for Delegate {
-    fn show_embedder_control(&self, _: WebView, control: EmbedderControl) {
-        if let EmbedderControl::ContextMenu(menu) = control
+    fn show_embedder_control(&self, view: WebView, control: EmbedderControl) {
+        if self.shown.get() == Some(view.id())
+            && let EmbedderControl::ContextMenu(menu) = control
             && self.context_probe.get().is_some()
         {
             self.native_menu.replace(Some(menu));
@@ -206,8 +300,52 @@ impl WebViewDelegate for Delegate {
         }
     }
 
-    fn notify_new_frame_ready(&self, _: WebView) {
-        self.dirty.set(true);
+    fn notify_new_frame_ready(&self, view: WebView) {
+        if self.shown.get() == Some(view.id()) {
+            self.dirty.set(true);
+        }
+    }
+
+    fn request_create_new(&self, parent: WebView, request: CreateNewWebViewRequest) {
+        let Some(auxiliary) = self.auxiliary.upgrade() else {
+            return;
+        };
+        let mut auxiliary = auxiliary.borrow_mut();
+        if self.shown.get() != Some(parent.id())
+            || auxiliary
+                .as_ref()
+                .is_some_and(|entry| entry.view.id() == parent.id())
+        {
+            return;
+        }
+        if let Some(previous) = auxiliary.take() {
+            self.close_auxiliary(&parent, previous);
+        }
+        let view = request
+            .builder(parent.rendering_context())
+            .delegate(parent.delegate())
+            .build();
+        let id = self.auxiliary_id.get() + 1;
+        self.auxiliary_id.set(id);
+        auxiliary.replace(Auxiliary {
+            view,
+            id,
+            eligible_url: None,
+        });
+    }
+
+    fn notify_closed(&self, view: WebView) {
+        let Some(auxiliary) = self.auxiliary.upgrade() else {
+            return;
+        };
+        // The helper loop restores the opener before releasing the closed view.
+        if auxiliary
+            .borrow()
+            .as_ref()
+            .is_some_and(|entry| entry.view.id() == view.id())
+        {
+            self.closed_auxiliary.set(Some(view.id()));
+        }
     }
 
     fn request_navigation(&self, _: WebView, request: NavigationRequest) {
@@ -216,10 +354,19 @@ impl WebViewDelegate for Delegate {
         }
     }
 
-    fn notify_history_changed(&self, _: WebView, mut entries: Vec<Url>, current: usize) {
+    fn notify_history_changed(&self, view: WebView, mut entries: Vec<Url>, current: usize) {
+        if self.shown.get() != Some(view.id()) {
+            return;
+        }
         self.cancel_context_menu();
         if entries.get(current).is_some_and(wire::is_web_url) {
-            let back = current > 0 && wire::is_web_url(&entries[current - 1]);
+            let is_auxiliary = self.auxiliary.upgrade().is_some_and(|auxiliary| {
+                auxiliary
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|entry| entry.view.id() == view.id())
+            });
+            let back = is_auxiliary || (current > 0 && wire::is_web_url(&entries[current - 1]));
             let forward = entries.get(current + 1).is_some_and(wire::is_web_url);
             let url = entries.swap_remove(current).into();
             self.events
@@ -228,7 +375,10 @@ impl WebViewDelegate for Delegate {
         }
     }
 
-    fn notify_load_status_changed(&self, _: WebView, status: LoadStatus) {
+    fn notify_load_status_changed(&self, view: WebView, status: LoadStatus) {
+        if self.shown.get() != Some(view.id()) {
+            return;
+        }
         let event = match status {
             LoadStatus::Started => {
                 self.cancel_context_menu();
@@ -240,7 +390,11 @@ impl WebViewDelegate for Delegate {
         self.events.borrow_mut().push(event);
     }
 
-    fn notify_crashed(&self, _: WebView, _: String, _: Option<String>) {
+    fn notify_crashed(&self, view: WebView, _: String, _: Option<String>) {
+        self.notify_closed(view.clone());
+        if self.shown.get() != Some(view.id()) {
+            return;
+        }
         self.cancel_context_menu();
         self.events.borrow_mut().push(Event::Failed);
     }
@@ -470,6 +624,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     while let Ok(command) = commands.recv() {
         match command {
+            Command::DocumentEpoch { epoch } => {
+                let mut output = io::stdout().lock();
+                wire::write_line(&mut output, &Event::DocumentEpoch { epoch })?;
+                output.flush()?;
+            }
             Command::Resize(size) => viewport = size,
             Command::Navigate { url } => {
                 let url = Url::parse(&url)?;
@@ -528,19 +687,36 @@ fn run(
     };
     let servo = ServoBuilder::default()
         .preferences(prefs)
-        .event_loop_waker(Box::new(waker))
+        .event_loop_waker(Box::new(waker.clone()))
         .build();
-    let delegate = Rc::new(Delegate::default());
+    let auxiliary = Rc::new(RefCell::new(None::<Auxiliary>));
+    let delegate = Rc::new(Delegate {
+        auxiliary: Rc::downgrade(&auxiliary),
+        auxiliary_id: Cell::new(1),
+        ..Delegate::default()
+    });
+    let navigation = Arc::new(NavigationUpdates::default());
+    let updates = navigation.clone();
+    workspace_navigation::install(Observer {
+        max_source_bytes: wire::MAX_DOCUMENT_BYTES,
+        notify: Box::new(move |view, pipeline, event| {
+            updates.notify(view, pipeline, event);
+            waker.wake();
+        }),
+    })
+    .map_err(|_| "Servo navigation observer was already installed")?;
     let webview = WebViewBuilder::new(&servo, rendering.clone())
         .url(url)
         .delegate(delegate.clone())
         .build();
+    delegate.shown.set(Some(webview.id()));
     webview.show();
     let mut output = BufWriter::new(io::stdout().lock());
     let mut last_frame = None;
     let mut last_input = None;
     let mut dragging = false;
     loop {
+        let shown = || active_view(&webview, &delegate, &auxiliary);
         let mut processed = 0;
         let mut hover = None;
         for _ in 0..32 {
@@ -552,28 +728,97 @@ fn run(
                         continue;
                     }
                     if let Some(hover) = hover.take() {
-                        apply(&webview, &delegate, &mut viewport, hover);
+                        apply(&shown(), &delegate, &mut viewport, hover);
                     }
                     if let Command::MouseButton { down, .. } = command {
                         dragging = down;
                     }
-                    apply(&webview, &delegate, &mut viewport, command);
+                    if let Command::DocumentEpoch { epoch } = command {
+                        navigation.clear();
+                        if let Some(entry) = auxiliary.borrow_mut().as_mut() {
+                            entry.eligible_url = None;
+                        }
+                        wire::write_line(&mut output, &Event::DocumentEpoch { epoch })?;
+                        continue;
+                    }
+                    let target = shown();
+                    if matches!(
+                        command,
+                        Command::Navigate { .. }
+                            | Command::Back
+                            | Command::Forward
+                            | Command::Reload
+                    ) {
+                        navigation.invalidate(target.id());
+                        if matches!(command, Command::Back) || target.id() == webview.id() {
+                            if let Some(entry) = auxiliary.take() {
+                                navigation.invalidate(entry.view.id());
+                                delegate.close_auxiliary(&webview, entry);
+                                if matches!(command, Command::Back) {
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    apply(&target, &delegate, &mut viewport, command);
                 }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => return Ok(()),
             }
         }
         if let Some(hover) = hover {
-            apply(&webview, &delegate, &mut viewport, hover);
+            apply(&shown(), &delegate, &mut viewport, hover);
         }
         if processed != 0 {
             last_input = Some(Instant::now());
         }
-        delegate.probe_context_menu(&webview);
+        delegate.probe_context_menu(&shown());
         servo.spin_event_loop();
+        if let Some(id) = delegate.closed_auxiliary.take()
+            && auxiliary
+                .borrow()
+                .as_ref()
+                .is_some_and(|entry| entry.view.id() == id)
+        {
+            navigation.invalidate(id);
+            delegate.close_auxiliary(&webview, auxiliary.take().unwrap());
+        }
         for event in delegate.events.borrow_mut().drain(..) {
             wire::write_line(&mut output, &event)?;
         }
+        let root = navigation.take(webview.id());
+        let mut auxiliary = auxiliary.borrow_mut();
+        let child = auxiliary.as_mut();
+        navigation.0.lock().unwrap().retain(|view, _| {
+            *view == webview.id() || child.as_ref().is_some_and(|entry| entry.view.id() == *view)
+        });
+        if delegate.shown.get() == Some(webview.id()) {
+            emit_navigation(&mut output, 1, root)?;
+        }
+        if let Some(child) = child {
+            let update = navigation.take(child.view.id());
+            if let Some((_, started, result)) = &update {
+                if *started {
+                    child.eligible_url = None;
+                }
+                if let Some(NavigationEvent::WebPage { url }) = result {
+                    child.eligible_url = Some(url.clone());
+                }
+            }
+            emit_navigation(&mut output, child.id, update)?;
+            if delegate.shown.get() != Some(child.view.id())
+                && child
+                    .eligible_url
+                    .as_ref()
+                    .is_some_and(|url| child.view.url().as_ref() == Some(url))
+            {
+                delegate.show(&webview, &child.view, true);
+                for event in delegate.events.borrow_mut().drain(..) {
+                    wire::write_line(&mut output, &event)?;
+                }
+            }
+        }
+        drop(auxiliary);
         // Each paint reads back and sends the entire viewport. Leave room for
         // input when the page keeps animating on its own.
         let now = Instant::now();
@@ -585,7 +830,7 @@ fn run(
         let deadline = last_frame.map_or(now, |t| t + interval);
         if now >= deadline && delegate.dirty.replace(false) {
             last_frame = Some(now);
-            webview.paint();
+            shown().paint();
             let rect = DeviceIntRect::from_size(DeviceIntSize::new(
                 viewport.width as i32,
                 viewport.height as i32,
@@ -604,6 +849,69 @@ fn run(
                 let _ = events.recv();
             }
         }
+    }
+}
+
+fn active_view(
+    opener: &WebView,
+    delegate: &Delegate,
+    auxiliary: &RefCell<Option<Auxiliary>>,
+) -> WebView {
+    auxiliary
+        .borrow()
+        .as_ref()
+        .filter(|entry| delegate.shown.get() == Some(entry.view.id()))
+        .map_or_else(|| opener.clone(), |entry| entry.view.clone())
+}
+
+fn emit_navigation(
+    output: &mut impl Write,
+    view: u64,
+    update: Option<(u64, bool, Option<NavigationEvent>)>,
+) -> io::Result<()> {
+    let Some((pipeline, started, result)) = update else {
+        return Ok(());
+    };
+    let navigation = NavigationId { view, pipeline };
+    if started {
+        wire::write_line(output, &Event::NavigationStarted { navigation })?;
+    }
+    match result {
+        Some(NavigationEvent::Document {
+            url,
+            format,
+            source,
+        }) if url.as_str().len() <= wire::MAX_DOCUMENT_URL_BYTES => {
+            let format = match format {
+                workspace_navigation::Format::Markdown => NoteFormat::Markdown,
+                workspace_navigation::Format::Mdx => NoteFormat::Mdx,
+            };
+            let header = DocumentHeader {
+                navigation,
+                url: url.into(),
+                format,
+                bytes: source.len(),
+            };
+            wire::write_document(output, header, &source)
+        }
+        Some(NavigationEvent::Rejected { url, reason })
+            if url.as_str().len() <= wire::MAX_DOCUMENT_URL_BYTES =>
+        {
+            let reason = match reason {
+                workspace_navigation::Rejection::Oversized => DocumentRejection::Oversized,
+                workspace_navigation::Rejection::InvalidUtf8 => DocumentRejection::InvalidUtf8,
+                workspace_navigation::Rejection::Failed => DocumentRejection::Failed,
+            };
+            wire::write_line(
+                output,
+                &Event::DocumentRejected {
+                    navigation,
+                    url: url.into(),
+                    reason,
+                },
+            )
+        }
+        _ => Ok(()),
     }
 }
 
@@ -639,7 +947,7 @@ fn apply(webview: &WebView, delegate: &Delegate, current: &mut Viewport, command
             *current = viewport;
             webview.resize(PhysicalSize::new(viewport.width, viewport.height));
         }
-        Command::Cloud { .. } | Command::Resize(_) => {}
+        Command::Cloud { .. } | Command::Resize(_) | Command::DocumentEpoch { .. } => {}
         Command::Navigate { url } => {
             if let Ok(url) = Url::parse(&url)
                 && wire::is_web_url(&url)

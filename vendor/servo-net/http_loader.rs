@@ -2470,20 +2470,15 @@ async fn http_network_fetch(
                 future::ready(Ok(()))
             })
             .map_err(move |error| {
-                if let std::io::ErrorKind::InvalidData = error.kind() {
+                let error = if error.kind() == std::io::ErrorKind::InvalidData {
                     debug!("Content decompression error for {:?}", url2);
-                    let _ = done_sender3.send(Data::Error(NetworkError::DecompressionError));
-                    let mut body = response_body2.lock();
-
-                    *body = ResponseBody::Done(vec![]);
-                }
-                debug!("finished response for {:?}", url2);
-                let mut body = response_body2.lock();
-                let completed_body = match *body {
-                    ResponseBody::Receiving(ref mut body) => std::mem::take(body),
-                    _ => vec![],
+                    NetworkError::DecompressionError
+                } else {
+                    debug!("Incomplete response for {:?}: {error}", url2);
+                    NetworkError::ConnectionFailure
                 };
-                *body = ResponseBody::Done(completed_body);
+                *response_body2.lock() = ResponseBody::Empty;
+                let _ = done_sender3.send(Data::Error(error));
                 timing_ptr3.set_attribute(ResourceAttribute::ResponseEnd);
                 let _ = done_sender3.send(Data::Done);
             }),

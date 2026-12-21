@@ -48,6 +48,60 @@ type Frame = (Viewport, Vec<u8>);
 struct PendingEvents {
     frame: Option<Frame>,
     menu: Option<(u64, wire::ContextMenu)>,
+    documents: DocumentEvents,
+}
+
+#[derive(Default)]
+struct DocumentEvents {
+    epoch: u64,
+    acknowledged: u64,
+    navigation: Option<wire::NavigationId>,
+    outcome: Option<(&'static str, JsonValue)>,
+}
+
+impl DocumentEvents {
+    fn advance(&mut self) -> u64 {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.navigation = None;
+        self.outcome = None;
+        self.epoch
+    }
+
+    fn acknowledge(&mut self, epoch: u64) {
+        if epoch == self.epoch {
+            self.acknowledged = epoch;
+        }
+    }
+
+    fn start(&mut self, navigation: wire::NavigationId) {
+        if self.acknowledged == self.epoch {
+            self.navigation = Some(navigation);
+            self.outcome = None;
+        }
+    }
+
+    fn close(&mut self, view: u64) {
+        if self
+            .navigation
+            .is_some_and(|navigation| navigation.view == view)
+        {
+            self.navigation = None;
+            self.outcome = None;
+        }
+    }
+
+    fn finish(
+        &mut self,
+        navigation: wire::NavigationId,
+        event: &'static str,
+        data: JsonValue,
+    ) -> bool {
+        if self.navigation != Some(navigation) || self.outcome.is_some() {
+            return false;
+        }
+        self.outcome = Some((event, data));
+        true
+    }
 }
 
 fn lock_events(events: &Mutex<PendingEvents>) -> io::Result<MutexGuard<'_, PendingEvents>> {
@@ -161,6 +215,41 @@ fn read_events(
                     std::mem::swap(red, blue);
                 }
                 if lock_events(events)?.frame.replace((size, pixels)).is_none() {
+                    context.redraw();
+                }
+            }
+            Event::DocumentEpoch { epoch } => lock_events(events)?.documents.acknowledge(epoch),
+            Event::NavigationStarted { navigation } => {
+                lock_events(events)?.documents.start(navigation)
+            }
+            Event::NavigationClosed { view } => lock_events(events)?.documents.close(view),
+            Event::Document(header) => {
+                let source = wire::read_document(&mut output, &header)?;
+                let format = match header.format {
+                    workspace_protocol::NoteFormat::Markdown => "markdown",
+                    workspace_protocol::NoteFormat::Mdx => "mdx",
+                };
+                let data = JsonValue::Array(vec![header.url.into(), format.into(), source.into()]);
+                if lock_events(events)?
+                    .documents
+                    .finish(header.navigation, "document", data)
+                {
+                    context.redraw();
+                }
+            }
+            Event::DocumentRejected {
+                navigation, reason, ..
+            } => {
+                let message = match reason {
+                    wire::DocumentRejection::Oversized => "文档超过 1 MiB，未打开。",
+                    wire::DocumentRejection::InvalidUtf8 => "文档不是有效的 UTF-8 文本，未打开。",
+                    wire::DocumentRejection::Failed => "未收到完整的文档，未打开。",
+                };
+                if lock_events(events)?.documents.finish(
+                    navigation,
+                    "documentError",
+                    message.into(),
+                ) {
                     context.redraw();
                 }
             }
@@ -375,6 +464,21 @@ impl Browser {
         self.discard_image(window, app);
     }
 
+    fn send_navigation(&self, command: Command) {
+        let Some(session) = &self.session else {
+            return;
+        };
+        let Ok(mut events) = lock_events(&session.pending) else {
+            self.input.online.set(false);
+            return;
+        };
+        let epoch = events.documents.advance();
+        drop(events);
+        if self.input.send(Command::DocumentEpoch { epoch }) {
+            self.input.send(command);
+        }
+    }
+
     fn discard_image(&mut self, window: &mut gpui::Window, app: &mut gpui::App) {
         if let Some((_, old)) = self.painted.take() {
             app.drop_image(old, Some(window));
@@ -433,7 +537,7 @@ impl NativeComponent for Browser {
                 if self.viewport.is_some()
                     && let Some(url) = self.pending_url.take()
                 {
-                    self.input.send(Command::Navigate { url });
+                    self.send_navigation(Command::Navigate { url });
                 }
             }
             "zoom" => {
@@ -454,7 +558,7 @@ impl NativeComponent for Browser {
                     "forward" => Command::Forward,
                     _ => Command::Reload,
                 };
-                self.input.send(command);
+                self.send_navigation(command);
             }
             _ => {}
         }
@@ -505,7 +609,7 @@ impl NativeComponent for Browser {
         {
             self.viewport = Some(viewport);
             if let Some(url) = self.pending_url.take() {
-                self.input.send(Command::Navigate { url });
+                self.send_navigation(Command::Navigate { url });
                 self.input.send(Command::Zoom { factor: self.zoom });
             }
         }
@@ -544,8 +648,14 @@ impl NativeComponent for Browser {
             self.clear_session(window, app);
             return None;
         }
-        let pending = lock_events(&session.pending).map(|mut events| std::mem::take(&mut *events));
-        let PendingEvents { frame, menu } = match pending {
+        let pending = lock_events(&session.pending).map(|mut events| {
+            let document = events.documents.outcome.take();
+            if document.is_some() {
+                events.documents.navigation = None;
+            }
+            (events.frame.take(), events.menu.take(), document)
+        });
+        let (frame, menu, document) = match pending {
             Ok(events) => events,
             Err(error) => {
                 let report = !session.stopped.swap(true, Ordering::Relaxed);
@@ -558,6 +668,9 @@ impl NativeComponent for Browser {
                 return None;
             }
         };
+        if let Some((event, data)) = document {
+            self.context.emit(event, data);
+        }
         if let Some((size, bytes)) = frame
             && self.viewport == Some(size)
         {
