@@ -738,6 +738,7 @@ mod tests {
         use axum::{Json, Router, http::HeaderMap, response::IntoResponse, routing::post};
         let fixture = Router::new().route(wire::RESPOND_PATH, post(|headers: HeaderMap, Json(body): Json<Value>| async move {
             assert_eq!(headers["authorization"], "Bearer session-fixture");
+            assert_eq!(headers["x-workspace-assistant-ui"], "1");
             assert_eq!(body["tab"], "notes");
             assert!(body.get("page_text").is_none());
             assert!(body.get("model").is_none());
@@ -749,6 +750,20 @@ mod tests {
             let text = match prompt {
                 "reply" => format!("{reply}{end}"),
                 "truncated" => reply.to_owned(),
+                "cards" => {
+                    let mut text = String::new();
+                    for delta in [
+                        "两种选择。\n<work",
+                        "space-ui version=\"1\">\n",
+                        r#"{"type":"comparison","title":"选择","items":[{"label":"A","detail":"轻"},{"label":"B","detail":"稳"}]}"#,
+                        "\n</workspace-ui>",
+                    ] {
+                        let event = json!({"type":"response.output_text.delta", "delta":delta});
+                        text.push_str(&format!("data: {event}\n\n"));
+                    }
+                    text.push_str(end);
+                    text
+                }
                 "action" => format!("data: {}\n\n", json!({"type":"response.completed", "response":{"output":[{"type":"function_call", "name":"render_note", "arguments":"{}"}]}})),
                 "expired" => return StatusCode::UNAUTHORIZED.into_response(),
                 _ => panic!("unexpected prompt"),
@@ -781,6 +796,29 @@ mod tests {
                 expected
             );
             assert_eq!(rx.recv().await.as_deref(), delta);
+        }
+        let (tx, mut rx) = mpsc::channel(4);
+        assert_eq!(
+            stream(
+                (&api, "session-fixture"),
+                Tab::Notes,
+                &[Message {
+                    role: Role::User,
+                    content: "cards",
+                    image: None
+                }],
+                None,
+                tx,
+            )
+            .await,
+            Ok(None)
+        );
+        let mut reply = String::new();
+        for index in 0..4 {
+            reply.push_str(&rx.recv().await.expect("fixture delta"));
+            let parsed = parse_reply(&reply);
+            assert_eq!(parsed.markdown, "两种选择。\n");
+            assert_eq!(parsed.ui.is_some(), index == 3);
         }
         server.abort();
         Ok(())
