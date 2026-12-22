@@ -249,6 +249,17 @@ impl Account {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_user_for_test(self, id: i64) {
+        self.status.set(Status::SignedIn(
+            Profile {
+                id,
+                login: format!("fixture-{id}"),
+            },
+            false,
+        ));
+    }
+
     pub fn notes_user(self) -> Option<i64> {
         self.status.with(|status| match status {
             Status::SignedIn(profile, _) => Some(profile.id),

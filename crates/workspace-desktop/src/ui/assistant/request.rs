@@ -8,10 +8,10 @@ use nsh_core::{
 use super::{Composer, History};
 use crate::{
     account::Account,
-    assistant::{self, Action, AssistantUi, GeneratedImage, ImageRatio, Message, Tab},
+    assistant::{self, Action, AssistantUi, GeneratedImage, ImageRatio, Message, ReplyUpdate, Tab},
     local_db::{self, Conversation},
     session::{Error, network},
-    ui::notes::NoteAssistant,
+    ui::notes::{NoteAssistant, NoteTarget},
 };
 
 // shortcut: send the latest 12 completed turns, revisit if longer conversations need a summary.
@@ -21,7 +21,7 @@ const CONTEXT_TURNS: usize = workspace_protocol::model::HISTORY_TURNS;
 pub(super) struct Turn {
     // Rendering and archiving can snapshot the content without copying the pending action.
     pub(super) content: TurnContent,
-    pub(super) proposal: Option<(Action, (u64, u64))>,
+    pub(super) proposal: Option<(Action, NoteTarget)>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -120,6 +120,7 @@ fn missing_turn_does_not_report_completion() {
 
 #[test]
 fn restored_turn_keeps_content_without_replaying_actions() {
+    let target = NoteTarget::for_test();
     let mut png = std::io::Cursor::new(Vec::new());
     image::RgbaImage::new(1, 1)
         .write_to(&mut png, image::ImageFormat::Png)
@@ -138,7 +139,7 @@ fn restored_turn_keeps_content_without_replaying_actions() {
             applied: None,
             ui: None,
         },
-        proposal: Some((Action::RenderNote {}, (0, 0))),
+        proposal: Some((Action::RenderNote {}, target)),
     };
     let snapshot = turn.content.clone();
     assert!(Arc::ptr_eq(
@@ -161,7 +162,6 @@ fn restored_turn_keeps_content_without_replaying_actions() {
     assert_eq!(restored.content.pdf_name.as_deref(), Some("notes.pdf"));
     assert!(restored.content.prompt_image.as_ref() == Some(&image));
     assert!(restored.content.image.as_ref() == Some(&image));
-    assert!(turn.proposal.is_some());
     assert!(restored.proposal.is_none());
 }
 
@@ -187,6 +187,57 @@ fn cards_restore_only_if_valid_and_stop_keeps_the_text() {
 pub(super) enum SendMode {
     Chat,
     Image(ImageRatio),
+}
+
+fn action_requires_confirmation(action: &Action, text_only: bool) -> bool {
+    match action {
+        Action::WriteNote { replace, .. } => *replace || text_only,
+        Action::RenderNote {} => false,
+    }
+}
+
+#[test]
+fn text_append_and_replace_require_confirmation() {
+    let append = Action::WriteNote {
+        markdown: "新段落".into(),
+        replace: false,
+        preview: false,
+    };
+    let replace = Action::WriteNote {
+        markdown: "重写正文".into(),
+        replace: true,
+        preview: true,
+    };
+    assert!(action_requires_confirmation(&append, true));
+    assert!(action_requires_confirmation(&replace, true));
+    assert!(!action_requires_confirmation(&Action::RenderNote {}, true));
+    assert!(!action_requires_confirmation(&append, false));
+    assert!(action_requires_confirmation(&replace, false));
+}
+
+fn accumulate_reply(reply: &mut String, update: ReplyUpdate) {
+    match update {
+        ReplyUpdate::Delta(delta) => reply.push_str(&delta),
+        ReplyUpdate::NoteSearchReset => reply.clear(),
+    }
+}
+
+#[test]
+fn note_search_reset_removes_provisional_reply_and_card() {
+    let mut reply = String::new();
+    accumulate_reply(&mut reply, ReplyUpdate::Delta(concat!(
+        "Temporary text\n<workspace-ui version=\"1\">\n",
+        r#"{"type":"comparison","title":"Choices","items":[{"label":"A","detail":"Fast"},{"label":"B","detail":"Cheap"}]}"#,
+        "\n</workspace-ui>",
+    ).into()));
+    assert!(assistant::parse_reply(&reply).ui.is_some());
+    accumulate_reply(&mut reply, ReplyUpdate::NoteSearchReset);
+    let reset = assistant::parse_reply(&reply);
+    assert!(reset.markdown.is_empty() && reset.ui.is_none());
+    accumulate_reply(&mut reply, ReplyUpdate::Delta("Final answer".into()));
+    let updated = assistant::parse_reply(&reply);
+    assert_eq!(updated.markdown, "Final answer");
+    assert!(updated.ui.is_none());
 }
 
 fn context_history(turns: &[Turn], tab: Tab) -> Vec<(SharedString, SharedString)> {
@@ -446,6 +497,16 @@ impl Requests {
         };
         let session = self.account.assistant_session();
         let target = self.notes.target();
+        let current_note = if session.is_some()
+            && mode == SendMode::Chat
+            && tab == Tab::Notes
+            && attachment.is_none()
+            && prompt_image.is_none()
+        {
+            self.notes.current_note(target)
+        } else {
+            None
+        };
         let history = if mode == SendMode::Chat {
             turns.with_untracked(|turns| context_history(turns, tab))
         } else {
@@ -545,9 +606,9 @@ impl Requests {
                 }
                 return;
             }
-            let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(32);
+            let (tx, mut rx) = tokio::sync::mpsc::channel(32);
             let is_pdf = attachment.is_some();
-            let cards = !is_pdf && prompt_image.is_none();
+            let text_only = !is_pdf && prompt_image.is_none();
             let network = network(async move {
                 let mut messages = Vec::with_capacity(history.len() * 2 + 1);
                 for (question, reply) in &history {
@@ -567,21 +628,26 @@ impl Requests {
                     content: &prompt,
                     image: prompt_image.as_ref(),
                 });
-                Ok(
-                    assistant::stream((&api, &token), tab, &messages, attachment.as_ref(), tx)
-                        .await,
+                Ok(assistant::stream(
+                    (&api, &token),
+                    tab,
+                    &messages,
+                    attachment.as_ref(),
+                    current_note,
+                    tx,
                 )
+                .await)
             });
             let receive = async {
                 let mut reply = String::new();
-                while let Some(delta) = rx.recv().await {
-                    reply.push_str(&delta);
-                    while let Ok(delta) = rx.try_recv() {
-                        reply.push_str(&delta);
+                while let Some(update) = rx.recv().await {
+                    accumulate_reply(&mut reply, update);
+                    while let Ok(update) = rx.try_recv() {
+                        accumulate_reply(&mut reply, update);
                     }
                     turns.update(|turns| {
                         if let Some(turn) = turns.last_mut() {
-                            if cards {
+                            if text_only {
                                 let parsed = assistant::parse_reply(&reply);
                                 turn.content.reply = parsed.markdown.into();
                                 turn.content.ui = parsed.ui;
@@ -617,10 +683,7 @@ impl Requests {
                             ));
                         });
                     } else if let Some(action) = action.filter(|_| tab == Tab::Notes) {
-                        let needs_confirmation = match action {
-                            Action::WriteNote { replace, .. } => replace,
-                            _ => false,
-                        };
+                        let needs_confirmation = action_requires_confirmation(&action, text_only);
                         turns.update(|turns| {
                             turns[index].content.ui = None;
                             turns[index].proposal = Some((action, target));

@@ -426,6 +426,8 @@ enum Event {
     Text { delta: String },
     #[serde(rename = "response.refusal.delta")]
     Refusal { delta: String },
+    #[serde(rename = "workspace.note_search.reset")]
+    NoteSearchReset,
     #[serde(rename = "response.completed")]
     Completed {
         #[serde(default)]
@@ -456,12 +458,19 @@ enum OutputItem {
     Other,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ReplyUpdate {
+    Delta(String),
+    NoteSearchReset,
+}
+
 pub(crate) async fn stream(
     session: (&Api, &str),
     tab: Tab,
     history: &[Message<'_>],
     pdf: Option<&Pdf>,
-    output: mpsc::Sender<String>,
+    current_note: Option<wire::CurrentNote>,
+    output: mpsc::Sender<ReplyUpdate>,
 ) -> Result<Option<Action>, Error> {
     let (api, token) = session;
     let history = if pdf.is_some() {
@@ -481,16 +490,19 @@ pub(crate) async fn stream(
         messages: history.iter().map(Into::into).collect(),
         page_text: None,
         pdf: pdf.map(Pdf::input),
+        current_note,
     };
     let mut request_builder = api
         .model_request(wire::RESPOND_PATH, token)
         .map_err(|_| Error::InvalidResponse)?;
-    if pdf.is_none()
+    let text_only = pdf.is_none()
         && history
             .last()
-            .is_some_and(|message| message.image.is_none())
-    {
-        request_builder = request_builder.header("x-workspace-assistant-ui", "1");
+            .is_some_and(|message| message.image.is_none());
+    if text_only {
+        request_builder = request_builder
+            .header("x-workspace-assistant-ui", "1")
+            .header("x-workspace-note-memory", "1");
     }
     let events = events(request_builder.json(&request), 4 * 1024 * 1024).await?;
     futures_util::pin_mut!(events);
@@ -502,12 +514,25 @@ pub(crate) async fn stream(
         }
         match serde_json::from_str(&event.data).map_err(|_| Error::InvalidResponse)? {
             Event::Refusal { delta } if pdf.is_some() => {
-                output.send(delta).await.map_err(|_| Error::Incomplete)?;
+                output
+                    .send(ReplyUpdate::Delta(delta))
+                    .await
+                    .map_err(|_| Error::Incomplete)?;
                 return Err(Error::Rejected);
             }
             Event::Text { delta } | Event::Refusal { delta } if !delta.is_empty() => {
                 has_text = true;
-                output.send(delta).await.map_err(|_| Error::Incomplete)?;
+                output
+                    .send(ReplyUpdate::Delta(delta))
+                    .await
+                    .map_err(|_| Error::Incomplete)?;
+            }
+            Event::NoteSearchReset if text_only => {
+                has_text = false;
+                output
+                    .send(ReplyUpdate::NoteSearchReset)
+                    .await
+                    .map_err(|_| Error::Incomplete)?;
             }
             Event::Completed { response } => {
                 let mut action = None;
@@ -739,17 +764,28 @@ mod tests {
         let fixture = Router::new().route(wire::RESPOND_PATH, post(|headers: HeaderMap, Json(body): Json<Value>| async move {
             assert_eq!(headers["authorization"], "Bearer session-fixture");
             assert_eq!(headers["x-workspace-assistant-ui"], "1");
+            assert_eq!(headers["x-workspace-note-memory"], "1");
             assert_eq!(body["tab"], "notes");
             assert!(body.get("page_text").is_none());
             assert!(body.get("model").is_none());
             let messages = body["messages"].as_array().unwrap();
             assert_eq!(messages.len(), 1);
             let prompt = messages[0]["text"].as_str().unwrap();
+            if prompt == "note context" {
+                assert_eq!(body["current_note"], json!({
+                    "title": "未保存标题🙂",
+                    "markdown": "# 草稿\n\n<Card />\n\n助手建议",
+                    "truncated": true,
+                }));
+            } else {
+                assert!(body.get("current_note").is_none());
+            }
             let reply = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"你好\"}\n\n";
             let end = "data: {\"type\":\"response.completed\"}\n\n";
             let text = match prompt {
-                "reply" => format!("{reply}{end}"),
+                "reply" | "note context" => format!("{reply}{end}"),
                 "truncated" => reply.to_owned(),
+                "search reset" => format!("{reply}data: {{\"type\":\"workspace.note_search.reset\"}}\n\n{end}"),
                 "cards" => {
                     let mut text = String::new();
                     for delta in [
@@ -775,6 +811,7 @@ mod tests {
         let server = tokio::spawn(async move { axum::serve(listener, fixture).await.unwrap() });
         for (content, expected, delta) in [
             ("reply", Ok(None), Some("你好")),
+            ("note context", Ok(None), Some("你好")),
             ("truncated", Err(Error::Incomplete), Some("你好")),
             ("action", Ok(Some(Action::RenderNote {})), None),
             ("expired", Err(Error::SignIn), None),
@@ -790,13 +827,40 @@ mod tests {
                         image: None
                     }],
                     None,
+                    (content == "note context").then(|| wire::CurrentNote {
+                        title: "未保存标题🙂".into(),
+                        markdown: "# 草稿\n\n<Card />\n\n助手建议".into(),
+                        truncated: true,
+                    }),
                     tx
                 )
                 .await,
                 expected
             );
-            assert_eq!(rx.recv().await.as_deref(), delta);
+            assert_eq!(
+                rx.recv().await,
+                delta.map(|delta| ReplyUpdate::Delta(delta.to_owned()))
+            );
         }
+        let (tx, mut rx) = mpsc::channel(2);
+        assert_eq!(
+            stream(
+                (&api, "session-fixture"),
+                Tab::Notes,
+                &[Message {
+                    role: Role::User,
+                    content: "search reset",
+                    image: None
+                }],
+                None,
+                None,
+                tx,
+            )
+            .await,
+            Err(Error::InvalidResponse)
+        );
+        assert_eq!(rx.recv().await, Some(ReplyUpdate::Delta("你好".into())));
+        assert_eq!(rx.recv().await, Some(ReplyUpdate::NoteSearchReset));
         let (tx, mut rx) = mpsc::channel(4);
         assert_eq!(
             stream(
@@ -808,6 +872,7 @@ mod tests {
                     image: None
                 }],
                 None,
+                None,
                 tx,
             )
             .await,
@@ -815,7 +880,10 @@ mod tests {
         );
         let mut reply = String::new();
         for index in 0..4 {
-            reply.push_str(&rx.recv().await.expect("fixture delta"));
+            let Some(ReplyUpdate::Delta(delta)) = rx.recv().await else {
+                panic!("expected fixture delta");
+            };
+            reply.push_str(&delta);
             let parsed = parse_reply(&reply);
             assert_eq!(parsed.markdown, "两种选择。\n");
             assert_eq!(parsed.ui.is_some(), index == 3);
@@ -830,10 +898,12 @@ mod tests {
         const PDF: &[u8] = b"%PDF-1.7\nfixture";
         const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+flfoAAAAASUVORK5CYII=";
         let fixture = Router::new()
-            .route(wire::RESPOND_PATH, post(|Json(body): Json<Value>| async move {
+            .route(wire::RESPOND_PATH, post(|headers: HeaderMap, Json(body): Json<Value>| async move {
+                assert!(!headers.contains_key("x-workspace-note-memory"));
                 let messages = body["messages"].as_array().unwrap();
                 assert_eq!(messages.len(), 1);
                 assert_eq!(messages[0]["role"], "user");
+                assert!(body.get("current_note").is_none());
                 assert_eq!(body["pdf"], json!({"name":"fixture.PDF","base64":STANDARD.encode(PDF)}));
                 let events = match messages[0]["text"].as_str() {
                     Some("总结 PDF") => concat!(
@@ -879,10 +949,10 @@ mod tests {
         ];
         let (tx, mut rx) = mpsc::channel(1);
         assert_eq!(
-            stream(session, Tab::Notes, &history, Some(&pdf), tx).await,
+            stream(session, Tab::Notes, &history, Some(&pdf), None, tx).await,
             Ok(None)
         );
-        assert_eq!(rx.recv().await.as_deref(), Some("## 摘要"));
+        assert_eq!(rx.recv().await, Some(ReplyUpdate::Delta("## 摘要".into())));
         let refusal = [Message {
             role: Role::User,
             content: "拒绝 PDF",
@@ -897,10 +967,13 @@ mod tests {
                 rx.close();
             }
             assert_eq!(
-                stream(session, Tab::Notes, &refusal, Some(&pdf), tx).await,
+                stream(session, Tab::Notes, &refusal, Some(&pdf), None, tx).await,
                 Err(expected)
             );
-            assert_eq!(rx.recv().await.as_deref(), delta);
+            assert_eq!(
+                rx.recv().await,
+                delta.map(|delta| ReplyUpdate::Delta(delta.to_owned()))
+            );
         }
         let image = generate(session, "一只猫", ImageRatio::LandscapeSixteenNine, None)
             .await

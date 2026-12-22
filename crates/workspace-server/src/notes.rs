@@ -13,6 +13,15 @@ use workspace_protocol::{
 const MISSING: ApiError = ApiError(StatusCode::NOT_FOUND, "note_not_found");
 const CONFLICT: ApiError = ApiError(StatusCode::CONFLICT, "note_changed");
 
+pub(super) fn valid_search_term(term: &str) -> bool {
+    term.chars().count() <= NOTE_SEARCH_LIMIT as usize && !term.chars().any(char::is_control)
+}
+
+fn search_phrase(term: &str) -> String {
+    // Search for a literal phrase, not index query operators.
+    format!("\"{}\"", term.replace(['\"', '\\'], " "))
+}
+
 pub(super) fn routes() -> Router<Arc<App>> {
     Router::new()
         .route("/v1/notes", get(list))
@@ -52,7 +61,7 @@ async fn list(
     Query(page): Query<Page>,
 ) -> ApiResult<Json<NotePage>> {
     let term = page.q.trim();
-    if term.chars().count() > NOTE_SEARCH_LIMIT as usize || term.chars().any(char::is_control) {
+    if !valid_search_term(term) {
         return Err(INVALID);
     }
     let db = app.db.lock().await;
@@ -80,8 +89,7 @@ async fn list(
         )
         .await?
     } else {
-        // Search for the literal phrase rather than accepting index query operators.
-        let phrase = format!("\"{}\"", term.replace(['\"', '\\'], " "));
+        let phrase = search_phrase(term);
         db.query("SELECT id, title FROM notes WHERE github_user_id = ?1 AND fts_match(title, markdown, ?2)
              ORDER BY updated_at DESC, id LIMIT ?3 OFFSET ?4", params![user, phrase, limit, offset]).await?
     };
@@ -95,6 +103,52 @@ async fn list(
     let more = notes.len() > NOTE_PAGE_SIZE as usize;
     notes.truncate(NOTE_PAGE_SIZE as usize);
     Ok(Json(NotePage { notes, more, total }))
+}
+
+#[derive(serde::Serialize)]
+pub(super) struct SearchMatch {
+    title: String,
+    excerpt: String,
+}
+
+pub(super) async fn search_notes(
+    db: &Connection,
+    user: i64,
+    term: &str,
+) -> ApiResult<Vec<SearchMatch>> {
+    // SQLite positions are in characters. Look up the literal anywhere, not just in the excerpt.
+    let sql = "SELECT title, substr(markdown, max(1, instr(lower(markdown), lower(?2)) - 120), 480)
+               FROM notes WHERE github_user_id = ?1 AND format IN ('markdown', 'mdx')
+               AND (instr(lower(title), lower(?2)) > 0 OR instr(lower(markdown), lower(?2)) > 0)";
+    let order = "ORDER BY updated_at DESC, id LIMIT 6";
+    let mut matches = Vec::new();
+    if term.chars().nth(1).is_some() && !term.contains(['"', '\\']) {
+        let mut indexed = db
+            .query(
+                format!("{sql} AND fts_match(title, markdown, ?3) {order}"),
+                params![user, term, search_phrase(term)],
+            )
+            .await?;
+        while let Some(row) = indexed.next().await? {
+            matches.push(SearchMatch {
+                title: row.get(0)?,
+                excerpt: row.get(1)?,
+            });
+        }
+    }
+    // N-grams can miss short or punctuation-heavy literals.
+    if matches.is_empty() {
+        let mut literal = db
+            .query(format!("{sql} {order}"), params![user, term])
+            .await?;
+        while let Some(row) = literal.next().await? {
+            matches.push(SearchMatch {
+                title: row.get(0)?,
+                excerpt: row.get(1)?,
+            });
+        }
+    }
+    Ok(matches)
 }
 
 #[derive(serde::Deserialize)]

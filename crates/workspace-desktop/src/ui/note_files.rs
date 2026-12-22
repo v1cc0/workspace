@@ -83,6 +83,11 @@ impl NoteFiles {
         files
     }
 
+    #[cfg(test)]
+    pub(super) fn for_test(draft: Signal<String>, account: Account) -> Self {
+        Self::state(draft, account)
+    }
+
     fn state(draft: Signal<String>, account: Account) -> Self {
         Self {
             draft,
@@ -216,6 +221,21 @@ impl NoteFiles {
         if self.cloud_error.get_untracked() == Some(Error::NoteTooLarge) {
             self.cloud_error.set(None);
         }
+    }
+
+    pub fn available_to(self, user: Option<i64>) -> bool {
+        self.note_owner
+            .get_untracked()
+            .is_none_or(|owner| user == Some(owner))
+    }
+
+    #[cfg(test)]
+    pub(super) fn switch_to_account_note_for_test(self, owner: i64) {
+        self.install(Arc::default(), None, Some(owner), None);
+    }
+
+    pub fn account_user(self) -> Option<i64> {
+        untracked(|| self.account.local_user())
     }
 
     fn current(self) -> NoteText {

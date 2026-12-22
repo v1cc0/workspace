@@ -20,7 +20,10 @@ use nsh_core::{
     prelude::*,
 };
 use nsh_shadcn::{ButtonVariant, IconName};
-use workspace_protocol::NoteFormat;
+use workspace_protocol::{
+    NOTE_TITLE_LIMIT, NoteFormat,
+    model::{CURRENT_NOTE_BYTES, CurrentNote},
+};
 
 use super::{
     Feedback, Zoom, action_button,
@@ -40,9 +43,67 @@ pub(crate) struct NoteAssistant {
     pub(super) documents: Documents,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub(in crate::ui) struct NoteTarget {
+    revision: u64,
+    edit_revision: u64,
+    user: Option<i64>,
+    read_only: bool,
+}
+
+#[cfg(test)]
+impl NoteTarget {
+    pub(in crate::ui) fn for_test() -> Self {
+        Self {
+            revision: 0,
+            edit_revision: 0,
+            user: None,
+            read_only: false,
+        }
+    }
+}
+
 impl NoteAssistant {
-    pub fn target(self) -> (u64, u64) {
-        (self.files.revision.get(), self.files.edit_revision.get())
+    pub(super) fn target(self) -> NoteTarget {
+        NoteTarget {
+            revision: self.files.revision.get_untracked(),
+            edit_revision: self.files.edit_revision.get_untracked(),
+            user: self.files.account_user(),
+            read_only: untracked(|| self.documents.preview_visible()),
+        }
+    }
+
+    pub(super) fn current_note(self, target: NoteTarget) -> Option<CurrentNote> {
+        target.user?;
+        if self.target() != target || !self.files.available_to(target.user) || target.read_only {
+            return None;
+        }
+        let title = self.files.title.with_untracked(|title| {
+            title
+                .chars()
+                .take(NOTE_TITLE_LIMIT as usize)
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .collect()
+        });
+        let (markdown, truncated) = self.files.draft.with_untracked(|draft| {
+            let end = draft.floor_char_boundary(CURRENT_NOTE_BYTES);
+            let markdown = draft[..end]
+                .chars()
+                .map(|c| {
+                    if c.is_control() && !matches!(c, '\n' | '\r' | '\t') {
+                        ' '
+                    } else {
+                        c
+                    }
+                })
+                .collect();
+            (markdown, end < draft.len())
+        });
+        Some(CurrentNote {
+            title,
+            markdown,
+            truncated,
+        })
     }
 
     pub fn append_selection(self, selected: &str) -> &'static str {
@@ -66,10 +127,11 @@ impl NoteAssistant {
             .saturating_sub(self.files.draft.with_untracked(String::len) + 2)
     }
 
-    pub fn apply(self, target: (u64, u64), action: Action) -> &'static str {
+    pub(super) fn apply(self, target: NoteTarget, action: Action) -> &'static str {
         if self.target() != target
+            || !self.files.available_to(target.user)
             || self.files.busy.get_untracked()
-            || untracked(|| self.documents.preview_visible())
+            || target.read_only
         {
             return "笔记已更改或仍在处理。请在当前笔记中重新请求。";
         }
@@ -115,6 +177,114 @@ impl NoteAssistant {
             }
         }
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static NOTE_ASSISTANT_FIXTURE_PASSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+#[component]
+fn NoteAssistantFixture() -> impl IntoElement {
+    let browser = signal(false);
+    let account = Account::signed_out_for_test();
+    let documents = Documents::new(browser);
+    let files = NoteFiles::for_test(signal(String::new()), account);
+    let notes = NoteAssistant {
+        files,
+        rendered: files.rendered,
+        documents,
+    };
+    let append = || Action::WriteNote {
+        markdown: "助手建议".into(),
+        replace: false,
+        preview: false,
+    };
+
+    assert!(notes.current_note(notes.target()).is_none());
+    account.set_user_for_test(10);
+    files.switch_to_account_note_for_test(10);
+    files.format.set(NoteFormat::Mdx);
+    files.change_title("未保存标题🙂");
+    files.change_draft("# 草稿\n\n<Card />");
+    let target = notes.target();
+    let first = notes.current_note(target).unwrap();
+    assert_eq!(first.title, "未保存标题🙂");
+    assert_eq!(first.markdown, "# 草稿\n\n<Card />");
+    assert!(!first.truncated);
+
+    assert_eq!(notes.apply(target, append()), "已写入笔记。");
+    assert_eq!(
+        notes.apply(target, append()),
+        "笔记已更改或仍在处理。请在当前笔记中重新请求。"
+    );
+    notes.rendered.set(true);
+    let updated = notes.current_note(notes.target()).unwrap();
+    assert_eq!(updated.markdown, "# 草稿\n\n<Card />\n\n助手建议");
+    assert_eq!(first.markdown, "# 草稿\n\n<Card />");
+
+    files.change_title("标题\u{7}结尾");
+    files.change_draft("甲\t乙\r\n丙\u{7}丁");
+    let normalized = notes.current_note(notes.target()).unwrap();
+    assert_eq!(normalized.title, "标题 结尾");
+    assert_eq!(normalized.markdown, "甲\t乙\r\n丙 丁");
+    assert_eq!(files.title.get_untracked(), "标题\u{7}结尾");
+    assert_eq!(files.draft.get_untracked(), "甲\t乙\r\n丙\u{7}丁");
+
+    let before_rename = notes.target();
+    files.change_title(&"🙂".repeat(NOTE_TITLE_LIMIT as usize + 1));
+    assert!(notes.current_note(before_rename).is_none());
+    assert_ne!(notes.apply(before_rename, append()), "已写入笔记。");
+    let prefix = "x".repeat(CURRENT_NOTE_BYTES - 1);
+    files.change_draft(&format!("{prefix}界"));
+    let before_switch = notes.target();
+    let bounded = notes.current_note(before_switch).unwrap();
+    assert_eq!(bounded.markdown, prefix);
+    assert_eq!(bounded.title, "🙂".repeat(NOTE_TITLE_LIMIT as usize));
+    assert!(bounded.truncated);
+    account.set_user_for_test(11);
+    assert!(notes.current_note(notes.target()).is_none());
+    assert_ne!(notes.apply(before_switch, append()), "已写入笔记。");
+    assert_ne!(notes.apply(notes.target(), append()), "已写入笔记。");
+    account.set_user_for_test(10);
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    {
+        browser.set(true);
+        documents.open_remote(
+            "https://fixture.invalid/read-only.md".parse().unwrap(),
+            NoteFormat::Markdown,
+            "Read-only fixture",
+            None,
+            None,
+        );
+        assert!(documents.preview_visible());
+        let preview_target = notes.target();
+        assert!(notes.current_note(preview_target).is_none());
+        assert_ne!(notes.apply(preview_target, append()), "已写入笔记。");
+        documents.show_editor();
+        assert_ne!(notes.apply(preview_target, append()), "已写入笔记。");
+    }
+
+    files.switch_to_account_note_for_test(10);
+    assert_ne!(notes.apply(before_switch, append()), "已写入笔记。");
+    assert!(files.draft.get_untracked().is_empty());
+    NOTE_ASSISTANT_FIXTURE_PASSED.set(true);
+    view()
+}
+
+#[test]
+fn current_note_captures_live_edits_and_blocks_stale_writes() {
+    use nsh_core::{ApproxTextEngine, Core, element::Root};
+
+    let mut core = Core::new(ApproxTextEngine, size(px(800.0), px(600.0)));
+    core.mount_root(&Root::of::<NoteAssistantFixture>());
+    core.commit();
+    assert!(
+        NOTE_ASSISTANT_FIXTURE_PASSED.get(),
+        "note fixture did not finish"
+    );
 }
 
 fn selection_markdown(selected: &str) -> Option<String> {

@@ -4,6 +4,7 @@ pub const RESPOND_PATH: &str = "/v1/assistant/respond";
 pub const IMAGE_PATH: &str = "/v1/assistant/image";
 pub const PROMPT_LIMIT: u32 = 12_000;
 pub const PAGE_TEXT_LIMIT: usize = 12_000;
+pub const CURRENT_NOTE_BYTES: usize = 64 * 1024;
 pub const HISTORY_TURNS: usize = 12;
 pub const PDF_BYTES: usize = 20 * 1024 * 1024;
 pub const IMAGE_JSON_BYTES: usize = 24 * 1024 * 1024;
@@ -41,6 +42,14 @@ pub struct Pdf {
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
+pub struct CurrentNote {
+    pub title: String,
+    pub markdown: String,
+    pub truncated: bool,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct Chat {
     pub tab: Tab,
     pub messages: Vec<Message>,
@@ -48,6 +57,8 @@ pub struct Chat {
     pub page_text: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pdf: Option<Pdf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_note: Option<CurrentNote>,
 }
 
 #[derive(Deserialize, Serialize)]
