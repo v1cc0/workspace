@@ -1,0 +1,3 @@
+// From the crate root, regenerate workspace-cloud.ico with:
+// rsvg-convert -w 1024 -h 1024 assets/workspace-cloud.svg | magick png:- -define icon:auto-resize=256,128,64,48,32,24,16 assets/workspace-cloud.ico
+1 ICON "workspace-cloud.ico"

@@ -18,7 +18,7 @@ Install Rust and Cargo, Bash, and the native build dependencies for GPUI and Ser
 ./target/release/workspace
 ```
 
-The script builds the desktop app and places the required executables in the same directory.
+The script builds the desktop app and places `workspace-web` and `workspace-cloud` alongside `workspace`.
 
 - [Desktop guide](crates/workspace-desktop/README.md) for Windows builds, tests, and account settings.
 - [Server guide](crates/workspace-server/README.md) for local startup, notes, and assistant configuration.

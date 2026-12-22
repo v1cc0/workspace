@@ -17,10 +17,11 @@ Linux 需要可用的 Vulkan 驱动。在仓库根目录运行：
 
 ```powershell
 cargo build --release --locked -p nsh-app-workspace --bin workspace
-cargo build --release --locked --manifest-path crates/workspace-servo/Cargo.toml --target-dir target
+cargo build --release --locked --manifest-path crates/workspace-servo/Cargo.toml --bin workspace-web --target-dir target
+cargo build --release --locked --manifest-path crates/workspace-xray/Cargo.toml --bin workspace-cloud --target-dir target
 ```
 
-将 `workspace-servo.exe` 和 Servo 构建目录 `release/build/mozangle-*/out/` 中的 `libEGL.dll`、`libGLESv2.dll` 放在 `workspace.exe` 旁，然后启动 `workspace.exe`。若 Servo 输出到了自己的构建目录，请在 `crates/workspace-servo/target/release/` 查找这些文件。
+将 `workspace-web.exe`、`workspace-cloud.exe` 和同一次 Servo 构建生成的 `libEGL.dll`、`libGLESv2.dll` 放在 `workspace.exe` 旁，然后启动 `workspace.exe`。在 Servo 的 `release/build/mozangle/<hash>/out/` 下查找两个 DLL（旧版 Cargo 使用 `release/build/mozangle-<hash>/out/`）。
 
 根目录的 `cargo build --release` 生成 `workspace` 和 `workspace-server`。二进制位于 Cargo 构建目录的 `release/` 下，本项目默认路径为 `target/release/`。如果 Cargo 配置了自定义构建目录，运行 `cargo metadata --no-deps --format-version 1` 查看 `target_directory`。要直接输入 `workspace` 启动，请将对应的 `release/` 目录加入 `PATH`。
 

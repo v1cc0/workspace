@@ -3,7 +3,7 @@
 use std::{path::Path, process::Command};
 
 const PROXY_SOCKET: &str = "/run/workspace-proxy.sock";
-const SERVO: &str = "/workspace-servo";
+const WEB: &str = "/workspace-web";
 
 pub(super) fn command(executable: &Path, socket: &Path) -> Command {
     let mut command = Command::new("/usr/bin/bwrap");
@@ -62,11 +62,11 @@ pub(super) fn command(executable: &Path, socket: &Path) -> Command {
     command
         .arg("--ro-bind")
         .arg(executable)
-        .arg(SERVO)
+        .arg(WEB)
         .arg("--ro-bind")
         .arg(socket)
         .arg(PROXY_SOCKET)
-        .args(["--", SERVO]);
+        .args(["--", WEB]);
     command
 }
 
@@ -124,7 +124,7 @@ mod tests {
 
     #[test]
     fn command_requires_namespace_and_private_socket() {
-        let executable = Path::new("/outside path/workspace-servo");
+        let executable = Path::new("/outside path/workspace-web");
         let socket = Path::new("/outside path/proxy.sock");
         let command = command(executable, socket);
         assert_eq!(command.get_program(), "/usr/bin/bwrap");
@@ -136,12 +136,12 @@ mod tests {
         assert!(args.ends_with(&[
             OsStr::new("--ro-bind"),
             executable.as_os_str(),
-            OsStr::new(SERVO),
+            OsStr::new("/workspace-web"),
             OsStr::new("--ro-bind"),
             socket.as_os_str(),
             OsStr::new(PROXY_SOCKET),
             OsStr::new("--"),
-            OsStr::new(SERVO),
+            OsStr::new("/workspace-web"),
         ]));
     }
 
@@ -149,7 +149,7 @@ mod tests {
     #[ignore = "requires bubblewrap and unprivileged user namespaces"]
     fn command_exposes_proxy_on_isolated_loopback() {
         let executable = env::current_exe().unwrap();
-        if executable == Path::new(SERVO) {
+        if executable == Path::new(WEB) {
             assert_eq!(env::var("WORKSPACE_SERVO_CLOUD").as_deref(), Ok("1"));
             assert!(env::var_os("WORKSPACE_ISOLATION_TEST_HOST_ENV").is_none());
             assert!(!Path::new("/home").exists());

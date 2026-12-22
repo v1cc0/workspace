@@ -527,7 +527,7 @@ fn helper_presents_auxiliaries_and_only_goes_back_for_the_current_document() {
     use wire::{Command, Event, Viewport};
 
     let (origin, counts, release) = fixture();
-    let mut child = Process::new(env!("CARGO_BIN_EXE_workspace-servo"))
+    let mut child = Process::new(env!("CARGO_BIN_EXE_workspace-web"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()

@@ -10,7 +10,7 @@ use tokio::{
 use workspace_protocol::servo::{Command, Viewport, write_line};
 
 #[tokio::test]
-#[ignore = "requires workspace-servo and Bubblewrap or a Windows desktop session"]
+#[ignore = "requires workspace-web and Bubblewrap or a Windows desktop session"]
 async fn cloud_page_survives_transport_loss() -> anyhow::Result<()> {
     let name = "browser.fixture.invalid";
     let state = TunnelState::default();
@@ -24,10 +24,10 @@ async fn cloud_page_survives_transport_loss() -> anyhow::Result<()> {
     // Exercise the copy shipped next to the desktop, not Servo’s independent build output.
     #[cfg(target_os = "linux")]
     let executable = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../target/debug/workspace-servo")
+        .join("../../target/debug/workspace-web")
         .canonicalize()?;
     #[cfg(windows)]
-    let executable = std::env::current_exe()?.with_file_name("workspace-servo.exe");
+    let executable = std::env::current_exe()?.with_file_name("workspace-web.exe");
     let (reader, mut writer) = std::io::pipe()?;
     let (mut output, frames) = std::io::pipe()?;
     let (mut browser, password) =

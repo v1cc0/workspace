@@ -261,7 +261,7 @@ fn lock_events(events: &Mutex<PendingEvents>) -> io::Result<MutexGuard<'_, Pendi
 impl Session {
     fn start(context: ComponentContext, route: Route) -> io::Result<Self> {
         let executable = std::env::current_exe()?
-            .with_file_name(format!("workspace-servo{}", std::env::consts::EXE_SUFFIX));
+            .with_file_name(format!("workspace-web{}", std::env::consts::EXE_SUFFIX));
         let (commands, pending) = mpsc::sync_channel(128);
         let (reader, input) = io::pipe()?;
         let (output, writer) = io::pipe()?;

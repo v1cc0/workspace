@@ -113,11 +113,12 @@ impl Sandbox {
     ) -> io::Result<Child> {
         // ANGLE needs execute permission, which is unavailable in the profile's LocalState.
         let directory = self.directory.path();
-        for file in ["workspace-servo.exe", "libEGL.dll", "libGLESv2.dll"] {
+        let filename = "workspace-web.exe";
+        for file in [filename, "libEGL.dll", "libGLESv2.dll"] {
             fs::copy(executable.with_file_name(file), directory.join(file))?;
         }
-        let exe = directory.join("workspace-servo.exe");
-        let mut command = wide(format!("workspace-servo.exe {}", self.name));
+        let exe = directory.join(filename);
+        let mut command = wide(format!("{filename} {}", self.name));
         let mut info = STARTUPINFOEXW::default();
         info.StartupInfo.cb = size_of_val(&info) as u32;
         info.StartupInfo.dwFlags = STARTF_USESTDHANDLES;

@@ -17,6 +17,6 @@ cargo build --locked "$@" -p nsh-app-workspace --bin workspace --target-dir "$PW
 out="target/$profile"
 stage=$(mktemp -d "$out/.desktop.XXXXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
-install -m 755 "crates/workspace-servo/target/$profile/workspace-servo" "$stage/"
+install -m 755 "crates/workspace-servo/target/$profile/workspace-web" "$stage/"
 install -m 755 "crates/workspace-xray/target/$profile/workspace-cloud" "$stage/"
-mv -f -- "$stage/workspace-servo" "$stage/workspace-cloud" "$out/"
+mv -f -- "$stage/workspace-web" "$stage/workspace-cloud" "$out/"
