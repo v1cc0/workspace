@@ -279,6 +279,11 @@ impl Account {
             .with(|api| Some(api.as_ref().ok()?.notes_scope(self.local_user()?)))
     }
 
+    pub fn verified_conversation_scope(self) -> Option<String> {
+        self.api
+            .with(|api| Some(api.as_ref().ok()?.notes_scope(self.notes_user()?)))
+    }
+
     pub fn local_api(self, user: i64) -> Option<Api> {
         (self.local_user() == Some(user))
             .then(|| self.api.get().ok())
@@ -554,4 +559,45 @@ impl Account {
             (false, _) => Status::Failed("已在本机退出。服务器尚未撤销会话。"),
         });
     }
+}
+
+#[cfg(test)]
+#[component]
+fn ConversationScopeFixture() -> impl IntoElement {
+    let account = Account::signed_out_for_test();
+    let api = Api::new("http://127.0.0.1:1").unwrap();
+    assert!(account.api.replace(Ok(api.clone())).is_err());
+    account.credential.replace(Some(Credential {
+        token: "fixture".into(),
+        saved: true,
+    }));
+    assert_eq!(account.verified_conversation_scope(), None);
+    account.status.set(Status::Unverified(Some(Profile {
+        id: 1,
+        login: "cached".into(),
+    })));
+    assert_eq!(account.conversation_scope(), Some(api.notes_scope(1)));
+    assert!(account.assistant_session().is_some());
+    assert_eq!(account.verified_conversation_scope(), None);
+    account.set_user_for_test(1);
+    assert_eq!(
+        account.verified_conversation_scope(),
+        Some(api.notes_scope(1))
+    );
+    account.set_user_for_test(2);
+    assert_eq!(
+        account.verified_conversation_scope(),
+        Some(api.notes_scope(2))
+    );
+    account.status.set(Status::SignedOut("signed out"));
+    assert_eq!(account.verified_conversation_scope(), None);
+    view()
+}
+
+#[test]
+fn verified_conversation_scope_excludes_cached_users_and_tracks_identity_changes() {
+    use nsh_core::{ApproxTextEngine, Core, element::Root};
+    let mut core = Core::new(ApproxTextEngine, size(px(800.0), px(600.0)));
+    core.mount_root(&Root::of::<ConversationScopeFixture>());
+    core.commit();
 }

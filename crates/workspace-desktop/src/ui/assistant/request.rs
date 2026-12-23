@@ -4,6 +4,7 @@ use nsh_core::{
     element::{Spawned, after_render, announce_for_accessibility},
     prelude::*,
 };
+use workspace_protocol::model::{ConversationPair, HISTORY_PAIRS, bounded_history};
 
 use super::{Composer, History};
 use crate::{
@@ -14,14 +15,12 @@ use crate::{
     ui::notes::{NoteAssistant, NoteTarget},
 };
 
-// shortcut: send the latest 12 completed turns, revisit if longer conversations need a summary.
-const CONTEXT_TURNS: usize = workspace_protocol::model::HISTORY_TURNS;
-
 #[derive(Clone, PartialEq)]
 pub(super) struct Turn {
     // Rendering and archiving can snapshot the content without copying the pending action.
     pub(super) content: TurnContent,
     pub(super) proposal: Option<(Action, NoteTarget)>,
+    replay: Option<ConversationPair>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -48,10 +47,12 @@ struct TurnText<T> {
     pdf_name: Option<T>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ui: Option<AssistantUi>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    replay: Option<ConversationPair>,
 }
 
 impl TurnContent {
-    fn archive(&self) -> Result<Conversation, Error> {
+    fn archive(&self, replay: Option<ConversationPair>) -> Result<Conversation, Error> {
         let text = TurnText {
             prompt: self.prompt.as_str(),
             reply: self.reply.as_str(),
@@ -59,6 +60,7 @@ impl TurnContent {
             shared_page: self.shared_page,
             pdf_name: self.pdf_name.as_deref(),
             ui: self.ui.clone(),
+            replay,
         };
         Ok(Conversation {
             text: serde_json::to_string(&text).map_err(|_| Error::LocalNotes)?,
@@ -72,6 +74,15 @@ impl Turn {
     fn from_archive(turn: Conversation) -> Result<Self, Error> {
         let text: TurnText<String> =
             serde_json::from_str(&turn.text).map_err(|_| Error::LocalNotes)?;
+        let replay = if !text.shared_page
+            && text.pdf_name.is_none()
+            && turn.prompt_png.is_none()
+            && turn.reply_png.is_none()
+        {
+            text.replay
+        } else {
+            None
+        };
         let decode = |bytes: Option<Vec<u8>>| {
             bytes
                 .map(GeneratedImage::from_png)
@@ -93,6 +104,7 @@ impl Turn {
             },
             // Old proposals are not valid for the current note.
             proposal: None,
+            replay,
         })
     }
 }
@@ -140,6 +152,7 @@ fn restored_turn_keeps_content_without_replaying_actions() {
             ui: None,
         },
         proposal: Some((Action::RenderNote {}, target)),
+        replay: None,
     };
     let snapshot = turn.content.clone();
     assert!(Arc::ptr_eq(
@@ -150,7 +163,7 @@ fn restored_turn_keeps_content_without_replaying_actions() {
         &snapshot.image.as_ref().unwrap().bytes,
         &image.bytes
     ));
-    let archived = snapshot.archive().unwrap();
+    let archived = snapshot.archive(None).unwrap();
     assert_eq!(
         archived.text,
         r#"{"prompt":"请总结","reply":"这是摘要。","tab":"Notes","shared_page":true,"pdf_name":"notes.pdf"}"#,
@@ -173,7 +186,7 @@ fn cards_restore_only_if_valid_and_stop_keeps_the_text() {
         reply_png: None,
     }).unwrap();
     assert!(turn.content.ui.is_some());
-    let mut invalid = turn.content.archive().unwrap();
+    let mut invalid = turn.content.archive(None).unwrap();
     invalid.text = invalid.text.replace("Options", "");
     let restored = Turn::from_archive(invalid).unwrap();
     assert!(restored.content.ui.is_none());
@@ -240,79 +253,161 @@ fn note_search_reset_removes_provisional_reply_and_card() {
     assert!(updated.ui.is_none());
 }
 
-fn context_history(turns: &[Turn], tab: Tab) -> Vec<(SharedString, SharedString)> {
+fn replay_text(source: &str) -> Option<String> {
+    use markdown::mdast::Node;
+
+    fn collect(node: &Node, output: &mut String) -> Option<()> {
+        match node {
+            Node::Text(text) => output.push_str(&text.value),
+            Node::InlineCode(text) => output.push_str(&text.value),
+            Node::Break(_) => output.push('\n'),
+            Node::Html(_) => return None,
+            Node::Image(_) | Node::ImageReference(_) | Node::Code(_) => {}
+            node => {
+                if let Some(children) = node.children() {
+                    for child in children {
+                        collect(child, output)?;
+                    }
+                }
+                if matches!(
+                    node,
+                    Node::Heading(_) | Node::Paragraph(_) | Node::TableCell(_)
+                ) {
+                    output.push('\n');
+                }
+            }
+        }
+        Some(())
+    }
+
+    let tree = markdown::to_mdast(source, &markdown::ParseOptions::gfm()).ok()?;
+    let mut text = String::new();
+    collect(&tree, &mut text)?;
+    let text = text.trim();
+    (!text.is_empty() && !text.contains('<') && !text.contains("data:")).then(|| text.to_owned())
+}
+
+fn replay_pair(content: &TurnContent, eligible: bool) -> Option<ConversationPair> {
+    if !eligible
+        || content.status.is_some()
+        || content.shared_page
+        || content.pdf_name.is_some()
+        || content.prompt_image.is_some()
+        || content.image.is_some()
+    {
+        return None;
+    }
+    bounded_history(vec![ConversationPair {
+        user: replay_text(&content.prompt)?,
+        assistant: replay_text(&content.reply)?,
+    }])
+    .pop()
+}
+
+fn context_history(turns: &[Turn], tab: Tab) -> Vec<ConversationPair> {
     let mut history: Vec<_> = turns
         .iter()
         .rev()
-        .map(|turn| &turn.content)
-        .filter(|turn| {
-            turn.tab == tab
-                && turn.status.is_none()
-                && !turn.shared_page
-                && turn.pdf_name.is_none()
-                && turn.prompt_image.is_none()
-                && !turn.reply.is_empty()
-        })
-        .take(CONTEXT_TURNS)
-        .map(|turn| (turn.prompt.clone(), turn.reply.clone()))
+        .filter(|turn| turn.content.tab == tab && turn.content.status.is_none())
+        .filter_map(|turn| turn.replay.clone())
+        .take(HISTORY_PAIRS)
         .collect();
     history.reverse();
-    history
+    bounded_history(history)
 }
 
-#[test]
-fn context_history_keeps_latest_eligible_turns_in_order() {
-    let plain = TurnContent {
-        prompt: "older question".into(),
-        reply: "older reply".into(),
-        status: None,
-        tab: Tab::Notes,
-        shared_page: false,
-        pdf_name: None,
-        prompt_image: None,
-        image: None,
-        applied: None,
-        ui: None,
+#[tokio::test]
+async fn archive_reopens_with_only_completed_plain_pairs_in_the_exact_scope() -> anyhow::Result<()>
+{
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("workspace.db");
+    let key = [32; 32];
+    let db = local_db::Database::open(&path, key, local_db::Database::lock(&path)?).await?;
+    let api = crate::session::Api::new("http://127.0.0.1:32001").unwrap();
+    let other_origin = crate::session::Api::new("http://127.0.0.1:32002").unwrap();
+    let scope = api.notes_scope(1);
+    let other_account = api.notes_scope(2);
+    let other_origin = other_origin.notes_scope(1);
+    let legacy = Conversation {
+        text: r#"{"prompt":"legacy","reply":"unknown","tab":"Notes","shared_page":false,"pdf_name":null}"#.into(),
+        prompt_png: None,
+        reply_png: None,
     };
-    let excluded = TurnContent {
-        prompt: "excluded question".into(),
-        ..plain.clone()
-    };
-    let turns: Vec<_> = std::iter::repeat_n(plain.clone(), CONTEXT_TURNS)
-        .chain([
-            TurnContent {
-                shared_page: true,
-                ..excluded.clone()
-            },
-            TurnContent {
-                pdf_name: Some("synthetic.pdf".into()),
-                ..excluded.clone()
-            },
-            TurnContent {
-                status: Some("stopped"),
-                ..excluded
-            },
-            TurnContent {
-                prompt: "latest question".into(),
-                reply: "latest reply".into(),
-                ..plain
-            },
-        ])
-        .map(|content| Turn {
-            content,
-            proposal: None,
-        })
-        .collect();
-    let history = context_history(&turns, Tab::Notes);
-    assert_eq!(history.len(), CONTEXT_TURNS);
-    assert!(
-        history[..CONTEXT_TURNS - 1]
-            .iter()
-            .all(|(prompt, reply)| prompt == "older question" && reply == "older reply")
+    let mut normal = Turn::from_archive(Conversation {
+        text: legacy.text.clone(),
+        prompt_png: None,
+        reply_png: None,
+    })
+    .unwrap()
+    .content;
+    db.append_turn(&scope, legacy).await?;
+    normal.reply =
+        "**A**, [B](https://private.invalid/token) or C🙂 ![secret](data:image/png;base64,abc)"
+            .into();
+    normal.prompt = "Which option?".into();
+    assert!(replay_pair(&normal, false).is_none());
+    for excluded in [
+        TurnContent {
+            pdf_name: Some("secret.pdf".into()),
+            ..normal.clone()
+        },
+        TurnContent {
+            shared_page: true,
+            ..normal.clone()
+        },
+        TurnContent {
+            reply: "<div>private HTML</div>".into(),
+            ..normal.clone()
+        },
+        TurnContent {
+            status: Some("stopped"),
+            ..normal.clone()
+        },
+    ] {
+        assert!(replay_pair(&excluded, true).is_none());
+    }
+    db.append_turn(&scope, normal.archive(None).unwrap())
+        .await?;
+    for (scope, reply) in [
+        (&scope, normal.reply.clone()),
+        (&other_account, "other account".into()),
+        (&other_origin, "other origin".into()),
+    ] {
+        normal.reply = reply;
+        db.append_turn(scope, normal.archive(replay_pair(&normal, true)).unwrap())
+            .await?;
+    }
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    {
+        normal.tab = Tab::Browser;
+        normal.reply = "browser reply".into();
+        db.append_turn(&scope, normal.archive(replay_pair(&normal, true)).unwrap())
+            .await?;
+    }
+    drop(db);
+    let db = local_db::Database::open(&path, key, local_db::Database::lock(&path)?).await?;
+    let turns = db
+        .turns(&scope)
+        .await?
+        .into_iter()
+        .map(Turn::from_archive)
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert!(turns[0].replay.is_none());
+    let notes = context_history(&turns, Tab::Notes);
+    assert_eq!(
+        notes,
+        [ConversationPair {
+            user: "Which option?".into(),
+            assistant: "A, B or C🙂".into()
+        }]
     );
-    let (prompt, reply) = history.last().unwrap();
-    assert_eq!(prompt, "latest question");
-    assert_eq!(reply, "latest reply");
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    assert_eq!(
+        context_history(&turns, Tab::Browser)[0].assistant,
+        "browser reply"
+    );
+    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -326,6 +421,9 @@ pub(super) struct Requests {
     pub(super) notes: NoteAssistant,
     pub(super) owner: Owner,
     pub(super) busy: Signal<bool>,
+    committing: Signal<bool>,
+    includes_browser_context: Stored<bool>,
+    archive_loaded: Signal<bool>,
     pub(super) at_end: Signal<bool>,
 }
 
@@ -349,6 +447,9 @@ impl Requests {
             notes,
             owner,
             busy: signal(false),
+            committing: signal(false),
+            includes_browser_context: stored(false),
+            archive_loaded: signal(false),
             at_end: signal(true),
         }
     }
@@ -384,7 +485,10 @@ impl Requests {
                     })
                     .await;
                     match result {
-                        Ok(history) => turns.set(history),
+                        Ok(history) => {
+                            turns.set(history);
+                            self.archive_loaded.set(true);
+                        }
                         Err(_) => {
                             let message = "无法读取本机对话记录。请重开 Workspace 后重试。";
                             history_error.set(Some(message));
@@ -417,6 +521,9 @@ impl Requests {
             self.composer.image.set(Some(image));
         }
         if draft.with_untracked(String::is_empty) {
+            self.composer
+                .browser_context
+                .set(self.includes_browser_context.get());
             draft.set(prompt.to_string());
         }
     }
@@ -451,6 +558,9 @@ impl Requests {
     }
 
     pub(super) fn stop(self) {
+        if self.committing.get_untracked() {
+            return;
+        }
         if let Some(task) = self.task.replace(None) {
             task.cancel();
         }
@@ -469,6 +579,7 @@ impl Requests {
             draft,
             pdf,
             image: pending_image,
+            browser_context,
             error: composer_error,
             picking,
         } = self.composer;
@@ -507,11 +618,23 @@ impl Requests {
         } else {
             None
         };
-        let history = if mode == SendMode::Chat {
+        let scope = self.scope.get();
+        let verified_scope = self.account.verified_conversation_scope();
+        let replay_verified =
+            session.is_some() && scope.is_some() && scope.as_deref() == verified_scope.as_deref();
+        let mut history = if replay_verified
+            && self.archive_loaded.get_untracked()
+            && mode == SendMode::Chat
+            && attachment.is_none()
+        {
             turns.with_untracked(|turns| context_history(turns, tab))
         } else {
             Vec::new()
         };
+        let index = turns.with_untracked(Vec::len);
+        let includes_browser_context = browser_context.get_untracked();
+        self.includes_browser_context
+            .replace(includes_browser_context);
         turns.update(|turns| {
             turns.push(Turn {
                 content: TurnContent {
@@ -532,9 +655,11 @@ impl Requests {
                     ui: None,
                 },
                 proposal: None,
+                replay: None,
             })
         });
         draft.set(String::new());
+        browser_context.set(false);
         if prompt_image.is_some() {
             pending_image.set(None);
         }
@@ -542,37 +667,61 @@ impl Requests {
         busy.set(true);
         self.at_end.set(true);
         self.follow();
-        let scope = self.scope.get();
         let task = async move {
-            let complete = async move || {
-                if let Some(scope) = scope
-                    && let Some(content) =
-                        turns.with_untracked(|turns| turns.last().map(|turn| turn.content.clone()))
-                {
-                    let result = network(async move {
-                        local_db::open()
-                            .await?
-                            .append_turn(&scope, content.archive()?)
-                            .await
-                            .map_err(|_| Error::LocalNotes)
-                    })
-                    .await;
-                    if result.is_err() {
-                        let message =
-                            "这条对话未能保存到本机。关闭 Workspace 前请复制需要保留的内容。";
-                        history_error.set(Some(message));
-                        announce_for_accessibility(message);
-                    }
-                }
-                self.finish(None);
-            };
             let Some((api, token)) = session else {
                 self.restore_attachment();
                 if matches!(mode, SendMode::Image(_)) && draft.with_untracked(String::is_empty) {
+                    browser_context.set(includes_browser_context);
                     draft.set(prompt.to_string());
                 }
                 self.finish(Some(assistant::Error::SignIn.message()));
                 return;
+            };
+            let current_token = token.clone();
+            let current_session = || {
+                self.account.has_session_token(&current_token)
+                    && self.account.conversation_scope().as_deref() == scope.as_deref()
+            };
+            if !current_session() {
+                self.finish(Some(assistant::Error::SignIn.message()));
+                return;
+            }
+            if self.account.verified_conversation_scope().as_deref() != scope.as_deref() {
+                history.clear();
+            }
+            let complete = async |eligible| {
+                if let Some(scope) = scope.as_ref()
+                    && let Some(content) = turns
+                        .with_untracked(|turns| turns.get(index).map(|turn| turn.content.clone()))
+                {
+                    // Keep the next send behind this accepted turn's archive write.
+                    self.committing.set(true);
+                    let eligible = eligible
+                        && replay_verified
+                        && self.account.verified_conversation_scope().as_deref() == Some(scope);
+                    let scope = scope.clone();
+                    let result = network(async move {
+                        let replay = replay_pair(&content, eligible);
+                        local_db::open()
+                            .await?
+                            .append_turn(&scope, content.archive(replay.clone())?)
+                            .await
+                            .map_err(|_| Error::LocalNotes)?;
+                        Ok(replay)
+                    })
+                    .await;
+                    match result {
+                        Ok(replay) => turns.update(|turns| turns[index].replay = replay),
+                        Err(_) => {
+                            let message =
+                                "这条对话未能保存到本机。关闭 Workspace 前请复制需要保留的内容。";
+                            history_error.set(Some(message));
+                            announce_for_accessibility(message);
+                        }
+                    }
+                    self.committing.set(false);
+                }
+                self.finish(None);
             };
             if let SendMode::Image(ratio) = mode {
                 let request_prompt = prompt.clone();
@@ -587,18 +736,23 @@ impl Requests {
                 })
                 .await
                 .unwrap_or(Err(assistant::Error::Network));
+                if !current_session() {
+                    self.finish(Some(assistant::Error::SignIn.message()));
+                    return;
+                }
                 match result {
                     Ok(image) => {
                         turns.update(|turns| {
-                            if let Some(turn) = turns.last_mut() {
+                            if let Some(turn) = turns.get_mut(index) {
                                 turn.content.image = Some(image);
                             }
                         });
-                        complete().await;
+                        complete(false).await;
                     }
                     Err(error) => {
                         self.restore_attachment();
                         if draft.with_untracked(String::is_empty) {
+                            browser_context.set(includes_browser_context);
                             draft.set(prompt.to_string());
                         }
                         self.finish(Some(error.message()));
@@ -610,28 +764,14 @@ impl Requests {
             let is_pdf = attachment.is_some();
             let text_only = !is_pdf && prompt_image.is_none();
             let network = network(async move {
-                let mut messages = Vec::with_capacity(history.len() * 2 + 1);
-                for (question, reply) in &history {
-                    messages.push(Message {
-                        role: assistant::Role::User,
-                        content: question,
-                        image: None,
-                    });
-                    messages.push(Message {
-                        role: assistant::Role::Assistant,
-                        content: reply,
-                        image: None,
-                    });
-                }
-                messages.push(Message {
-                    role: assistant::Role::User,
-                    content: &prompt,
-                    image: prompt_image.as_ref(),
-                });
                 Ok(assistant::stream(
                     (&api, &token),
                     tab,
-                    &messages,
+                    Message {
+                        content: &prompt,
+                        image: prompt_image.as_ref(),
+                    },
+                    history,
                     attachment.as_ref(),
                     current_note,
                     tx,
@@ -645,8 +785,11 @@ impl Requests {
                     while let Ok(update) = rx.try_recv() {
                         accumulate_reply(&mut reply, update);
                     }
+                    if !current_session() {
+                        break;
+                    }
                     turns.update(|turns| {
-                        if let Some(turn) = turns.last_mut() {
+                        if let Some(turn) = turns.get_mut(index) {
                             if text_only {
                                 let parsed = assistant::parse_reply(&reply);
                                 turn.content.reply = parsed.markdown.into();
@@ -659,16 +802,17 @@ impl Requests {
                     });
                     self.follow();
                 }
+                drop(rx);
                 is_pdf.then_some(reply)
             };
             let (result, pdf_reply) = tokio::join!(network, receive);
+            if !current_session() {
+                self.finish(Some(assistant::Error::SignIn.message()));
+                return;
+            }
             match result.unwrap_or(Err(assistant::Error::Network)) {
                 Ok(action) => {
-                    let Some(index) = turns.with_untracked(|turns| turns.len().checked_sub(1))
-                    else {
-                        self.finish(None);
-                        return;
-                    };
+                    let eligible = text_only && !includes_browser_context && action.is_none();
                     if let Some(markdown) = pdf_reply {
                         pdf.set(None);
                         turns.update(|turns| {
@@ -692,7 +836,7 @@ impl Requests {
                             self.apply(index);
                         }
                     }
-                    complete().await;
+                    complete(eligible).await;
                 }
                 Err(error) => {
                     self.restore_attachment();

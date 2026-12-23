@@ -117,9 +117,29 @@ impl App {
     }
 }
 
+fn server_logger() -> env_logger::Builder {
+    let mut logger = env_logger::Builder::from_default_env();
+    logger.format(|buf, record| {
+        use std::io::Write;
+        // AiMem and its dependencies can log queries or note text, even via tracing's log bridge.
+        if record.target().split("::").next() == Some(module_path!()) {
+            writeln!(
+                buf,
+                "[{} {} {}] {}",
+                buf.timestamp(),
+                record.level(),
+                record.target(),
+                record.args()
+            )?;
+        }
+        Ok(())
+    });
+    logger
+}
+
 #[tokio::main]
 async fn main() -> StartupResult<()> {
-    env_logger::init();
+    server_logger().init();
     let args = env::args().skip(1).collect::<Vec<_>>();
     let [command] = args.as_slice() else {
         return Err("usage: workspace-server migrate|serve".into());

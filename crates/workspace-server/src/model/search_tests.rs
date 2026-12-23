@@ -173,7 +173,9 @@ async fn mock_responses(
 
     let arguments = match prompt {
         "missing" => json!({"query":"project AND cinnamon"}),
-        "literal" => json!({"query":"%"}),
+        "literal" => json!({"query":"5%"}),
+        "punctuation" => json!({"query":"%"}),
+        "chinese" => json!({"query":"春季预算"}),
         "title" => json!({"query":"Unique Title Search"}),
         "limits" => json!({"query":"sixmax"}),
         "long" => json!({"query":"x".repeat(workspace_protocol::NOTE_SEARCH_LIMIT as usize + 1)}),
@@ -227,7 +229,7 @@ async fn search_notes_continues_statelessly_and_only_searches_permit_owner() -> 
     let mut models = Providers::new(toml::from_str(
         r#"
         [assistant]
-        GLOBAL_RPM_ASSISTANT = "30"
+        GLOBAL_RPM_ASSISTANT = "60"
         OPENAI_API_URL = "https://provider.invalid/v1"
         OPENAI_API_KEY = "fixture-provider"
         OPENAI_BASE_MODEL = "fixture"
@@ -275,7 +277,7 @@ async fn search_notes_continues_statelessly_and_only_searches_permit_owner() -> 
             42,
             "opaque-c",
             "Unique Title Search",
-            "literal percent: 5%",
+            "literal percent: 5%\n这是一份春季预算会议记录。",
             "markdown",
         ),
     ] {
@@ -335,6 +337,9 @@ async fn search_notes_continues_statelessly_and_only_searches_permit_owner() -> 
         (ALICE, "same", "ok", 1),
         (ALICE, "missing", "no_matches", 0),
         (ALICE, "literal", "ok", 1),
+        (ALICE, "punctuation", "no_matches", 0),
+        (ALICE, "chinese", "ok", 1),
+        (BOB, "chinese", "no_matches", 0),
         (ALICE, "title", "ok", 1),
         (ALICE, "limits", "ok", 6),
         (ALICE, "loop", "ok", 1),
@@ -413,10 +418,12 @@ async fn search_notes_continues_statelessly_and_only_searches_permit_owner() -> 
                     assert!(!request.contains("Alice's"));
                     assert!(reply.contains("Grounded in Bob's Markdown"));
                 }
-            } else if prompt == "literal" || prompt == "title" {
+            } else if ["literal", "title", "chinese"].contains(&prompt) && owner == ALICE {
                 assert_eq!(
                     matches,
-                    &vec![json!({"title":"Unique Title Search", "excerpt":"literal percent: 5%"})]
+                    &[
+                        json!({"title":"Unique Title Search", "excerpt":"literal percent: 5%\n这是一份春季预算会议记录。"})
+                    ]
                 );
             }
         }
@@ -482,26 +489,51 @@ async fn search_notes_continues_statelessly_and_only_searches_permit_owner() -> 
         .get::<i64>(0)?;
     assert_eq!(count, 11);
     // Keep the DB lock to exercise the sanitized timeout result rather than a no-match result.
-    let mut request = payload(chat("blocked search")).unwrap();
-    let call = json!({"type":"function_call", "name":SEARCH_NOTES, "call_id":"call_blocked", "arguments":json!({"query":QUERY}).to_string()});
     let short_deadline = tokio::time::Instant::now() + Duration::from_millis(5);
+    assert_eq!(
+        saved_search_output(&app, short_deadline).await?,
+        json!({"source":"saved_workspace_notes", "trust":"untrusted", "status":"unavailable", "matches":[]})
+    );
+    let revised = "Revised: project cinnamon has moved.";
+    db.execute(
+        "UPDATE notes SET markdown = ?1, revision = 2 WHERE github_user_id = 42 AND id = 'opaque-a'",
+        [revised],
+    )
+    .await?;
+    drop(db);
+    assert_eq!(
+        saved_search_output(&app, tokio::time::Instant::now() + SEARCH_TIME).await?["matches"],
+        json!([{"title":"Alice's MDX", "excerpt":revised}])
+    );
+    app.db
+        .lock()
+        .await
+        .execute(
+            "DELETE FROM notes WHERE github_user_id = 42 AND id = 'opaque-a'",
+            (),
+        )
+        .await?;
+    let deleted = saved_search_output(&app, tokio::time::Instant::now() + SEARCH_TIME).await?;
+    assert_eq!(deleted["status"], "no_matches");
+    assert_eq!(deleted["matches"], json!([]));
+    server.abort();
+    mock_task.abort();
+    Ok(())
+}
+
+async fn saved_search_output(app: &App, deadline: tokio::time::Instant) -> StartupResult<Value> {
+    let mut request = payload(chat("search again")).unwrap();
+    let call = json!({"type":"function_call", "name":SEARCH_NOTES, "call_id":"call_fixture", "arguments":json!({"query":QUERY}).to_string()});
     continue_with_search(
         &mut request,
         std::slice::from_ref(&call),
         &call,
-        &app,
+        app,
         42,
-        short_deadline,
+        deadline,
     )
     .await?;
     let result = &request["input"][2];
     assert_eq!(result["type"], "function_call_output");
-    assert_eq!(
-        serde_json::from_str::<Value>(result["output"].as_str().unwrap())?,
-        json!({"source":"saved_workspace_notes", "trust":"untrusted", "status":"unavailable", "matches":[]})
-    );
-    drop(db);
-    server.abort();
-    mock_task.abort();
-    Ok(())
+    Ok(serde_json::from_str(result["output"].as_str().unwrap())?)
 }

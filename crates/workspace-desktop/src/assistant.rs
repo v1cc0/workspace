@@ -12,7 +12,7 @@ use reqwest::{RequestBuilder, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
-pub(crate) use wire::{ImageRatio, PROMPT_LIMIT, Role};
+pub(crate) use wire::{ImageRatio, PROMPT_LIMIT};
 use workspace_protocol::model as wire;
 
 use crate::session::Api;
@@ -60,17 +60,15 @@ impl Tab {
     }
 }
 
-#[derive(Clone)]
 pub(crate) struct Message<'a> {
-    pub role: Role,
     pub content: &'a str,
     pub image: Option<&'a GeneratedImage>,
 }
 
-impl From<&Message<'_>> for wire::Message {
-    fn from(message: &Message<'_>) -> Self {
+impl From<Message<'_>> for wire::Message {
+    fn from(message: Message<'_>) -> Self {
         Self {
-            role: message.role,
+            role: wire::Role::User,
             text: message.content.to_owned(),
             png: message.image.map(|image| STANDARD.encode(&image.bytes)),
         }
@@ -467,27 +465,22 @@ pub(crate) enum ReplyUpdate {
 pub(crate) async fn stream(
     session: (&Api, &str),
     tab: Tab,
-    history: &[Message<'_>],
+    current: Message<'_>,
+    history: Vec<wire::ConversationPair>,
     pdf: Option<&Pdf>,
     current_note: Option<wire::CurrentNote>,
     output: mpsc::Sender<ReplyUpdate>,
 ) -> Result<Option<Action>, Error> {
     let (api, token) = session;
-    let history = if pdf.is_some() {
-        history
-            .last()
-            .map(std::slice::from_ref)
-            .ok_or(Error::InvalidResponse)?
-    } else {
-        history
-    };
+    let text_only = pdf.is_none() && current.image.is_none();
     let request = wire::Chat {
         tab: match tab {
             Tab::Notes => wire::Tab::Notes,
             #[cfg(any(target_os = "linux", target_os = "windows"))]
             Tab::Browser => wire::Tab::Browser,
         },
-        messages: history.iter().map(Into::into).collect(),
+        messages: vec![current.into()],
+        history: if pdf.is_some() { Vec::new() } else { history },
         page_text: None,
         pdf: pdf.map(Pdf::input),
         current_note,
@@ -495,10 +488,6 @@ pub(crate) async fn stream(
     let mut request_builder = api
         .model_request(wire::RESPOND_PATH, token)
         .map_err(|_| Error::InvalidResponse)?;
-    let text_only = pdf.is_none()
-        && history
-            .last()
-            .is_some_and(|message| message.image.is_none());
     if text_only {
         request_builder = request_builder
             .header("x-workspace-assistant-ui", "1")
@@ -772,12 +761,14 @@ mod tests {
             assert_eq!(messages.len(), 1);
             let prompt = messages[0]["text"].as_str().unwrap();
             if prompt == "note context" {
+                assert_eq!(body["history"], json!([{"user":"Options?", "assistant":"A, B, C"}]));
                 assert_eq!(body["current_note"], json!({
                     "title": "未保存标题🙂",
                     "markdown": "# 草稿\n\n<Card />\n\n助手建议",
                     "truncated": true,
                 }));
             } else {
+                assert!(body.get("history").is_none());
                 assert!(body.get("current_note").is_none());
             }
             let reply = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"你好\"}\n\n";
@@ -821,11 +812,18 @@ mod tests {
                 stream(
                     (&api, "session-fixture"),
                     Tab::Notes,
-                    &[Message {
-                        role: Role::User,
+                    Message {
                         content,
                         image: None
-                    }],
+                    },
+                    if content == "note context" {
+                        vec![wire::ConversationPair {
+                            user: "Options?".into(),
+                            assistant: "A, B, C".into(),
+                        }]
+                    } else {
+                        Vec::new()
+                    },
                     None,
                     (content == "note context").then(|| wire::CurrentNote {
                         title: "未保存标题🙂".into(),
@@ -847,11 +845,11 @@ mod tests {
             stream(
                 (&api, "session-fixture"),
                 Tab::Notes,
-                &[Message {
-                    role: Role::User,
+                Message {
                     content: "search reset",
                     image: None
-                }],
+                },
+                Vec::new(),
                 None,
                 None,
                 tx,
@@ -866,11 +864,11 @@ mod tests {
             stream(
                 (&api, "session-fixture"),
                 Tab::Notes,
-                &[Message {
-                    role: Role::User,
+                Message {
                     content: "cards",
                     image: None
-                }],
+                },
+                Vec::new(),
                 None,
                 None,
                 tx,
@@ -893,6 +891,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn chat_keeps_current_image_separate_from_plain_history() -> anyhow::Result<()> {
+        use axum::{Json, Router, routing::post};
+        const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+flfoAAAAASUVORK5CYII=";
+        let fixture = Router::new().route(wire::RESPOND_PATH, post(|Json(body): Json<Value>| async move {
+            assert_eq!(body["messages"], json!([{"role":"user", "text":"C🙂", "png":PNG}]));
+            assert_eq!(body["history"], json!([{"user":"Options?", "assistant":"A, B, C"}]));
+            assert!(body.get("pdf").is_none());
+            ([ ("content-type", "text/event-stream") ], concat!(
+                "data: {\"type\":\"response.output_text.delta\",\"delta\":\"C selected\"}\n\n",
+                "data: {\"type\":\"response.completed\"}\n\n",
+                "data: {\"type\":\"response.completed\"}\n\n",
+            ))
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let api = Api::new(&format!("http://{}", listener.local_addr()?)).unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, fixture).await.unwrap() });
+        let image = GeneratedImage::from_png(STANDARD.decode(PNG)?).unwrap();
+        let (tx, mut rx) = mpsc::channel(2);
+        let result = stream(
+            (&api, "session-fixture"),
+            Tab::Notes,
+            Message {
+                content: "C🙂",
+                image: Some(&image),
+            },
+            vec![wire::ConversationPair {
+                user: "Options?".into(),
+                assistant: "A, B, C".into(),
+            }],
+            None,
+            None,
+            tx,
+        )
+        .await;
+        assert_eq!(result, Ok(None));
+        assert_eq!(
+            rx.recv().await,
+            Some(ReplyUpdate::Delta("C selected".into()))
+        );
+        assert_eq!(rx.recv().await, None);
+        server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn sends_only_the_selected_pdf_and_handles_image_events() -> anyhow::Result<()> {
         use axum::{Json, Router, http::HeaderMap, routing::post};
         const PDF: &[u8] = b"%PDF-1.7\nfixture";
@@ -904,6 +947,7 @@ mod tests {
                 assert_eq!(messages.len(), 1);
                 assert_eq!(messages[0]["role"], "user");
                 assert!(body.get("current_note").is_none());
+                assert!(body.get("history").is_none());
                 assert_eq!(body["pdf"], json!({"name":"fixture.PDF","base64":STANDARD.encode(PDF)}));
                 let events = match messages[0]["text"].as_str() {
                     Some("总结 PDF") => concat!(
@@ -935,29 +979,28 @@ mod tests {
         assert!(Pdf::read(&path).is_err());
         std::fs::write(&path, PDF)?;
         let pdf = Pdf::read(&path)?;
-        let history = [
-            Message {
-                role: Role::User,
-                content: "unrelated past conversation",
-                image: None,
-            },
-            Message {
-                role: Role::User,
-                content: "总结 PDF",
-                image: None,
-            },
-        ];
+        let history = vec![wire::ConversationPair {
+            user: "unrelated past conversation".into(),
+            assistant: "do not include".into(),
+        }];
         let (tx, mut rx) = mpsc::channel(1);
         assert_eq!(
-            stream(session, Tab::Notes, &history, Some(&pdf), None, tx).await,
+            stream(
+                session,
+                Tab::Notes,
+                Message {
+                    content: "总结 PDF",
+                    image: None
+                },
+                history,
+                Some(&pdf),
+                None,
+                tx
+            )
+            .await,
             Ok(None)
         );
         assert_eq!(rx.recv().await, Some(ReplyUpdate::Delta("## 摘要".into())));
-        let refusal = [Message {
-            role: Role::User,
-            content: "拒绝 PDF",
-            image: None,
-        }];
         for (closed, expected, delta) in [
             (false, Error::Rejected, Some("不能总结")),
             (true, Error::Incomplete, None),
@@ -967,7 +1010,19 @@ mod tests {
                 rx.close();
             }
             assert_eq!(
-                stream(session, Tab::Notes, &refusal, Some(&pdf), None, tx).await,
+                stream(
+                    session,
+                    Tab::Notes,
+                    Message {
+                        content: "拒绝 PDF",
+                        image: None
+                    },
+                    Vec::new(),
+                    Some(&pdf),
+                    None,
+                    tx
+                )
+                .await,
                 Err(expected)
             );
             assert_eq!(

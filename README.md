@@ -6,7 +6,7 @@ Workspace is a desktop app for writing Markdown notes. Write, preview, and expor
 
 - **Markdown notes.** Edit, preview, and save local Markdown files without signing in.
 - **Encrypted local drafts.** Workspace stores account drafts in an encrypted local database and keeps the key in your system keyring. Offline access requires a previously verified sign-in and access to the keyring.
-- **Optional cloud sync and assistant.** Sign in with GitHub to sync notes. When a model is configured, text messages from the Notes editor include the current draft, including unsaved edits. The assistant can also search the title and body of notes saved to your account. Prompts, attachments, draft context, and relevant search excerpts are sent to the configured model provider.
+- **Optional cloud sync and assistant.** Sign in with GitHub to sync notes. The assistant uses AiMem to search notes saved to your account. Recent text from the same conversation can be replayed so a new model worker can answer follow-ups. Prompts, attachments, current draft context, recent chat text, and relevant note excerpts are sent to the configured model provider.
 - **Experimental embedded browser.** On Linux and Windows, browse using your own internet connection without signing in. Optional cloud browsing requires an eligible account. Some sites may render incorrectly, and video playback is unavailable.
 
 ## Build and run on Linux

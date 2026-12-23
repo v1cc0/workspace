@@ -263,6 +263,7 @@ struct History {
 #[derive(Clone, Copy, PartialEq)]
 struct Composer {
     draft: Signal<String>,
+    browser_context: Signal<bool>,
     pdf: Signal<Option<Pdf>>,
     image: Signal<Option<GeneratedImage>>,
     picking: Signal<bool>,
@@ -296,6 +297,7 @@ impl AssistantPanel {
         let mut draft = composer.draft.get_untracked();
         if append_composer_text(&mut draft, text) {
             composer.error.set(None);
+            composer.browser_context.set(true);
             composer.draft.set(draft);
             announce_for_accessibility("已加入助手输入框，尚未发送。");
         } else {
@@ -443,6 +445,7 @@ fn chat(
     let composer_error = signal(None::<&'static str>);
     let composer = Composer {
         draft,
+        browser_context: signal(false),
         pdf,
         image: pending_image,
         picking,
@@ -624,7 +627,12 @@ fn chat(
                         .label("给助手发消息")
                         .placeholder(move || if pdf.with(Option::is_some) { "输入摘要要求，或直接发送…" } else { "给助手发消息…" })
                         .value(draft)
-                        .on_change(move |value: &str| draft.set(value.to_owned()))
+                        .on_change(move |value: &str| {
+                            if value.is_empty() {
+                                composer.browser_context.set(false);
+                            }
+                            draft.set(value.to_owned());
+                        })
                         .multiline(true)
                         .submit_behavior(SubmitBehavior::Submit)
                         .on_submit(move |_: &str| requests.send(SendMode::Chat))

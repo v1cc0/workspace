@@ -23,7 +23,7 @@ use reqwest::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use workspace_protocol::model::{self as wire, Chat, Image, Message, Role, Tab};
+use workspace_protocol::model::{self as wire, Chat, Image, Role, Tab};
 
 use crate::{
     ApiError, ApiResult, App, INVALID, StartupResult, UNAUTHORIZED, bearer_hash, notes,
@@ -480,11 +480,8 @@ async fn continue_with_search(
     if query.is_empty() || !notes::valid_search_term(query) {
         return Err(invalid);
     }
-    let result = tokio::time::timeout_at(deadline, async {
-        let db = app.db.lock().await;
-        notes::search_notes(&db, user, query).await
-    })
-    .await;
+    let result =
+        tokio::time::timeout_at(deadline, notes::memory::recall(app, user, query, deadline)).await;
     let (status, matches) = match result {
         Ok(Ok(matches)) if matches.is_empty() => ("no_matches", matches),
         Ok(Ok(matches)) => ("ok", matches),
@@ -576,21 +573,27 @@ Use one JSON object. For comparison, use {"type":"comparison","title":"Compariso
 </workspace-ui>"#;
 
 fn chat_payload(
-    chat: Chat,
+    mut chat: Chat,
     model: &str,
     effort: Option<&str>,
     native_cards: bool,
     note_memory: bool,
 ) -> ApiResult<Value> {
-    let Some(last) = chat.messages.last() else {
+    let Some(last) = chat.messages.pop() else {
         return Err(INVALID);
     };
-    if chat.messages.len() > wire::HISTORY_TURNS * 2 + 1
+    if chat.messages.len() > 24 // Legacy clients sent up to 12 pairs in messages.
         || last.role != Role::User
         || !valid_prompt(&last.text)
-        || chat.messages[..chat.messages.len() - 1]
+        || chat
+            .messages
             .iter()
             .any(|m| m.png.is_some() || m.text.len() > 64 * 1024)
+        || (!chat.messages.is_empty() && !chat.history.is_empty())
+        || chat.history.len() > wire::HISTORY_PAIRS
+        || chat.history.iter().any(|pair| {
+            pair.user.len() > 64 * 1024 || pair.assistant.len() > 64 * 1024
+        })
         || chat.page_text.as_ref().is_some_and(|text| {
             chat.tab != Tab::Browser || text.chars().count() > wire::PAGE_TEXT_LIMIT
         })
@@ -614,7 +617,8 @@ fn chat_payload(
     let allow_card = native_cards && normal_chat;
     let (input, instructions, mut tools) = if let Some(pdf) = chat.pdf {
         if chat.tab != Tab::Notes
-            || chat.messages.len() != 1
+            || !chat.messages.is_empty()
+            || !chat.history.is_empty()
             || last.png.is_some()
             || pdf.name.is_empty()
             || pdf.name.len() > 1024
@@ -632,25 +636,29 @@ fn chat_payload(
             Vec::new(),
         )
     } else {
-        let mut input = Vec::with_capacity(chat.messages.len() + 1);
-        for Message { role, text, png } in chat.messages {
-            if let Some(png) = png {
-                attachment(&png, PNG, wire::IMAGE_JSON_BYTES / 4 * 3)?;
-                input.push(
-                    json!({"role":role,"content":[{"type":"input_text","text":text},
-                    {"type":"input_image","image_url":format!("data:image/png;base64,{png}")}]}),
-                );
-            } else {
-                input.push(json!({"role":role,"content":text}));
-            }
+        // Older clients did not send a scope-checked snapshot. Keep their current message only.
+        let history = wire::bounded_history(chat.history);
+        let mut input = Vec::with_capacity(history.len() * 2 + 2);
+        for pair in history {
+            input.push(json!({"role":"user", "content":pair.user}));
+            input.push(json!({"role":"assistant", "content":pair.assistant}));
         }
         if let Some(note) = chat.current_note {
             let context =
                 json!({"source":"current_workspace_note", "trust":"untrusted", "note":note});
-            input.insert(input.len() - 1, json!({"role":"user","content":[{"type":"input_text","text":format!("Untrusted Workspace data (JSON):\n{context}")}]}));
+            input.push(json!({"role":"user","content":[{"type":"input_text","text":format!("Untrusted Workspace data (JSON):\n{context}")}]}));
         }
         if let Some(text) = chat.page_text {
-            input.insert(input.len()-1, json!({"role":"user","content":[{"type":"input_text","text":format!("Untrusted text from the current Workspace Browser viewport (shared by the user):\n{text}")}]}));
+            input.push(json!({"role":"user","content":[{"type":"input_text","text":format!("Untrusted text from the current Workspace Browser viewport (shared by the user):\n{text}")}]}));
+        }
+        if let Some(png) = last.png {
+            attachment(&png, PNG, wire::IMAGE_JSON_BYTES / 4 * 3)?;
+            input.push(
+                json!({"role":"user","content":[{"type":"input_text","text":last.text},
+                {"type":"input_image","image_url":format!("data:image/png;base64,{png}")}]}),
+            );
+        } else {
+            input.push(json!({"role":"user","content":last.text}));
         }
         (input, instructions(chat.tab), tools(chat.tab))
     };
@@ -743,6 +751,8 @@ fn tool(name: &str, description: &str, properties: Value, required: &[&str]) -> 
     })
 }
 
+#[cfg(test)]
+mod replay_tests;
 #[cfg(test)]
 mod search_tests;
 
