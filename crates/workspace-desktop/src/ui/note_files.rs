@@ -4,7 +4,6 @@ use workspace_protocol::{NoteFormat, NoteText};
 
 use nsh_base::alert_dialog;
 use nsh_core::{
-    file_dialog::{FileFilter, OpenDialog, SaveDialog},
     geometry::{Point, Points},
     prelude::*,
 };
@@ -343,13 +342,11 @@ impl NoteFiles {
 
     pub async fn open(self, documents: Documents) {
         self.error.set(None);
-        let dialog = OpenDialog::files()
-            .title("打开本机文档")
-            .filter(FileFilter::new(
-                "文档",
-                ["md", "markdown", "mdx", "htm", "html", "svg"],
-            ));
-        let Some(path) = self.pick_file(dialog).await else {
+        let dialog = file_dialog().title("打开本机文档").filter(FileFilter::new(
+            "文档",
+            ["md", "markdown", "mdx", "htm", "html", "svg"],
+        ));
+        let Some(path) = self.pick_file(dialog.open_file()).await else {
             return;
         };
         match blocking(move || {
@@ -442,9 +439,12 @@ impl NoteFiles {
         });
     }
 
-    async fn pick_file(self, dialog: OpenDialog) -> Option<PathBuf> {
-        match pick_paths(dialog).await {
-            Ok(paths) => paths.and_then(|paths| paths.into_iter().next()),
+    async fn pick_file(
+        self,
+        selection: impl std::future::Future<Output = Result<Option<PathBuf>, String>>,
+    ) -> Option<PathBuf> {
+        match selection.await {
+            Ok(path) => path,
             Err(_) => {
                 self.report(
                     "无法打开文件选择器",
@@ -604,11 +604,11 @@ impl NoteFiles {
         let title = note.title.trim().replace(['/', '\\'], "_");
         let suggested = if title.is_empty() { "笔记" } else { &title };
         let pdf = FileFilter::new("PDF", ["pdf"]);
-        let dialog = SaveDialog::new()
+        let dialog = file_dialog()
             .title("另存为 PDF")
             .file_name(format!("{suggested}.pdf"))
             .filter(pdf.clone());
-        let mut path = match pick_save_path(dialog).await {
+        let mut path = match dialog.save_file().await {
             Ok(Some(path)) => path,
             Ok(None) => return,
             Err(_) => {
@@ -660,11 +660,11 @@ impl NoteFiles {
         ) else {
             return;
         };
-        let dialog = SaveDialog::new()
+        let dialog = file_dialog()
             .title("确认保存到原文件")
             .directory(directory)
             .file_name(name);
-        let picked = match pick_save_path(dialog).await {
+        let picked = match dialog.save_file().await {
             Ok(picked) => picked,
             Err(_) => {
                 return self.report(
@@ -746,7 +746,7 @@ impl NoteFiles {
                     "检查当前工作目录是否可写，再保存。",
                 );
             };
-            let dialog = SaveDialog::new()
+            let dialog = file_dialog()
                 .title("保存笔记")
                 .directory(&directory)
                 .file_name(self.title.with_untracked(|title| {
@@ -761,7 +761,7 @@ impl NoteFiles {
                     NoteFormat::Markdown => FileFilter::new("Markdown", ["md", "markdown"]),
                     NoteFormat::Mdx => FileFilter::new("MDX", ["mdx"]),
                 });
-            let path = match pick_save_path(dialog).await {
+            let path = match dialog.save_file().await {
                 Ok(Some(path)) => path,
                 Ok(None) => return,
                 Err(_) => {

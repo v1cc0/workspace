@@ -2,3 +2,5 @@
 [patch.crates-io]
 nsh-platform-gpui = { path = "vendor/nsh-platform-gpui" }
 gpui-fast-windows = { path = "vendor/gpui-fast-windows" }
+# shortcut: remove when nsh-shadcn publishes NSH 0.11 support.
+nsh-shadcn = { path = "vendor/nsh-shadcn" }

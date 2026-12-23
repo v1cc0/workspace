@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use nsh_core::{file_dialog::OpenDialog, prelude::*};
+use nsh_core::prelude::*;
 use workspace_protocol::{NotePage, NoteText};
 
 use super::{NoteFiles, RecoveryMode};
@@ -329,10 +329,10 @@ impl NoteFiles {
             return;
         };
         self.error.set(None);
-        let dialog = OpenDialog::folders()
+        let dialog = file_dialog()
             .title("选择笔记源文件所在目录")
             .button_label("导入并同步");
-        let Some(directory) = self.pick_file(dialog).await else {
+        let Some(directory) = self.pick_file(dialog.open_folder()).await else {
             return;
         };
         let result = async {

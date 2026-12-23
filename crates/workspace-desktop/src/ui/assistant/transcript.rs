@@ -7,7 +7,6 @@ use nsh_base::{
 };
 use nsh_core::{
     element::{ImageSrc, ScrollEvent, announce_for_accessibility, blocking},
-    file_dialog::{FileFilter, SaveDialog},
     geometry::{Bounds, Size},
     prelude::*,
 };
@@ -544,10 +543,10 @@ fn generated_image(
                 saving.set(true);
                 owner.run(move || {
                     spawn(async move {
-                        let dialog = SaveDialog::new()
+                        let dialog = file_dialog()
                             .file_name("生成图片.png")
                             .filter(FileFilter::new("PNG", ["png"]));
-                        let message = match pick_save_path(dialog).await {
+                        let message = match dialog.save_file().await {
                             Ok(Some(path)) => {
                                 let result = blocking(move || -> std::io::Result<()> {
                                     let dir =

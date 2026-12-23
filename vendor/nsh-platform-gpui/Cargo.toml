@@ -12,7 +12,7 @@
 [package]
 edition = "2024"
 name = "nsh-platform-gpui"
-version = "0.10.1"
+version = "0.11.0"
 build = false
 autolib = false
 autobins = false
@@ -72,7 +72,10 @@ shot = [
 ]
 svg = ["nsh-core/svg"]
 term = ["nsh-base/term"]
-updater = ["nsh-core/updater"]
+updater = [
+    "nsh-core/updater",
+    "nsh-engine/updater",
+]
 video = [
     "dep:gstreamer",
     "dep:gstreamer-app",
@@ -176,24 +179,24 @@ features = [
 default-features = false
 
 [target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dependencies.nsh-base]
-version = "0.10.1"
+version = "=0.11.0"
 default-features = false
 
 [target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dependencies.nsh-core]
-version = "0.10.1"
+version = "=0.11.0"
 features = ["animation"]
 
 [target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dependencies.nsh-dev]
-version = "0.10.1"
+version = "=0.11.0"
 features = ["client"]
 optional = true
 
 [target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dependencies.nsh-engine]
-version = "0.10.1"
+version = "=0.11.0"
 default-features = false
 
 [target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dependencies.nsh-testing]
-version = "0.10.1"
+version = "=0.11.0"
 features = ["agent"]
 optional = true
 default-features = false
@@ -242,7 +245,7 @@ default-features = false
 package = "gpui-fast"
 
 [target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dev-dependencies.nsh-bundler]
-version = "0.10.1"
+version = "=0.11.0"
 default-features = false
 
 [target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dev-dependencies.tungstenite]
@@ -284,7 +287,7 @@ default-features = false
 version = "0.6.2"
 
 [target.'cfg(target_os = "macos")'.dependencies.nsh-platform-apple]
-version = "0.10.1"
+version = "=0.11.0"
 
 [target.'cfg(target_os = "macos")'.dependencies.objc2]
 version = "0.6"

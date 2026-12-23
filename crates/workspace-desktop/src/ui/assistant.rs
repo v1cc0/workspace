@@ -6,7 +6,6 @@ use nsh_core::{
     element::{
         AdaptiveColor, ImageSrc, SubmitBehavior, after_render, announce_for_accessibility, blocking,
     },
-    file_dialog::{FileFilter, OpenDialog},
     geometry::{Bounds, Points, Size},
     keymap::When,
     prelude::*,
@@ -675,19 +674,15 @@ fn chat(
                                     composer_error.set(None);
                                     chat_owner.run(move || {
                                         spawn(async move {
-                                            let dialog = OpenDialog::files()
+                                            let dialog = file_dialog()
                                                 .title("选择 PDF（最多 20 MiB）")
                                                 .button_label("添加到消息")
                                                 .filter(FileFilter::new("PDF", ["pdf"]));
-                                            let error = match pick_paths(dialog).await {
-                                                Ok(Some(paths)) => {
-                                                    if let Some(path) = paths.into_iter().next() {
-                                                        match blocking(move || Pdf::read(&path)).await {
-                                                            Ok(Ok(file)) => { pdf.set(Some(file)); None }
-                                                            _ => Some("无法读取 PDF。请选择不超过 20 MiB 的 PDF 文件。"),
-                                                        }
-                                                    } else { None }
-                                                }
+                                            let error = match dialog.open_file().await {
+                                                Ok(Some(path)) => match blocking(move || Pdf::read(&path)).await {
+                                                    Ok(Ok(file)) => { pdf.set(Some(file)); None }
+                                                    _ => Some("无法读取 PDF。请选择不超过 20 MiB 的 PDF 文件。"),
+                                                },
                                                 Ok(None) => None,
                                                 Err(_) => Some("无法打开 PDF 文件选择器。"),
                                             };
