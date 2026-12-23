@@ -5,7 +5,7 @@ use std::{
     io::{self, BufRead, BufReader, BufWriter, Write},
     rc::{Rc, Weak},
     sync::mpsc::{self, Receiver, SyncSender, TryRecvError},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, MutexGuard},
     time::{Duration, Instant},
 };
 
@@ -38,8 +38,18 @@ struct NavigationUpdate {
 }
 
 impl NavigationUpdates {
+    fn lock(&self) -> MutexGuard<'_, HashMap<WebViewId, NavigationUpdate>> {
+        self.0.lock().unwrap_or_else(|poisoned| {
+            // Cached navigation observations can be discarded after an observer panics.
+            let mut updates = poisoned.into_inner();
+            updates.clear();
+            self.0.clear_poison();
+            updates
+        })
+    }
+
     fn notify(&self, view: WebViewId, pipeline: u64, event: NavigationEvent) {
-        let mut updates = self.0.lock().unwrap();
+        let mut updates = self.lock();
         if matches!(event, NavigationEvent::Started) {
             updates.insert(
                 view,
@@ -57,7 +67,7 @@ impl NavigationUpdates {
     }
 
     fn take(&self, view: WebViewId) -> Option<(u64, bool, Option<NavigationEvent>)> {
-        let mut updates = self.0.lock().unwrap();
+        let mut updates = self.lock();
         let update = updates.get_mut(&view)?;
         Some((
             update.pipeline,
@@ -67,19 +77,17 @@ impl NavigationUpdates {
     }
 
     fn is_current(&self, view: WebViewId, pipeline: u64) -> bool {
-        self.0
-            .lock()
-            .unwrap()
+        self.lock()
             .get(&view)
             .is_some_and(|update| update.pipeline == pipeline)
     }
 
     fn clear(&self) {
-        self.0.lock().unwrap().clear();
+        self.lock().clear();
     }
 
     fn invalidate(&self, view: WebViewId) {
-        self.0.lock().unwrap().remove(&view);
+        self.lock().remove(&view);
     }
 }
 
@@ -915,7 +923,11 @@ fn run(
                                 }
                             }
                             Command::DocumentEpoch { epoch } => Event::DocumentEpoch { epoch },
-                            _ => unreachable!(),
+                            _ => {
+                                return Err(
+                                    io::Error::other("unexpected document epoch command").into()
+                                );
+                            }
                         };
                         navigation.clear();
                         shown_document = None;
@@ -977,14 +989,17 @@ fn run(
         }
         delegate.probe_context_menu(&shown());
         servo.spin_event_loop();
-        if let Some(id) = delegate.closed_auxiliary.take()
-            && auxiliary
+        let closed = delegate.closed_auxiliary.take().filter(|id| {
+            auxiliary
                 .borrow()
                 .as_ref()
-                .is_some_and(|entry| entry.view.id() == id)
+                .is_some_and(|entry| entry.view.id() == *id)
+        });
+        if let Some(id) = closed
+            && let Some(entry) = auxiliary.take()
         {
             navigation.invalidate(id);
-            delegate.close_auxiliary(&webview, auxiliary.take().unwrap());
+            delegate.close_auxiliary(&webview, entry);
         }
         for event in delegate.events.borrow_mut().drain(..) {
             wire::write_line(&mut output, &event)?;
@@ -1011,7 +1026,7 @@ fn run(
         let root = navigation.take(webview.id());
         let mut auxiliary = auxiliary.borrow_mut();
         let child = auxiliary.as_mut();
-        navigation.0.lock().unwrap().retain(|view, _| {
+        navigation.lock().retain(|view, _| {
             *view == webview.id() || child.as_ref().is_some_and(|entry| entry.view.id() == *view)
         });
         if delegate.shown.get() == Some(webview.id())

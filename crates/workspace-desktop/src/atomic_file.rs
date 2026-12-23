@@ -114,8 +114,11 @@ pub(crate) fn replace_in(dir: &Dir, name: &OsStr, text: &str, previous: &str) ->
         dir.rename(&temp, dir, name)
     })();
     drop(scratch);
-    if result.is_err() {
-        let _ = dir.remove_file(&temp);
+    if result.is_err()
+        && let Err(error) = dir.remove_file(&temp)
+        && error.kind() != io::ErrorKind::NotFound
+    {
+        log::warn!("Could not remove temporary save file ({:?})", error.kind());
     }
     result
 }

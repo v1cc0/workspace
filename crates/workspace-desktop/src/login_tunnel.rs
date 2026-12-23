@@ -279,6 +279,7 @@ fn browser_command(
 ) -> io::Result<Command> {
     let mut command = match browser {
         Browser::Firefox(executable) => {
+            // ohmyrust:allow BLOCKING_IN_ASYNC_FILE reason="Runs in the standalone synchronous browser supervisor process"
             std::fs::write(
                 profile.join("user.js"),
                 format!(

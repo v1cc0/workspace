@@ -9314,4 +9314,8 @@ version = "0.1.23"
 
 [[patch.unused]]
 name = "nsh-platform-gpui"
-version = "0.10.1"
+version = "0.11.0"
+
+[[patch.unused]]
+name = "nsh-shadcn"
+version = "0.1.3"

@@ -1,7 +1,7 @@
 {
   "name": "Workspace",
   "id": "com.v1cc0.workspace",
-  "version": "0.0.2",
+  "version": "0.1.0",
   "build": 1,
   "icon": "assets/workspace.svg",
   "rust": ".",
